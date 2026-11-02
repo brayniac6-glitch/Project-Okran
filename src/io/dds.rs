@@ -109,13 +109,54 @@ fn bc3_alpha(b: &[u8]) -> [u8; 16] {
 
 /// Decode the top mip level.
 pub fn decode(buf: &[u8]) -> Result<Rgba, Error> {
+    decode_level(buf, 0)
+}
+
+/// Every mip level the file holds (its mip map count, at least the top one), largest first.
+pub fn decode_mips(buf: &[u8]) -> Result<Vec<Rgba>, Error> {
+    let top = decode_level(buf, 0)?;
+    let count = u32_at(buf, 28).max(1);
+    let mut levels = vec![top];
+    for level in 1..count {
+        match decode_level(buf, level) {
+            Ok(l) => levels.push(l),
+            Err(_) => break,
+        }
+    }
+    Ok(levels)
+}
+
+/// Read every mip level of a file (see `decode_mips`).
+pub fn read_mips(path: &Path) -> Result<Vec<Rgba>, Error> {
+    decode_mips(&std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?)
+}
+
+/// Decode mip level `level` (0 the top; each level half the one before, at least 1 texel).
+fn decode_level(buf: &[u8], level: u32) -> Result<Rgba, Error> {
     if buf.len() < 128 || &buf[0..4] != b"DDS " {
         return Err(Error::NotDds);
     }
-    let (height, width) = (u32_at(buf, 12), u32_at(buf, 16));
+    let (top_h, top_w) = (u32_at(buf, 12), u32_at(buf, 16));
     let pf_flags = u32_at(buf, 80);
     let fourcc = &buf[84..88];
-    let data = &buf[128..];
+    // the bytes of each level before this one
+    let level_bytes = |w: usize, h: usize| -> usize {
+        if pf_flags & 0x4 != 0 {
+            let block = if fourcc == b"DXT1" { 8 } else { 16 };
+            w.div_ceil(4) * h.div_ceil(4) * block
+        } else {
+            w * h * 4
+        }
+    };
+    let mut skip = 0usize;
+    for l in 0..level {
+        skip += level_bytes((top_w >> l).max(1) as usize, (top_h >> l).max(1) as usize);
+    }
+    let (width, height) = ((top_w >> level).max(1), (top_h >> level).max(1));
+    if buf.len() < 128 + skip {
+        return Err(Error::Truncated);
+    }
+    let data = &buf[128 + skip..];
     let mut pixels = vec![[0u8; 4]; (width * height) as usize];
     let (w, h) = (width as usize, height as usize);
     if pf_flags & 0x4 != 0 {
@@ -240,5 +281,21 @@ mod tests {
         b.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
         let img = decode(&b).unwrap();
         assert_eq!((img.pixels[0][3], img.pixels[1][3]), (100, 200));
+    }
+
+    #[test]
+    fn mip_levels() {
+        // 8x4 DXT1, three levels (8x4: two blocks, 4x2 and 2x1: a block each)
+        let mut b = header(8, 4, b"DXT1");
+        b[28..32].copy_from_slice(&3u32.to_le_bytes());
+        let solid = |c: u16| [c.to_le_bytes().as_slice(), &[0, 0], &[0; 4]].concat();
+        b.extend(solid(0xf800));
+        b.extend(solid(0xf800));
+        b.extend(solid(0x07e0));
+        b.extend(solid(0x001f));
+        let mips = decode_mips(&b).unwrap();
+        let dims: Vec<(u32, u32)> = mips.iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(dims, vec![(8, 4), (4, 2), (2, 1)]);
+        assert_eq!((mips[1].pixels[0], mips[2].pixels[1]), ([0, 255, 0, 255], [0, 0, 255, 255]));
     }
 }

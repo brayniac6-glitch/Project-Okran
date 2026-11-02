@@ -1,15 +1,18 @@
 //! The character stats window (Kenshi_StatsWindow.layout, "toggle_stats": C, controls.cfg): the selected
 //! character's attributes, its skills in four columns, and derived statistics, each skill with
 //! its level and a bar of the way to the next. The layout's panels are datapanels the game fills
-//! (F047305); the stats' names and their groups (Weapons, Combat, Ranged, Thievery, Athletics,
-//! Sciences, Trades; derived: Primary weapon, Secondary weapon, Turrets, General) are the game's
-//! table (F047300). (stand-in) Which group a stat is in and the column each group goes to follow
-//! the game's screen as players know it; the description panel is not filled; derived figures
-//! the rewrite has no system for are left out.
+//! (F047305); the stats' names, descriptions and groups are the game's table (F047300,
+//! `stat_tips`), the columns the groups go to F047304's, and a row hovered fills the description
+//! panels (F047303, F047302). (stand-in) The rows' level bars and the derived statistics' list
+//! (the figures the rewrite has; F047300's derived groups Primary weapon, Secondary weapon,
+//! Turrets and General are not all ported).
 use super::Game;
 use bevy::prelude::*;
 use kenshi_char::StatsEnumerated::{self, *};
+use bevy::ui::RelativeCursorPosition;
 use kenshi_gui::{Built, GuiClick, GuiRes, SetCaption};
+
+use super::{stat_tips, tooltip_ui};
 
 #[derive(Resource, Default)]
 pub struct StatsWindow {
@@ -31,59 +34,19 @@ struct Open {
     /// The derived figures' value texts, in DERIVED's order.
     derived: Vec<Entity>,
     last: f32,
+    /// The description panels (Description1Panel, Description2Panel) and the stat they show.
+    panels: [Option<Entity>; 2],
+    shown: Option<StatsEnumerated>,
 }
 
-const ATTRIBUTES: [(StatsEnumerated, &str); 4] =
-    [(StatStrength, "Strength"), (StatToughness, "Toughness"), (StatDexterity, "Dexterity"), (StatPerception, "Perception")];
-
-/// A heading and its stats (with their names).
-type Group = (&'static str, &'static [(StatsEnumerated, &'static str)]);
-
-/// The skill columns (Skills1Panel .. Skills4Panel): headings and their stats.
-const COLUMNS: [&[Group]; 4] = [
-    &[
-        ("COMBAT", &[(StatMeleeAttack, "Melee attack"), (StatMeleeDefence, "Melee defence"), (StatDodge, "Dodge"), (StatMartialarts, "Martial arts")]),
-        ("RANGED", &[(StatCrossbows, "Crossbows"), (StatTurrets, "Turrets"), (StatFriendlyFire, "Precision shooting")]),
-    ],
-    &[(
-        "WEAPONS",
-        &[
-            (StatKatanas, "Katanas"),
-            (StatSabres, "Sabres"),
-            (StatHackers, "Hackers"),
-            (StatHeavyweapons, "Heavy weapons"),
-            (StatBlunt, "Blunt"),
-            (StatPolearms, "Polearms"),
-        ],
-    )],
-    &[
-        ("THIEVERY", &[(StatStealth, "Stealth"), (StatLockpicking, "Lockpicking"), (StatThieving, "Thievery"), (StatAssassination, "Assassination")]),
-        ("ATHLETICS", &[(StatAthletics, "Athletics"), (StatSwimming, "Swimming"), (StatSurvival, "Survival")]),
-    ],
-    &[
-        ("SCIENCES", &[(StatMedic, "Field medic"), (StatEngineering, "Engineer"), (StatRobotics, "Robotics"), (StatScience, "Science")]),
-        (
-            "TRADES",
-            &[
-                (StatSmithingWeapon, "Weapon smith"),
-                (StatSmithingArmour, "Armour smith"),
-                (StatSmithingBow, "Crossbow smith"),
-                (StatLabouring, "Labouring"),
-                (StatFarming, "Farming"),
-                (StatCooking, "Cooking"),
-            ],
-        ),
-    ],
-];
-
-/// A stat's name as the window shows it.
+/// A stat's name as the window shows it (F047300's table).
 pub fn stat_name(id: i32) -> Option<&'static str> {
-    ATTRIBUTES
-        .iter()
-        .chain(COLUMNS.iter().flat_map(|c| c.iter()).flat_map(|(_, stats)| stats.iter()))
-        .find(|(s, _)| *s as i32 == id)
-        .map(|(_, n)| *n)
+    super::stat_tips::STATS.iter().find(|s| s.stat as i32 == id).map(|s| s.name)
 }
+
+/// A stat row, the stat it shows (F047304's rows' user string "stat_id").
+#[derive(Component)]
+pub struct StatRow(StatsEnumerated);
 
 /// The derived statistics the window shows: the game's groups and labels (F047300) the rewrite
 /// has the figures for.
@@ -94,18 +57,23 @@ const DERIVED: [(&str, &[&str]); 2] = [
 
 /// Kenshi_TextboxStandardText's colour: the text on the light panels.
 const DARK: Color = Color::srgb(0.078, 0.031, 0.024);
-const TEXT: Color = Color::srgb(0.78, 0.73, 0.62);
-const HEADING: Color = Color::srgb(0.38, 0.28, 0.17);
+/// Kenshi_TextboxPaintedText's colour (the attributes' rows, Kenshi_PaintedWordWrapEmpty).
+const PAINTED: Color = Color::srgb(0.4, 0.380392, 0.356863);
+/// The group headings' colour (#492620).
+const HEADING: Color = Color::srgb(0x49 as f32 / 255.0, 0x26 as f32 / 255.0, 0x20 as f32 / 255.0);
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
-/// The window's fonts: the datapanels' (Kenshi_StandardFont_Medium) and the headings'
-/// (Kenshi_PaintedTextFont_Small).
+/// The window's fonts (F047304's line skins): the skills' (Kenshi_WordWrapEmpty:
+/// Kenshi_StandardFont_Medium), the attributes' (Kenshi_PaintedWordWrapEmpty:
+/// Kenshi_PaintedTextFont_Medium) and the group headings' (Kenshi_WordWrapEmpty_StandardText_Large:
+/// Kenshi_StandardFont_Large).
 #[derive(Clone)]
 struct Fonts {
     text: (Handle<Font>, f32),
+    painted: (Handle<Font>, f32),
     heading: (Handle<Font>, f32),
 }
 
@@ -138,7 +106,7 @@ fn row(commands: &mut Commands, name: &str, font: &(Handle<Font>, f32), colour: 
         .add_children(&[label, level])
         .id();
     let r = commands
-        .spawn(Node { flex_direction: FlexDirection::Column, width: Val::Percent(100.0), margin: UiRect::bottom(Val::Px(3.0)), ..default() })
+        .spawn(Node { flex_direction: FlexDirection::Column, width: Val::Percent(100.0), margin: UiRect::bottom(Val::Px(1.0)), ..default() })
         .add_children(&[line, bar])
         .id();
     (r, level, fill)
@@ -173,8 +141,10 @@ pub fn toggle(
     windows: Query<&Window>,
     mut clicks: MessageReader<GuiClick>,
     nodes: Query<&Node>,
+    header: kenshi_gui::WindowButtons,
 ) {
-    let close_clicked = win.open.is_some() && clicks.read().any(|c| c.name == "Button");
+    // its X (the header button with the Event "close", F047288); the pin is (not ported)
+    let close_clicked = win.open.as_ref().is_some_and(|o| clicks.read().any(|c| header.closes(c, &o.ui.roots)));
     let pressed = act.just("toggle_stats");
     if let Some(o) = &win.open
         && (pressed || close_clicked || keys.just_pressed(KeyCode::Escape))
@@ -215,30 +185,43 @@ pub fn toggle(
         }
     }
     let font = |name: &str| gui.0.fonts.get(name).map_or((Handle::default(), 14.0), |f| (assets.load(f.file.clone()), f.screen_px()));
-    let fonts = Fonts { text: font("Kenshi_StandardFont_Medium"), heading: font("Kenshi_PaintedTextFont_Small") };
+    let fonts = Fonts {
+        text: font("Kenshi_StandardFont_Medium"),
+        painted: font("Kenshi_PaintedTextFont_Medium"),
+        heading: font("Kenshi_StandardFont_Large"),
+    };
     let mut rows = Vec::new();
+    // F047304: the attributes, then each group under its heading (" -Name- " in #492620) in the
+    // skills panel its type goes to; each row's hover (its "stat_id") fills the description
     if let Some(panel) = ui.get("AttributesPanel") {
         let _ = nodes.get(panel);
         column(&mut commands, panel);
-        for (s, name) in ATTRIBUTES {
-            let (r, level, fill) = row(&mut commands, name, &fonts.text, TEXT);
+        for s in stat_tips::ATTRIBUTES {
+            let name = stat_tips::info(s).map_or("", |i| i.name);
+            let (r, level, fill) = row(&mut commands, name, &fonts.painted, PAINTED);
+            commands.entity(r).insert((StatRow(s), RelativeCursorPosition::default()));
             commands.entity(panel).add_child(r);
             rows.push((s, level, fill));
         }
     }
-    for (k, groups) in COLUMNS.iter().enumerate() {
-        let Some(panel) = ui.get(&format!("Skills{}Panel", k + 1)) else { continue };
+    for (kind, heading, stats) in stat_tips::GROUPS {
+        let Some(k) = stat_tips::column(kind) else { continue };
+        let Some(panel) = ui.get(&format!("Skills{k}Panel")) else { continue };
         column(&mut commands, panel);
-        for (heading, stats) in groups.iter() {
-            let h = text(&mut commands, heading, &fonts.heading, HEADING);
-            commands.entity(h).insert(Node { margin: UiRect::vertical(Val::Px(2.0)), ..default() });
-            commands.entity(panel).add_child(h);
-            for (s, name) in stats.iter() {
-                let (r, level, fill) = row(&mut commands, name, &fonts.text, DARK);
-                commands.entity(panel).add_child(r);
-                rows.push((*s, level, fill));
-            }
+        let h = text(&mut commands, &format!(" -{heading}- "), &fonts.heading, HEADING);
+        commands.entity(h).insert(Node { margin: UiRect::vertical(Val::Px(0.0)), ..default() });
+        commands.entity(panel).add_child(h);
+        for &s in stats.iter() {
+            let name = stat_tips::info(s).map_or("", |i| i.name);
+            let (r, level, fill) = row(&mut commands, name, &fonts.text, DARK);
+            commands.entity(r).insert((StatRow(s), RelativeCursorPosition::default()));
+            commands.entity(panel).add_child(r);
+            rows.push((s, level, fill));
         }
+    }
+    let panels = ["Description1Panel", "Description2Panel"].map(|n| ui.get(n));
+    for p in panels.iter().flatten() {
+        column(&mut commands, *p);
     }
     // the derived statistics: a heading per group, a line per figure (label, value)
     let mut derived = Vec::new();
@@ -260,7 +243,7 @@ pub fn toggle(
             }
         }
     }
-    win.open = Some(Open { person, ui, rows, derived, last: -1.0 });
+    win.open = Some(Open { person, ui, rows, derived, last: -1.0, panels, shown: None });
 }
 
 /// The levels, a few times a second (they train as the character acts).
@@ -308,6 +291,64 @@ pub fn update(mut win: ResMut<StatsWindow>, game: Res<Game>, time: Res<Time>, mu
         {
             t.0 = v;
         }
+    }
+}
+
+/// @fn F047303
+///
+/// A stat row hovered fills the description panels (a stat already shown is left): the first
+/// with what the stat affects and how it trains (F047302), the second with "Next Level:" (its
+/// bar, the way to the next level as a percentage), the muscle note, "Description:" and the
+/// stat's description. ((testing) KENSHI_STATS_HOVER=<stat id>: that stat as if hovered.)
+#[allow(clippy::too_many_arguments)]
+pub fn hover(
+    mut commands: Commands,
+    mut win: ResMut<StatsWindow>,
+    game: Res<Game>,
+    gui: Res<GuiRes>,
+    assets: Res<AssetServer>,
+    rows: Query<(&StatRow, &RelativeCursorPosition)>,
+    children: Query<&Children>,
+) {
+    let Some(o) = win.open.as_mut() else { return };
+    let forced = std::env::var("KENSHI_STATS_HOVER")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .and_then(|n| stat_tips::STATS.iter().find(|s| s.stat as i32 == n))
+        .map(|s| s.stat);
+    let Some(stat) = rows.iter().find(|(_, c)| c.cursor_over()).map(|(r, _)| r.0).or(forced) else { return };
+    if o.shown == Some(stat) {
+        return;
+    }
+    o.shown = Some(stat);
+    let font = stat_tips::font(&gui, &assets, "Kenshi_StandardFont_Medium");
+    for p in o.panels.iter().flatten() {
+        if let Ok(c) = children.get(*p) {
+            for e in c.iter() {
+                commands.entity(e).despawn();
+            }
+        }
+    }
+    let sim = &game.sim;
+    if let Some(p) = o.panels[0] {
+        tooltip_ui::lines_in(&mut commands, p, &stat_tips::affected(sim, o.person, stat).join("\n"), &font, DARK);
+    }
+    if let Some(p) = o.panels[1] {
+        // "Next Level:" (#afa68b), its bar line (F042418) and "{n}%"
+        let next = stat_tips::next_level(sim, o.person, stat);
+        tooltip_ui::lines_in(&mut commands, p, &format!("Next Level:\t{}%\tk", (next * 100.0) as i32), &font, DARK);
+        let fill = commands
+            .spawn((Node { width: Val::Percent(next * 100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(Color::srgb(0.62, 0.5, 0.26))))
+            .id();
+        let bar = commands
+            .spawn((
+                Node { width: Val::Percent(100.0), height: Val::Px(4.0), margin: UiRect::vertical(Val::Px(2.0)), ..default() },
+                BackgroundColor(Color::srgba(0.1, 0.09, 0.07, 0.8)),
+            ))
+            .add_child(fill)
+            .id();
+        commands.entity(p).add_child(bar);
+        tooltip_ui::lines_in(&mut commands, p, &stat_tips::description(stat).join("\n"), &font, DARK);
     }
 }
 

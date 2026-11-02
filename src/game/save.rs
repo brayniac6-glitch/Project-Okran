@@ -22,6 +22,11 @@ use kenshi_char::medical::Medical;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// A death clock not set (0) is left out of the save.
+fn unset(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// The current save format.
 pub const VERSION: u32 = 1;
 
@@ -131,8 +136,15 @@ pub struct SavedNpc {
     pub medical: Medical,
     pub down: bool,
     pub dead: bool,
+    /// The death clock (crate::corpses; the character state's "decay"), kept for a body seen
+    /// dead (saves before it: none).
+    #[serde(default, skip_serializing_if = "unset")]
+    pub decay: f32,
     pub inventory: Vec<SavedItem>,
     pub limbs: Vec<Option<SavedItem>>,
+    /// What an animal holds in its mouth and the game hour it was put there (crate::mouth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouth: Option<(SavedItem, f64)>,
     pub jobs: Vec<Vec<SavedTask>>,
     pub attacks_neutrals: bool,
     pub captures: bool,
@@ -235,6 +247,15 @@ pub struct SavedWorld {
     /// The factions the player's faction knows (crate::world::World::known_factions).
     #[serde(default)]
     pub known_factions: Vec<String>,
+    /// The town buildings the player bought (crate::buy_building).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bought: Vec<crate::buy_building::BuildingKey>,
+    /// The towns' machines and farms (crate::town_production) by furniture, and each town
+    /// battery's charge by furniture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub town_machines: Vec<(usize, SavedBuilding)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub battery_charge: Vec<(usize, f32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,7 +304,10 @@ fn saved_items(inv: &kenshi_char::inventory::Inventory) -> Vec<SavedItem> {
                 owner: it.item.owner.clone(),
                 crafter: it.item.crafter.clone(),
                 unique: it.item.unique,
+                bare: it.item.bare,
                 contents: it.item.contents.as_ref().map(saved_items).unwrap_or_default(),
+                limb: it.item.limb,
+                robot: it.item.robot,
             });
         }
     }
@@ -306,7 +330,10 @@ fn saved_item(item: &kenshi_char::inventory::Item) -> SavedItem {
         owner: item.owner.clone(),
         crafter: item.crafter.clone(),
         unique: item.unique,
+        bare: item.bare,
         contents: item.contents.as_ref().map(saved_items).unwrap_or_default(),
+        limb: item.limb,
+        robot: item.robot,
     }
 }
 
@@ -336,6 +363,11 @@ fn with_grade(data: &kenshi_data::GameDataContainer, mut item: kenshi_char::inve
     item.owner = si.owner.clone();
     item.crafter = si.crafter.clone();
     item.unique = si.unique;
+    item.bare = si.bare;
+    item.limb = si.limb;
+    if si.robot.is_some() {
+        item.robot = si.robot;
+    }
     match si.quality {
         Some(q) => item.with_quality(data, q),
         None => item,
@@ -375,6 +407,10 @@ pub struct SavedPerson {
     pub medical: Medical,
     pub down: bool,
     pub dead: bool,
+    /// The death clock (crate::corpses; the character state's "decay"), kept for a body seen
+    /// dead (saves before it: none).
+    #[serde(default, skip_serializing_if = "unset")]
+    pub decay: f32,
     pub inventory: Vec<SavedItem>,
     /// Its look (race, head, hair, clothes), when made in the editor.
     pub look: Option<kenshi_render::character::CharacterSpec>,
@@ -422,9 +458,19 @@ pub struct SavedItem {
     /// One of a kind (Kenshi's "unique").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unique: bool,
+    /// A weapon put down from the hand (Kenshi's "bare weapon", F043903 / F043904).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
     /// A backpack's contents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contents: Vec<SavedItem>,
+    /// A severed limb's look (Kenshi's "skin", "blood", "scale": F022546 / F022547).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limb: Option<kenshi_char::inventory::LimbLook>,
+    /// A robotic limb's damage, wear and stun (Kenshi's "dam", "wear", "stun": F043909 /
+    /// F043910).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robot: Option<kenshi_char::inventory::RobotWear>,
 }
 
 /// Where saves go: %APPDATA%\kenshi-rewrite\saves (else ./saves).
@@ -601,6 +647,7 @@ impl Sim {
                     medical: f.medical.clone(),
                     down: p.down,
                     dead: p.dead,
+                    decay: p.decay,
                     inventory,
                     look: look(p.id),
                     bounties: p.bounties.clone(),
@@ -723,8 +770,10 @@ impl Sim {
             medical: f.medical.clone(),
             down: p.down,
             dead: p.dead,
+            decay: p.decay,
             inventory: saved_items(&p.inventory),
             limbs: p.limbs.iter().map(|l| l.as_ref().map(saved_item)).collect(),
+            mouth: p.mouth.as_ref().map(|i| (saved_item(i), p.mouth_at)),
             jobs,
             attacks_neutrals: p.attacks_neutrals,
             captures: p.captures,
@@ -820,6 +869,9 @@ impl Sim {
                 v.sort();
                 v
             },
+            bought: self.bought.iter().cloned().collect(),
+            town_machines: self.town_machines.iter().map(|(&f, b)| (f, SavedBuilding { building: b.clone(), storage: b.storage.as_ref().map(saved_items).unwrap_or_default() })).collect(),
+            battery_charge: self.battery_charge.iter().map(|(&t, &v)| (t, v)).collect(),
         }
     }
 
@@ -841,6 +893,18 @@ impl Sim {
             }
         }
         self.world.squads = w.squads;
+        // (an older save's: persistent as its people and its occupation make it, F044599)
+        for k in 0..self.world.squads.len() {
+            if self.world.squads[k].alive {
+                self.mark_persistent(k);
+                // an older save's won squad (the port's victory, no longer made): home on its
+                // retreat package, as a won campaign's (F050820)
+                if self.world.squads[k].won.is_some_and(|v| v != crate::raid::Victory::LootFood) {
+                    self.world.squads[k].won = None;
+                    self.go_home(k);
+                }
+            }
+        }
         self.world.next_check = w.next_check;
         self.world.triggered = w.triggered;
         self.world.requests = w.requests;
@@ -985,6 +1049,7 @@ impl Sim {
             p.character = sp.character.clone();
             p.down = sp.down;
             p.dead = sp.dead;
+            p.decay = sp.decay;
             p.bounties = sp.bounties.clone();
             p.stance = sp.stance;
             p.hold_at = sp.hold_at;
@@ -1088,9 +1153,12 @@ impl Sim {
             p.destination = sp.destination;
             p.down = sp.down;
             p.dead = sp.dead;
+            p.decay = sp.decay;
             p.attacks_neutrals = sp.attacks_neutrals;
             p.captures = sp.captures;
             p.duties = sp.duties;
+            p.mouth = sp.mouth.as_ref().and_then(|(si, _)| item_of(&self.data, si));
+            p.mouth_at = sp.mouth.as_ref().map_or(0.0, |m| m.1);
             p.caravan = sp.caravan.map(|(target, stay, state, arrived)| kenshi_ai::caravan::Caravan { target: town(target), stay, state, arrived });
             p.bounties = sp.bounties.clone();
             p.prison = sp.prison.clone();
@@ -1197,12 +1265,35 @@ impl Sim {
                     (*k, (made.clone(), inv))
                 })
                 .collect();
+            // the towns' machines (crate::town_production): their containers made again, what
+            // they held put back; an older save's slave stock put in as they are looked at again
+            for (f, sb) in &w.town_machines {
+                let mut b = sb.building.clone();
+                if let Some(rec) = data.get(&b.record) {
+                    b.storage = crate::base::building_inventory(&data, rec).flatten();
+                    if let Some(inv) = b.storage.as_mut() {
+                        restore_items(&data, inv, &sb.storage);
+                    }
+                }
+                b.containers_made = true;
+                self.town_machines.insert(*f, b);
+            }
+            self.battery_charge = w.battery_charge.iter().copied().collect();
+            self.town_machines_seen = 0;
+            self.town_lights.clear();
             for (d, &locked) in self.door_states.iter_mut().zip(&w.doors_locked) {
                 d.locked = locked;
             }
             for (d, &(phase, open, broken)) in self.door_states.iter_mut().zip(&w.doors) {
                 (d.phase, d.open, d.broken) = (phase, open, broken);
             }
+            // the buildings bought: those already loaded keep no residents (`Sim::apply_bought`)
+            self.bought = w.bought.iter().cloned().collect();
+            let mut placed = std::mem::take(&mut self.placed);
+            self.apply_bought(&mut placed);
+            self.placed = placed;
+            // (crate::light) their lights gathered again
+            self.light_state.reset_lights();
             let m = &mut self.dialog_memory;
             m.unlocked = w.dialog_unlocked.iter().cloned().collect();
             m.locked = w.dialog_locked.iter().cloned().collect();
@@ -1271,6 +1362,9 @@ impl Sim {
         // the item spots taken keep waiting (those loaded now, the others as their zone loads)
         self.saved_spot_dues = save.spot_dues.clone();
         self.apply_spot_dues(0);
+        // the bought buildings' interiors destroyed again (F037770), their containers and
+        // spots after they were filled
+        self.destroy_bought_interiors();
         self.ground.clear();
         for (si, at, yaw) in &save.ground {
             let Some(item) = item_of(&data, si) else { continue };
@@ -1319,7 +1413,8 @@ mod tests {
                 medical: Medical::default(),
                 down: false,
                 dead: false,
-                inventory: vec![SavedItem { section: 9, record: "x".into(), quantity: 2, x: 1, y: 3, food_left: Some(10.0), quality: None, maker: None, model: None, uniform: None, owner: None, crafter: None, unique: false, contents: Vec::new() }],
+                decay: 0.0,
+                inventory: vec![SavedItem { section: 9, record: "x".into(), quantity: 2, x: 1, y: 3, food_left: Some(10.0), quality: None, maker: None, model: None, uniform: None, owner: None, crafter: None, unique: false, bare: false, contents: Vec::new(), limb: None, robot: None }],
                 look: None,
                 bounties: Vec::new(),
                 stance: Default::default(),

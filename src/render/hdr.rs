@@ -31,6 +31,11 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{RenderApp, RenderStartup};
 use bevy::shader::Shader;
 
+/// A view Kenshi draws outside its main workspace, so without the HDR chain (a squad portrait's,
+/// F046432's RTT_Portrait: the lighting's value as it is). Also in the render world.
+#[derive(Component, Clone, bevy::render::extract_component::ExtractComponent)]
+pub struct PlainView;
+
 /// The HDR settings Kenshi feeds the chain (HDRSettings, F040805).
 #[derive(Resource, ExtractResource, Clone, Debug)]
 pub struct KenshiHdr {
@@ -50,6 +55,10 @@ pub struct KenshiHdr {
     pub haze_enabled: bool,
     /// The FXAA option.
     pub fxaa: bool,
+    /// The character editor's workspace (workspace.compositor Kenshi_Character_Editor:
+    /// GBuffer_Minimal, Character_Editor, GUI): none of the HDR chain or the post effects, the
+    /// scene shown as it is drawn (exposure 1, no FXAA, no heat haze).
+    pub plain: bool,
     pub flow: Handle<Image>,
     pub perturber: Handle<Image>,
 }
@@ -69,6 +78,7 @@ impl Default for KenshiHdr {
             tan_half_fov: Vec2::ONE,
             haze_enabled: false,
             fxaa: false,
+            plain: false,
             flow: Handle::default(),
             perturber: Handle::default(),
         }
@@ -278,6 +288,7 @@ fn kenshi_hdr(
         &ViewTarget,
         Option<&bevy::core_pipeline::prepass::ViewPrepassTextures>,
         Option<&crate::interior_mask::MaskCamera>,
+        Option<&PlainView>,
     )>,
     images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
     pipeline_cache: Res<PipelineCache>,
@@ -289,9 +300,9 @@ fn kenshi_hdr(
     let (Some(pipes), Some(mut targets), Some(settings)) = (pipes, targets, settings) else {
         return;
     };
-    let (target, prepass, mask) = view.into_inner();
-    // not the interior mask's (kenshi_render::interior_mask)
-    if mask.is_some() {
+    let (target, prepass, mask, plain) = view.into_inner();
+    // not the interior mask's (kenshi_render::interior_mask), nor a plain view's
+    if mask.is_some() || plain.is_some() {
         return;
     }
     // the main camera's (the water reflection's target is not exposed)
@@ -314,7 +325,7 @@ fn kenshi_hdr(
             settings.max_luminance,
             settings.adaptation_rate,
         ),
-        b: Vec4::new(settings.exposure_key, 0.0, 0.0, 0.0),
+        b: Vec4::new(settings.exposure_key, settings.plain as u32 as f32, 0.0, 0.0),
     };
     let mut bytes = bevy::render::render_resource::encase::UniformBuffer::new(Vec::new());
     bytes.write(&params).expect("hdr params");
@@ -395,6 +406,7 @@ fn kenshi_hdr(
     let mut cur = 0;
     // FXAA
     if settings.fxaa
+        && !settings.plain
         && let Some(fxaa) = pipeline_cache.get_render_pipeline(pipes.fxaa)
     {
         let group = device.create_bind_group(
@@ -425,6 +437,7 @@ fn kenshi_hdr(
         }
     }
     if settings.haze_enabled
+        && !settings.plain
         && settings.heat_haze > 0.0
         && let (Some(haze), Some(depth), Some(flow), Some(perturber)) = (
             pipeline_cache.get_render_pipeline(pipes.haze),
@@ -481,6 +494,7 @@ impl Plugin for KenshiHdrPlugin {
         bevy::asset::embedded_asset!(app, "kenshi_fxaa.wgsl");
         app.init_resource::<KenshiHdr>()
             .add_plugins(ExtractResourcePlugin::<KenshiHdr>::default())
+            .add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<PlainView>::default())
             .add_systems(First, frame_time);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;

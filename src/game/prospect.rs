@@ -23,7 +23,9 @@ pub struct ProspectResult {
 impl Sim {
     /// The PROSPECT order: each of `ids` starts prospecting where it stands.
     pub fn order_prospect(&mut self, ids: &[usize]) {
-        for &id in ids {
+        // (F039262) refused inside a building, or off the ground
+        let ids: Vec<usize> = ids.iter().copied().filter(|&id| self.folk.get(id).is_some_and(|p| !p.dead && !p.down && p.prison.is_none())).collect();
+        for id in self.refuse_orders(&ids, crate::order_refusal::PROSPECTING, crate::sim::Target::None) {
             let Some(p) = self.folk.get_mut(id) else { continue };
             if p.dead || p.down || p.prison.is_some() {
                 continue;

@@ -15,6 +15,7 @@ pub mod object_material;
 pub mod particles;
 pub mod prof;
 pub mod ragdoll;
+pub mod rtt_icon_material;
 pub mod reflection;
 pub mod shadows;
 pub mod sky;

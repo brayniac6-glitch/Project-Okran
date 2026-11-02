@@ -298,7 +298,8 @@ impl Sim {
     /// radius x `nest_mult` (both only with `town_mult` over 0.01); else, with `avoid_camera`,
     /// within 1382.4 units of the camera pushed out to that; else taken if on good ground
     /// (F048099). The zone loaded: the point on the ground, out of a town it stands in (to the
-    /// town's radius), on the navmesh within 600 units (F032179); then, with `avoid_camera`,
+    /// town's radius), on the navmesh within 600 units kept 5 units off its boundary (F032179);
+    /// then, with `avoid_camera`,
     /// none in a town (other than type 4); nor one whose gate code (F032176, `NavWorld::code_at`)
     /// is above 0: inside a building's region.
     pub(crate) fn zone_spawn_point(&mut self, z: (i32, i32), avoid_camera: bool, faction: Option<&str>, town_mult: f32, nest_mult: f32) -> Option<[f32; 3]> {
@@ -361,7 +362,8 @@ impl Sim {
             if !self.live_zones.contains_key(&zone_at(p[0], p[2])) {
                 return None;
             }
-            if let Some((_, q)) = self.nav.closest_point(p.map(|v| v * kenshi_world::navmesh::METRES), 600.0 * kenshi_world::navmesh::METRES) {
+            // F032179 within 600 units, kept 5 units off the boundary (F048102's arguments)
+            if let Some((_, q)) = self.nav.closest_point_clear(p.map(|v| v * kenshi_world::navmesh::METRES), 600.0 * kenshi_world::navmesh::METRES, 5.0 * kenshi_world::navmesh::METRES) {
                 p = q.map(|v| v / kenshi_world::navmesh::METRES);
             }
         }
@@ -449,8 +451,7 @@ impl Sim {
             let def = nest_def(rec);
             let terrain = &mut self.terrain;
             let nav = &self.nav;
-            let m = kenshi_world::navmesh::METRES;
-            let (pieces, loose) = kenshi_world::nest::camp(&data, &def, at, &mut |x, z| terrain.height_at(x, z).unwrap_or(at[1]), &mut |x, y, z| nav.closest_point([x * m, y * m, z * m], 6.0).is_some());
+            let (pieces, loose) = kenshi_world::nest::camp(&data, &def, at, &mut |x, z| terrain.height_at(x, z).unwrap_or(at[1]), &mut CampNav(nav));
             if std::env::var("KENSHI_NEST_DEBUG").is_ok() {
                 eprintln!("nest {}: {} loose debris", def.name, loose.len());
                 eprintln!("nest {} built: {} buildings", def.name, pieces.len());
@@ -642,20 +643,23 @@ impl Sim {
             let Some((function, max_operators, use_range)) = kenshi_world::furniture::functionality(&data, b) else { continue };
             let (s, c) = (yaw * 0.5).sin_cos();
             let approach = self.nav.closest_point(at.map(|v| v * m), 50.0).map_or(*at, |(_, q)| q.map(|v| v / m));
-            self.furniture_approach.push(approach);
-            self.operators.push(None);
-            self.bed_taken.push(None);
             added.push(self.furn.len());
-            self.furn.push(kenshi_world::furniture::Furniture {
-                function,
-                max_operators,
-                use_range,
-                position: *at,
-                rotation: [c, 0.0, s, 0.0],
-                record: record.clone(),
-                name: b.name.clone(),
-                placement: NEST_PLACEMENT + k,
-            });
+            self.push_furniture(
+                kenshi_world::furniture::Furniture {
+                    function,
+                    max_operators,
+                    use_range,
+                    position: *at,
+                    rotation: [c, 0.0, s, 0.0],
+                    record: record.clone(),
+                    name: b.name.clone(),
+                    placement: NEST_PLACEMENT + k,
+                    gone: false,
+                    inside: false,
+                    ceiling: b.bools.get("ceiling placement").copied().unwrap_or(false),
+                },
+                approach,
+            );
         }
         let radius = data.get(&self.nests[k].record).map_or(1000.0, |r| nest_def(r).radius);
         let at = self.nests[k].at;
@@ -726,5 +730,20 @@ impl Sim {
         // F048805: a nest joins its faction's war manager list as it is made
         self.war_town_moved(crate::world::Place::Nest(self.nests.len() - 1));
         Some(name)
+    }
+}
+
+/// The loaded navmesh as a camp's layout asks it (F048909's F032171 / F032179 calls).
+struct CampNav<'a>(&'a kenshi_world::navmesh::NavWorld);
+
+impl kenshi_world::nest::CampMesh for CampNav<'_> {
+    /// F032171: a navmesh face a vertical ray 500 m up and down meets (as F045591 asks it).
+    fn on_mesh(&mut self, p: [f32; 3]) -> bool {
+        let m = kenshi_world::navmesh::METRES;
+        self.0.vertical_face(p.map(|v| v * m), 500.0).is_some()
+    }
+    fn closest(&mut self, p: [f32; 3], radius: f32, clearance: f32) -> Option<[f32; 3]> {
+        let m = kenshi_world::navmesh::METRES;
+        self.0.closest_point_clear(p.map(|v| v * m), radius * m, clearance * m).map(|(_, q)| q.map(|v| v / m))
     }
 }

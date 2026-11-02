@@ -73,21 +73,27 @@ pub struct State {
 /// tab a paragraph, its MyGUI colour tags ("#rrggbb", "##" a #) colouring what
 /// follows them, on into the next paragraphs.
 fn lines(commands: &mut Commands, parent: Entity, text: &str, font: &TextFont) {
+    lines_in(commands, parent, text, font, TEXT);
+}
+
+/// `lines` with another text colour (the stats window's description panels, on the light
+/// Kenshi_GenericTextBoxSkin: its dark text).
+pub(super) fn lines_in(commands: &mut Commands, parent: Entity, text: &str, font: &TextFont, base: Color) {
     let text_node = |s: &str, c: Color, j: Justify| {
         (Text::new(s.to_string()), font.clone(), TextColor(c), TextLayout::new(j, bevy::text::LineBreak::WordBoundary))
     };
-    let mut colour = TEXT;
+    let mut colour = base;
     for line in text.lines() {
         let row = match line.split('\t').collect::<Vec<_>>().as_slice() {
             [label, value, c] => {
                 let (lc, vc) = match *c {
-                    "v" => (TEXT, hud_ui::TAN),
+                    "v" => (base, hud_ui::TAN),
                     "c" => (hud_ui::TAN, hud_ui::TAN),
-                    "g" => (TEXT, hud_ui::GREEN),
-                    "r" => (TEXT, hud_ui::RED),
+                    "g" => (base, hud_ui::GREEN),
+                    "r" => (base, hud_ui::RED),
                     "t" => (hud_ui::DARK_RED, hud_ui::DARK_RED),
                     "h" => (hud_ui::DARK_RED, hud_ui::TAN),
-                    "k" => (hud_ui::TAN, TEXT),
+                    "k" => (hud_ui::TAN, base),
                     // a colour of its own ("#rrggbb", an item's grade line)
                     c if c.len() == 7 && c.starts_with('#') && u32::from_str_radix(&c[1..], 16).is_ok() => {
                         let v = hud_ui::tag(u32::from_str_radix(&c[1..], 16).unwrap_or(0));
@@ -98,7 +104,7 @@ fn lines(commands: &mut Commands, parent: Entity, text: &str, font: &TextFont) {
                         let hex = |s: &str| hud_ui::tag(u32::from_str_radix(s, 16).unwrap_or(0));
                         (hex(&c[1..7]), hex(&c[9..]))
                     }
-                    _ => (TEXT, TEXT),
+                    _ => (base, base),
                 };
                 let row = commands
                     .spawn(Node { width: Val::Percent(100.0), flex_direction: FlexDirection::Row, justify_content: JustifyContent::SpaceBetween, ..default() })

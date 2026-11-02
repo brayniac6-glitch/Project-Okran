@@ -30,14 +30,23 @@
 //! bases or characters); no faction raids another's town and nothing fights off-screen, so
 //! towns change hands only by the world states.
 //!
-//! Away squads walk their long-distance route (`kenshi_world::longpath`: the roads over 10000
-//! units when they pay at the faction's "road preference", F040644) at 60 units a second, the
-//! cap 90 while over 25000 from the target (F045434; campaigns x their "travel speed
-//! unloaded"), never over the mover's own 70 (F040640). One standing in a loaded zone, at
-//! least 178.5 units in from each side whose neighbour is not loaded, is made real (F045434,
-//! F051564 / F051565: its people kept for when it comes back) and walks its route on the
-//! navmesh; one whose zone unloads goes away again. A town's "roaming squads" are no world
-//! squads: they join the wandering squads spawned round the player (F048143, `spawn_homeless`).
+//! The world squads are the factions' platoons Kenshi keeps loaded and unloaded (Faction +0x210
+//! its active platoons, +0x228 its unloaded ones; Platoon +0x1d8 / +0x1e0): one here is an
+//! active platoon; one out of the loaded zones' squares 4 s (F036670; never while one of it
+//! carries someone) is unloaded when kept (F045424: "persistent", or on a campaign not over;
+//! F045437) and destroyed otherwise (F041607 -> F041606). Away (an UnloadedPlatoon, F045434)
+//! it walks its long-distance route (`kenshi_world::longpath`: the roads over 10000 units when
+//! they pay at the faction's "road preference", F040644) by its job: a campaign's at its
+//! "travel speed unloaded" (55 jog, 90 run, else 25), never over the mover's own 70 (F040640);
+//! one not kept is gone after 60 s. Standing 2 s in a loaded zone's square (F045414) it is
+//! made real again with its people (F045413, `make_real`) and walks its route on the navmesh.
+//! The world's own platoons (a town's residents, bar squads and prisoners, the wandering squads
+//! of the population tick, nests' squads: people of a platoon, no world squad's) leave the
+//! loaded zones the same way (`own_platoons_tick`): kept ones (residents, bar squads and
+//! prisoners are made persistent, F038260 / F051414; a wandering squad only with a unique)
+//! become a world squad standing by (`Goal::Stay`) till their zone loads again, the others are
+//! destroyed. A town's "roaming squads" are no world squads: they join the wandering squads
+//! spawned round the player (F048143, `spawn_homeless`).
 //! A campaign's forces set out from the faction's homes nearest the target and march on it;
 //! there, its phase (F050809, `campaign_phases`) decides: the assault (fighting the player's
 //! people) or leaving, won after the assault's hours or with the defenders quiet and the town
@@ -49,14 +58,31 @@ use kenshi_world::longpath::WorldGrid;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Away squads' walking speed (units a second): an unloaded platoon walking to its target
-/// (F045434, UnloadedPlatoon's tick, mode 6) caps its mover at 60, or 90 while the target is
-/// over 25000 units off; the mover goes at the lower of that and its own 70
-/// (AbstractMovementBase +0xb4, F040640). The base speed class 25.
-const SPEED: f32 = 60.0;
-const SPEED_FAR: f32 = 90.0;
+/// Away squads' walking speed (units a second): an unloaded platoon's tick (F045434) caps its
+/// mover (AbstractMovementBase +0xbc) at 0 and then by its job: going home or to a target with
+/// its campaign's "travel speed unloaded" (CampaignInstance +0x28, F050925; MoveSpeed: 1 JOG
+/// 55, 2 RUN 90, else 25 WALK), job 6 with any other 60, or 90 while the target is over 25000
+/// units off; the mover goes at the lower of that and its own 70 (+0xb4, F040640).
+const SPEED_WALK: f32 = 25.0;
+const SPEED_JOG: f32 = 55.0;
+const SPEED_RUN: f32 = 90.0;
+const SPEED_FAST: f32 = 60.0;
 const FAR_TARGET: f32 = 25000.0;
 const OWN_SPEED: f32 = 70.0;
+/// F045434: a kept platoon with no job nor target over this from home (9216) goes home.
+/// (Going home within 2000 of it, its mover is sent there, but with no target at a cap of 0.)
+const HOME_FAR: f32 = 9216.0;
+/// F045434: an unloaded platoon not kept is loaded after this many game seconds.
+const UNKEPT_SECS: f32 = 60.0;
+/// The margin of F045414 / F036670's zone square (0x1416e2bc0): an unloaded platoon inside it
+/// 2 s is loaded; an active one out of it 4 s unloads.
+const SQUARE_MARGIN: f32 = 170.0;
+const INSIDE_SECS: f32 = 2.0;
+const OUTSIDE_SECS: f32 = 4.0;
+/// "Slave only squad" (F044570's package for a slave split off).
+const SLAVE_ONLY_PACKAGE: &str = "5344-gamedata.base";
+/// "captured NPC" (F044570's package for anyone else split off).
+const CAPTURED_PACKAGE: &str = "CAPTURED_NPC";
 /// How far in from a side whose neighbour zone is not loaded an unloaded platoon must stand to
 /// be loaded (F045434's margin, 0x141718a0c), and how far past its zone's square it may stand
 /// (F051564: the square grown by 10 a side).
@@ -82,6 +108,10 @@ pub enum Goal {
     Campaign { campaign: String, target: [f32; 3], there: f32, hostile: bool },
     /// Going back (then gone).
     Home { to: [f32; 3] },
+    /// A platoon of the world's own (a town's residents, a wandering squad) kept while its
+    /// zone is not loaded (F045437): it stands by its job (F045434) and is a platoon of the
+    /// zone again once loaded (`make_real`).
+    Stay,
 }
 
 /// A squad of the world.
@@ -93,6 +123,7 @@ pub struct WorldSquad {
     pub pos: [f32; 3],
     pub route: Vec<[f32; 3]>,
     pub goal: Goal,
+    /// Its campaign's "travel speed unloaded" (MoveSpeed) as taken on (an older save's: 60 x it).
     pub speed: f32,
     pub strength: f32,
     /// Its people once made real (kept while away), and whether real now.
@@ -101,7 +132,9 @@ pub struct WorldSquad {
     pub alive: bool,
     /// Seconds to its next order while real.
     pub order_timer: f32,
-    /// Its campaign won: what it does now (`raid`), and the player's people it carries off.
+    /// Its campaign won while it loots food first (crate::raid's `loots_first`). An older
+    /// save's other victories (no longer made: a won campaign is over, F050820, its squads on
+    /// their retreat package): on loading it goes home (crate::save).
     #[serde(default)]
     pub won: Option<crate::raid::Victory>,
     #[serde(default)]
@@ -132,10 +165,54 @@ pub struct WorldSquad {
     /// platoon -> instance, emptied as the instance goes, F050875).
     #[serde(default)]
     pub campaign: Option<String>,
+    /// Platoon +0x115 "persistent": kept while unloaded (F045424). Set for a squad with a
+    /// unique among its people (F044599 / F044570: CHARACTER "unique", F036785), an
+    /// occupation's (Package_OccupyTown, F029010) and a SQUAD_TEMPLATE "persistent" one
+    /// (F044627; no record sets it); dropped by F050353 for one with no home nor campaign.
+    /// Campaigns' own squads are made without it (F050785 -> F038259, false).
+    #[serde(default)]
+    pub persistent: bool,
+    /// UnloadedPlatoon +0x60: its job while unloaded (UnloadedPlatoonJob: 0 none, 1 patrol
+    /// town, 2 patrol short range, 3 patrol long range, 4 go home, 5 travel to target, 6 travel
+    /// to target fast), chosen each tick (F045434).
+    #[serde(default)]
+    pub job: u8,
+    /// UnloadedPlatoon +0x7c: game seconds unloaded while not kept (it goes past 60: loaded,
+    /// F045434).
+    #[serde(default)]
+    pub idle: f32,
+    /// UnloadedPlatoon +0x78: seconds left standing in a loaded zone's square before it is
+    /// loaded (F045414: 2 each time it is outside, 5 as it is made, F045436).
+    #[serde(default = "five")]
+    pub inside: f32,
+    /// ActivePlatoon +0xb0: seconds left standing out of the loaded zones' squares before it
+    /// unloads (F036670: 4 each time it is inside or carries someone).
+    #[serde(default = "four")]
+    pub outside: f32,
+    /// A `Goal::Stay` squad's place as it was unloaded: its people come back where they stood,
+    /// moved as the squad moved.
+    #[serde(default)]
+    pub left_at: Option<[f32; 3]>,
+    /// UnloadedPlatoon +0x54: the game time of its last update while away (F045434 takes the
+    /// time since; none: not updated yet).
+    #[serde(default)]
+    pub last: Option<f32>,
+    /// Its place in its faction's list of loaded platoons (Faction +0x210: appended as each is
+    /// loaded, F041608 / F045524): the count of squads loaded before it.
+    #[serde(default)]
+    pub loaded_seq: u64,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn five() -> f32 {
+    5.0
+}
+
+fn four() -> f32 {
+    4.0
 }
 
 /// A town a squad may stand in or call home (Kenshi's TownBase): a town of the level, a nest
@@ -222,8 +299,9 @@ pub struct Request {
     pub tries: u32,
 }
 
-/// Campaign phases: on the way, the assault (its "pt2 AI leader"), over (retreating or gone
-/// home), victory.
+/// Campaign phases (CampaignInstance +0xc0): on the way, the assault (its "pt2 AI leader"),
+/// over (its "retreat AI leader": retreating or gone home), victory (DA_VICTORY_PHASE: no
+/// package of its own, F050810 loads none for it).
 pub const PHASE_APPROACH: u8 = 0;
 pub const PHASE_ASSAULT: u8 = 1;
 pub const PHASE_OVER: u8 = 2;
@@ -361,6 +439,26 @@ pub struct TownState {
 pub struct World {
     pub grid: Option<Arc<WorldGrid>>,
     pub squads: Vec<WorldSquad>,
+    /// Each platoon of the world's own (by its platoon number) its ActivePlatoon +0xb0: the
+    /// seconds left standing out of the loaded zones before it leaves (F036670; 4 as made,
+    /// F036681).
+    pub platoon_outside: std::collections::BTreeMap<usize, f32>,
+    /// The platoons F044570 made for people split off (by platoon number): whether each is
+    /// persistent (Platoon +0x115: the old one kept, or the person unique). (not saved, as
+    /// `platoon_outside`: after a load such a platoon is kept as `own_platoon_kept` reads it)
+    pub split_kept: std::collections::BTreeMap<usize, bool>,
+    /// Each platoon's patrol area (Platoon +0x1e8, by platoon number): made as Kenshi makes the
+    /// platoon (F045430), its ring set by F045432. (not saved: made again as the platoon is
+    /// next seen, its ring as its patrol next starts)
+    pub patrol_areas: std::collections::BTreeMap<usize, PatrolArea>,
+    /// The world's own platoons' places in their factions' lists of loaded platoons (Faction
+    /// +0x210, by platoon number; `WorldSquad::loaded_seq`'s count), as each is first seen
+    /// loaded. (not saved: an older one is put after those seen since)
+    pub platoon_seq: std::collections::BTreeMap<usize, u64>,
+    /// Each faction's unloaded platoons (Faction +0x228, by its name: the world squads away, in
+    /// the order they went) and its cursor (+0x23c), for the one updated each frame (F041590).
+    pub unloaded_of: std::collections::BTreeMap<String, Vec<usize>>,
+    pub unloaded_cursor: std::collections::BTreeMap<String, usize>,
     pub towns: Vec<TownState>,
     /// Unique characters (CHARACTER records) dead.
     pub dead_uniques: HashSet<String>,
@@ -416,12 +514,86 @@ pub struct World {
     pub(crate) war_ready: bool,
 }
 
+/// @fn F039087
+///
+/// A platoon's patrol area (Platoon +0x1e8, 0x40 bytes), what Task_Patrol's area order picks
+/// its next zone by (F048160, weights F048108).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatrolArea {
+    /// +0x00: the biome it patrols (the one it was made in, F048105).
+    pub biome: Option<usize>,
+    /// +0x08 / +0x0c: its home town's place (Platoon +0x178), when it has one.
+    pub centre: Option<[f32; 3]>,
+    /// +0x18 / +0x1c: the ring of zones round the centre it keeps to (F045432; 0 / 1 as made).
+    pub min: i32,
+    pub max: i32,
+    /// +0x30: SQUAD_TEMPLATE "patrol approaches towns" (true as made).
+    pub towns: bool,
+    /// +0x34: SQUAD_TEMPLATE "blood smell mult".
+    pub blood: f32,
+}
+
+impl PatrolArea {
+    /// @fn F045430
+    ///
+    /// A platoon's area as it is made (F039087's defaults, then F045430): the biome of the zone
+    /// it is made in, its home's place, its template's "patrol approaches towns" and "blood
+    /// smell mult" (a byte).
+    pub fn made(biome: Option<usize>, home: Option<[f32; 3]>, template: Option<&GameData>) -> PatrolArea {
+        let towns = template.and_then(|t| t.bools.get("patrol approaches towns").copied()).unwrap_or(true);
+        let blood = template.map_or(0.0, |t| (num(t, "blood smell mult") as i64 & 0xff) as f32);
+        PatrolArea { biome, centre: home, min: 0, max: 1, towns, blood }
+    }
+
+    /// @fn F048108
+    ///
+    /// The weight of zone `z` (its cell) for a patrol: a zone not loaded (cell +0xb0) 1; else by
+    /// the squads it holds (`squads`: roaming + beaten x 0.5, as F048140 counts): none 10, under
+    /// 2 5, else 1 (over 2, 1 / that), plus its blood smell x "blood smell mult" (not under 0);
+    /// with a centre, x by the ring the zone is in round the centre's zone (the larger of the
+    /// axis distances): nearer than `min` 0, at `min` or at `max` 5, between them 10, past
+    /// `max` 0. (not ported: the zones' blood smell, Zone +0x10 +0x20, which nothing in the port
+    /// keeps; taken as none)
+    pub fn weight(&self, z: (i32, i32), loaded: bool, squads: f32) -> f32 {
+        if !loaded {
+            return 1.0;
+        }
+        let mut w = if squads == 0.0 {
+            10.0
+        } else if squads < 2.0 {
+            5.0
+        } else {
+            1.0
+        };
+        if squads > 2.0 {
+            w /= squads;
+        }
+        if self.blood != 0.0 {
+            let smell = 0.0;
+            w = (w + smell * self.blood).max(0.0);
+        }
+        let Some(c) = self.centre else { return w };
+        let cz = kenshi_world::biome::zone_at(c[0], c[2]);
+        let d = (z.0 - cz.0).abs().max((z.1 - cz.1).abs());
+        let ring = if d < self.min {
+            0.0
+        } else if d == self.min || d == self.max {
+            5.0
+        } else if d < self.max {
+            10.0
+        } else {
+            0.0
+        };
+        ring * w
+    }
+}
+
 fn num(r: &GameData, k: &str) -> f32 {
     r.floats.get(k).copied().or_else(|| r.ints.get(k).map(|&v| v as f32)).unwrap_or(0.0)
 }
 
 /// A campaign's field through its "inherits from" chain (its own first).
-fn campaign_num(data: &GameDataContainer, c: &GameData, k: &str) -> f32 {
+pub(crate) fn campaign_num(data: &GameDataContainer, c: &GameData, k: &str) -> f32 {
     let mut seen = 0;
     let mut cur = Some(c);
     while let Some(r) = cur {
@@ -476,6 +648,11 @@ pub(crate) fn campaign_refs(data: &GameDataContainer, c: &GameData, cat: &str) -
     let mut out = Vec::new();
     walk(data, c, cat, &mut out, 0);
     out
+}
+
+/// A campaign's "squads to use" templates (its own and its bases', `campaign_refs`).
+pub fn campaign_squads_to_use(data: &GameDataContainer, c: &GameData) -> Vec<String> {
+    campaign_refs(data, c, "squads to use").into_iter().map(|(t, _)| t).collect()
 }
 
 /// @fn F038257
@@ -803,10 +980,19 @@ impl Sim {
         (came, gone)
     }
 
-    /// Whether a world squad at `p` stands where an unloaded platoon is loaded (F045434): in a
-    /// loaded zone, its square grown by 10 a side and moved in by 178.5 on each side whose
-    /// neighbour is not loaded (F051564 / F051565).
+    /// Whether a world squad at `p` stands where an unloaded platoon stops to be loaded
+    /// (F045434): in a loaded zone, its square grown by 10 a side and moved in by 178.5 on each
+    /// side whose neighbour is not loaded (F051564 / F051565).
     fn loads_here(&self, p: [f32; 3]) -> bool {
+        self.in_zone_square(p, LOAD_MARGIN)
+    }
+
+    /// @fn F051564
+    /// @fn F051565
+    ///
+    /// Whether `p` stands in a loaded zone's square (Zone +0xe8..: grown by 10 a side), moved in
+    /// by `margin` on each side whose neighbour is not loaded (Zone +0xb0 / +0xb1).
+    fn in_zone_square(&self, p: [f32; 3], margin: f32) -> bool {
         let z = kenshi_world::zone_of(p[0], p[2]);
         if !self.live_zones.contains_key(&z) {
             return false;
@@ -816,16 +1002,16 @@ impl Sim {
         let tiles = kenshi_world::navmesh::TILES;
         let cut = |n: (i32, i32)| (0..tiles).contains(&n.0) && (0..tiles).contains(&n.1) && !self.live_zones.contains_key(&n);
         if cut((z.0 - 1, z.1)) {
-            x0 += LOAD_MARGIN;
+            x0 += margin;
         }
         if cut((z.0 + 1, z.1)) {
-            x1 -= LOAD_MARGIN;
+            x1 -= margin;
         }
         if cut((z.0, z.1 - 1)) {
-            z0 += LOAD_MARGIN;
+            z0 += margin;
         }
         if cut((z.0, z.1 + 1)) {
-            z1 -= LOAD_MARGIN;
+            z1 -= margin;
         }
         x0 <= p[0] && p[0] <= x1 && z0 <= p[2] && p[2] <= z1
     }
@@ -925,7 +1111,7 @@ impl Sim {
         // its home: the town it is made at (a campaign's origin)
         let home = (0..self.towns.len()).find(|&t| self.towns[t].position == at);
         let nest_home = if home.is_none() { (0..self.nests.len()).find(|&n| self.nests[n].at == at) } else { None };
-        let mut s = WorldSquad { template: template.to_string(), faction, pos: at, route: Vec::new(), goal, speed, strength, members: Vec::new(), active: false, alive: true, order_timer: 0.0, won: None, captives: Vec::new(), announced: false, side: None, arrived: false, home, nest_home, able: true, campaign: None };
+        let mut s = WorldSquad { template: template.to_string(), faction, pos: at, route: Vec::new(), goal, speed, strength, members: Vec::new(), active: false, alive: true, order_timer: 0.0, won: None, captives: Vec::new(), announced: false, side: None, arrived: false, home, nest_home, able: true, campaign: None, persistent: false, job: 0, idle: 0.0, inside: five(), outside: four(), left_at: None, last: None, loaded_seq: 0 };
         s.route = self.route_for(&s);
         self.world.squads.push(s);
         self.world.squads.len() - 1
@@ -938,6 +1124,7 @@ impl Sim {
             Goal::Raid { town } => self.towns.get(*town).map_or([0.0; 3], |t| t.position),
             Goal::Campaign { target, .. } => *target,
             Goal::Home { to } => *to,
+            Goal::Stay => [0.0; 3],
         }
     }
 
@@ -945,6 +1132,9 @@ impl Sim {
     /// (F040645 / F040644, `kenshi_world::roads`: over 10000 units away, the roads when they pay
     /// at its faction's "road preference"; none, no roads, as "No Faction".)
     fn route_for(&self, s: &WorldSquad) -> Vec<[f32; 3]> {
+        if matches!(s.goal, Goal::Stay) {
+            return Vec::new();
+        }
         let to = self.goal_point(&s.goal);
         let preference = s.faction.as_deref().and_then(|f| self.data.get(f)).and_then(|f| f.floats.get("road preference").copied()).unwrap_or(0.0);
         self.world.grid.as_ref().map(|g| g.route_with(s.pos, to, preference)).unwrap_or_else(|| vec![to])
@@ -1012,6 +1202,10 @@ impl Sim {
         for c in std::mem::take(&mut self.world.pending_deaths) {
             self.unique_died(&c);
         }
+        // the platoons made since: their patrol areas (F038259 / F038271 -> F045430)
+        self.patrol_areas_made();
+        // the factions' ticks, each frame (F041608)
+        self.factions_frame(dt);
         self.world.timer += dt;
         if self.world.timer < 1.0 {
             return;
@@ -1040,32 +1234,88 @@ impl Sim {
             }
             // (an older save's patrols and raids: gone)
             if matches!(self.world.squads[k].goal, Goal::Patrol { .. } | Goal::Raid { .. }) {
-                self.legacy_gone(k);
+                self.destroy_squad(k);
                 continue;
             }
             if self.world.squads[k].active {
                 self.real_squad(k, dt);
-                // its zone unloaded: it goes away (its zone's content saved, an unloaded
-                // platoon walking on)
-                let s = &self.world.squads[k];
-                if s.alive && s.active && !self.live_zones.contains_key(&kenshi_world::zone_of(s.pos[0], s.pos[2])) {
-                    self.send_away(k);
-                }
-            } else {
-                self.away_squad(k, dt);
-                let s = &self.world.squads[k];
-                // (the navmesh there in: the zone's content loaded)
-                let loaded = self.nav.closest_point(s.pos.map(|v| v * kenshi_world::navmesh::METRES), 200.0 * kenshi_world::navmesh::METRES).is_some();
-                if s.alive && self.loads_here(s.pos) && loaded {
-                    self.make_real(k);
-                }
             }
         }
     }
 
-    /// A squad of an older save's goal Kenshi has not (a town's patrol abroad, a town raid):
-    /// gone, its people with it.
-    fn legacy_gone(&mut self, k: usize) {
+    /// @fn F041608
+    /// @fn F041590
+    ///
+    /// The factions' ticks, each frame (Faction::update, F041608): their active platoons'
+    /// checks on their zones (F041607: the world squads loaded, `active_zone_check`; the
+    /// world's own platoons, `own_platoons_tick`), then one unloaded platoon of each faction
+    /// (F041590): the one at its cursor (Faction +0x23c) in its list of unloaded platoons
+    /// (+0x228, in the order they were unloaded or made away) updated with its own time since
+    /// its last update (UnloadedPlatoon +0x54, `unloaded_tick`); one its update loads leaves
+    /// the list, the cursor staying, else the cursor moves on; past the list's end it goes back
+    /// to the start with none updated that frame. (assumption) The factions in their names'
+    /// order (FactionManager's list is not traced).
+    fn factions_frame(&mut self, dt: f32) {
+        // (harness) a run with no camera and no player character has no zones loaded (Kenshi
+        // always has its camera's): none of its platoons leaves
+        if !self.live_zones.is_empty() {
+            for k in 0..self.world.squads.len() {
+                let s = &self.world.squads[k];
+                if s.alive && s.active && !matches!(s.goal, Goal::Patrol { .. } | Goal::Raid { .. }) {
+                    self.active_zone_check(k, dt);
+                }
+            }
+            self.own_platoons_tick(dt);
+        }
+        // the unloaded lists: those gone or loaded off, those newly away on (by squad number)
+        let away = |s: &WorldSquad| s.alive && !s.active && !matches!(s.goal, Goal::Patrol { .. } | Goal::Raid { .. });
+        let squads = &self.world.squads;
+        let mut listed: HashSet<usize> = HashSet::new();
+        for list in self.world.unloaded_of.values_mut() {
+            list.retain(|&k| squads.get(k).is_some_and(away));
+            listed.extend(list.iter().copied());
+        }
+        let now = self.t;
+        for k in 0..self.world.squads.len() {
+            if listed.contains(&k) || !away(&self.world.squads[k]) {
+                continue;
+            }
+            let f = self.world.squads[k].faction.clone().unwrap_or_default();
+            self.world.unloaded_of.entry(f).or_default().push(k);
+            self.world.squads[k].last = Some(now);
+        }
+        let factions: Vec<String> = self.world.unloaded_of.keys().cloned().collect();
+        for f in factions {
+            let list = &self.world.unloaded_of[&f];
+            let c = self.world.unloaded_cursor.get(&f).copied().unwrap_or(0);
+            if c >= list.len() {
+                self.world.unloaded_cursor.insert(f, 0);
+                continue;
+            }
+            let k = list[c];
+            let since = now - self.world.squads[k].last.unwrap_or(now);
+            self.world.squads[k].last = Some(now);
+            self.unloaded_tick(k, since);
+            if self.world.squads.get(k).is_some_and(away) {
+                self.world.unloaded_cursor.insert(f, c + 1);
+            } else if let Some(list) = self.world.unloaded_of.get_mut(&f) {
+                list.remove(c);
+            }
+        }
+    }
+
+    /// The next place in the factions' lists of loaded platoons (`WorldSquad::loaded_seq`).
+    fn next_loaded_seq(&self) -> u64 {
+        self.world.squads.iter().map(|s| s.loaded_seq).chain(self.world.platoon_seq.values().copied()).max().unwrap_or(0) + 1
+    }
+
+
+    /// @fn F041606
+    ///
+    /// A squad destroyed (Faction::destroyPlatoon): gone, its people with it. So go an unkept
+    /// squad leaving the loaded world (F041607) and an older save's of a goal Kenshi has not (a
+    /// town's patrol abroad, a town raid).
+    fn destroy_squad(&mut self, k: usize) {
         self.world.squads[k].alive = false;
         self.world.squads[k].active = false;
         for m in self.world.squads[k].members.clone() {
@@ -1075,14 +1325,632 @@ impl Sim {
         }
     }
 
-    /// An away squad walks its route; arriving, its goal.
-    fn away_squad(&mut self, k: usize, dt: f32) {
+    /// @fn F045424
+    ///
+    /// Whether world squad `k` is kept while away (Platoon::isPersistent): "persistent"
+    /// (+0x115), or on a campaign of its faction's war manager (its map, F028862) not over
+    /// (CampaignInstance +0xc0 not 2). (Platoon +0x118 type 3 and an active platoon with no
+    /// people, which Kenshi leaves out, are not world squads here.) (an older save's squad
+    /// already away with captives is kept until home, as such saves had it)
+    pub(crate) fn squad_kept(&self, k: usize) -> bool {
+        let s = &self.world.squads[k];
+        s.persistent || s.campaign.as_ref().and_then(|c| self.world.phases.get(c)).is_some_and(|p| p.phase != PHASE_OVER) || (!s.active && !s.captives.is_empty())
+    }
+
+    /// @fn F044481
+    ///
+    /// Squad `k`'s target (Platoon +0xb8, a hand; none: its +0xc0 NULL_ITEM): on a campaign
+    /// (the war manager's map, F028570: the instance's target) where it marches; going home with
+    /// its way left, the town it goes to; else none. (assumption) The going-home one:
+    /// Task_GoHomeTown (F031066) walks a squad to its target when it has one, else to its home
+    /// (F04bcb3 +0x30), and F045434 moves an unloaded one going home only with a target; no
+    /// writer of +0xb8 is found in the campaign's code (F050809 / F050820 / F050821 / F050875),
+    /// so a retreating squad is taken to have its home town as its target.
+    pub(crate) fn squad_target(&self, k: usize) -> Option<[f32; 3]> {
+        let s = &self.world.squads[k];
+        match &s.goal {
+            Goal::Campaign { target, .. } if s.campaign.as_ref().is_some_and(|c| self.world.phases.contains_key(c)) => Some(*target),
+            Goal::Home { to } if !s.route.is_empty() => Some(*to),
+            _ => None,
+        }
+    }
+
+    /// @fn F036670
+    ///
+    /// An active platoon's check on its zone (ActivePlatoon +0xb0, `timer`), from its place
+    /// `at` (+0xb4: its leader's): with the timer under 4.5 one of its people carrying someone
+    /// keeps it 4 s more; standing off the zones' grid it waits 5 s (no zone); its place inside
+    /// a loaded zone's square moved in 170 at its unloaded sides (F051564) keeps it 4 s more;
+    /// else the timer runs down by the frame's time. Whether it stays.
+    fn zone_timer(&self, at: [f32; 3], members: &[usize], timer: &mut f32, dt: f32) -> bool {
+        let tiles = kenshi_world::navmesh::TILES;
+        let z = kenshi_world::zone_of(at[0], at[2]);
+        if *timer < 4.5 && members.iter().any(|&m| !self.folk[m].dead && self.folk[m].carrying.is_some()) {
+            *timer = OUTSIDE_SECS;
+            return true;
+        }
+        if !(0..tiles).contains(&z.0) || !(0..tiles).contains(&z.1) {
+            *timer = 5.0;
+            return true;
+        }
+        if self.in_zone_square(at, SQUARE_MARGIN) {
+            *timer = OUTSIDE_SECS;
+            return true;
+        }
+        *timer -= dt;
+        *timer >= 0.0
+    }
+
+    /// @fn F044487
+    ///
+    /// The platoon's leader as its zone checks read it (ActivePlatoon +0xa0, else its stand-in
+    /// +0xa8): its leader when up and no slave; else the first of its people up whose zone is
+    /// loaded; else its leader (or none). Its leader: the first of `members` of the leader's
+    /// role, else the first.
+    fn zone_leader(&self, members: &[usize]) -> Option<usize> {
+        let leader = members.iter().copied().find(|&m| self.folk[m].role == 5).or(members.first().copied());
+        let up = |m: usize| !self.folk[m].dead && !self.folk[m].down && self.folk[m].slave.is_none();
+        if let Some(l) = leader.filter(|&l| up(l)) {
+            return Some(l);
+        }
+        members
+            .iter()
+            .copied()
+            .find(|&m| {
+                let q = self.folk[m].mover.position_units();
+                up(m) && self.live_zones.contains_key(&kenshi_world::zone_of(q[0], q[2]))
+            })
+            .or(leader)
+    }
+
+    /// @fn F044636
+    ///
+    /// Whether person `m` has wandered out of the loaded zones: not on screen (Character
+    /// +0x1a9, `Person::on_screen`, F039194) and out of a loaded zone's square moved in 170
+    /// (F051564).
+    fn wandered_out(&self, m: usize) -> bool {
+        !self.folk[m].on_screen && !self.in_zone_square(self.folk[m].mover.position_units(), SQUARE_MARGIN)
+    }
+
+    /// @fn F045430
+    /// @fn F038259
+    /// @fn F048105
+    ///
+    /// Each platoon of the world's people has its patrol area made with it (F038259 and the bar
+    /// squads' F038271 -> F045430, `PatrolArea::made`): the biome of the zone its first person
+    /// stands in, its home town's place (`home_town`), its template's values. (stand-in) Made
+    /// here as the platoon is first seen, the frame it is made.
+    fn patrol_areas_made(&mut self) {
+        let mut new: Vec<(usize, usize)> = Vec::new();
+        for p in &self.folk {
+            if p.player || p.dead {
+                continue;
+            }
+            if let Some(pl) = p.platoon
+                && !self.world.patrol_areas.contains_key(&pl)
+                && !new.iter().any(|(q, _)| *q == pl)
+            {
+                new.push((pl, p.id));
+            }
+        }
+        for (pl, m) in new {
+            let at = self.folk[m].mover.position_units();
+            let area = self.patrol_area_at(pl, m, at);
+            self.world.patrol_areas.insert(pl, area);
+            // (F045524 / F041608) its place in its faction's loaded platoons
+            if self.folk[m].world_squad.is_none() && !self.folk[m].away {
+                let seq = self.next_loaded_seq();
+                self.world.platoon_seq.insert(pl, seq);
+            }
+        }
+    }
+
+    /// F045430's area for platoon `pl` (person `m` of it) made at `at`.
+    fn patrol_area_at(&self, pl: usize, m: usize, at: [f32; 3]) -> PatrolArea {
+        let z = kenshi_world::biome::zone_at(at[0], at[2]);
+        let biome = self.population.as_ref().and_then(|pop| kenshi_world::biome::biome_of_zone(&pop.map, &pop.biomes, z.0, z.1));
+        let home = self.home_town(m).map(|t| self.towns[t].position);
+        let template = self.squad_template.get(&pl).and_then(|t| self.data.get(t));
+        PatrolArea::made(biome, home, template)
+    }
+
+    /// @fn F045432
+    ///
+    /// Platoon `pl`'s order state (+0x1e8): its patrol area (made where it stands, `at`, when
+    /// it has none yet: F039087, F045430) given the ring `min` / `max`.
+    pub(crate) fn set_patrol_ring(&mut self, pl: usize, m: usize, at: [f32; 3], min: i32, max: i32) {
+        if !self.world.patrol_areas.contains_key(&pl) {
+            let area = self.patrol_area_at(pl, m, at);
+            self.world.patrol_areas.insert(pl, area);
+        }
+        if let Some(a) = self.world.patrol_areas.get_mut(&pl) {
+            if (a.min, a.max) != (min, max) && std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                eprintln!("world: platoon {pl} order state (patrol ring) {} / {} -> {min} / {max}", a.min, a.max);
+            }
+            a.min = min;
+            a.max = max;
+        }
+    }
+
+    /// @fn F044570
+    /// @fn F045524
+    /// @fn F036785
+    /// @fn F028599
+    ///
+    /// ActivePlatoon's "_putTheSpecialCharactersInNewSquads", which F044571 runs first for a
+    /// platoon of two or more with one of its people carried (+0x3d4), caged (+0x2f8 2) or
+    /// held (+0x320). Each of its people `members`, in order: one whose owner (+0x330, a
+    /// character or platoon: `Slavery::owner`) is a platoon loaded (+0x1d8) stays; else one
+    /// caged, or carried (+0x388) by someone not its ally (Character vtable 0x3f0: F041495) or
+    /// by one of the player's, is taken out: while the platoon is not kept (F045424) or has
+    /// more than one left, into a platoon of its own made where it stands (F045524), persistent
+    /// (+0x115) when the old one is kept or it is unique (F036785), its target and home the
+    /// old one's; then (the platoon loaded) put on "Slave only squad" (5344-gamedata.base) as a
+    /// slave (F039148 1), else on "captured NPC" (CAPTURED_NPC) (F028599). Of a world squad
+    /// `k` it leaves the squad. (assumption) The world's own platoons have no ActivePlatoon
+    /// +0xe8 (both F044571 and F044570 do nothing with one). The rest of `members`.
+    fn split_special(&mut self, members: &[usize], kept: bool, k: Option<usize>) -> Vec<usize> {
+        let mut left: Vec<usize> = members.to_vec();
+        let special = |m: usize| {
+            let p = &self.folk[m];
+            p.carried_by.is_some() || p.prison.as_ref().is_some_and(|r| !r.out)
+        };
+        if members.len() < 2 || !members.iter().any(|&m| special(m)) {
+            return left;
+        }
+        let data = self.data.clone();
+        for &m in members {
+            // its owner's platoon loaded: it stays
+            let owner = self.folk[m].slave.as_ref().and_then(|s| s.owner);
+            if owner.is_some_and(|o| self.folk.iter().any(|q| q.platoon == Some(o) && !q.away && !q.dead)) {
+                continue;
+            }
+            let carried = self.folk[m].carried_by.is_some_and(|c| {
+                let fm = self.folk[m].faction.as_deref();
+                let fc = self.folk[c].faction.as_deref();
+                let ally = fm.is_some() && (fm == fc || fm.and_then(|f| self.relations.get(f)).is_some_and(|r| r.is_ally(fc)));
+                !ally || self.folk[c].player
+            });
+            let caged = self.folk[m].prison.as_ref().is_some_and(|r| !r.out);
+            if !caged && !carried {
+                continue;
+            }
+            if !kept || left.len() != 1 {
+                // F045524: a platoon of its own
+                let unique = self.folk[m].character.as_deref().and_then(|c| data.get(c)).is_some_and(|r| r.bools.get("unique").copied().unwrap_or(false));
+                let pid = self.bar_states.len();
+                self.bar_states.push(None);
+                if let Some(t) = self.folk[m].platoon.and_then(|old| self.squad_template.get(&old).cloned()) {
+                    self.squad_template.insert(pid, t);
+                }
+                self.world.split_kept.insert(pid, kept || unique);
+                left.retain(|&x| x != m);
+                if let Some(k) = k {
+                    self.world.squads[k].members.retain(|&x| x != m);
+                }
+                if let Some(pop) = self.population.as_mut() {
+                    for (ms, _, _) in pop.squads.iter_mut() {
+                        ms.retain(|&x| x != m);
+                    }
+                }
+                for n in self.nests.iter_mut() {
+                    n.members.retain(|&x| x != m);
+                }
+                let p = &mut self.folk[m];
+                p.platoon = Some(pid);
+                p.world_squad = None;
+                p.role = 5;
+                if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                    eprintln!("world: {m} ({}) split off into platoon {pid} ({}, {})", if caged { "caged" } else { "carried" }, if kept || unique { "kept" } else { "not kept" }, if self.slave_state(m) == crate::slavery::IS_SLAVE { "Slave only squad" } else { "captured NPC" });
+                }
+            }
+            // F028599: its AI's package
+            let pkg = if self.slave_state(m) == crate::slavery::IS_SLAVE { SLAVE_ONLY_PACKAGE } else { CAPTURED_PACKAGE };
+            self.set_package(m, pkg);
+        }
+        left
+    }
+
+    /// @fn F044571
+    /// @fn F044557
+    ///
+    /// ActivePlatoon's last check before it leaves (F036680, once its zone timer has run out),
+    /// with its people `members` and whether it is kept (F045424): kept, it stays while one of
+    /// them is on screen (+0x1a9, `Person::on_screen`). Not kept, each of its
+    /// people out of the loaded zones is destroyed ("wandered out of zone", F044557), and so is
+    /// each within 600 units of its leader (F044487) when the leader is out ("leader wandered
+    /// out of zone"); it stays while one is left. Before it, `split_special` (F044570) has
+    /// given the caged and carried their own platoons. Whether it stays.
+    fn wander_check(&mut self, members: &[usize], kept: bool) -> bool {
+        if members.is_empty() {
+            return false;
+        }
+        if kept {
+            return members.iter().any(|&m| self.folk[m].on_screen);
+        }
+        let leader = self.zone_leader(members);
+        let leader_out = leader.is_some_and(|l| self.wandered_out(l));
+        let lead_at = leader.map(|l| self.folk[l].mover.position_units());
+        let mut left = false;
+        for &m in members {
+            let q = self.folk[m].mover.position_units();
+            let near = lead_at.is_some_and(|a| (a[0] - q[0]).powi(2) + (a[1] - q[1]).powi(2) + (a[2] - q[2]).powi(2) < 360000.0);
+            if self.wandered_out(m) || (leader_out && near) {
+                crate::sim::destroy_body(&mut self.folk, &mut self.world, m);
+            } else {
+                left = true;
+            }
+        }
+        left
+    }
+
+    /// @fn F036680
+    /// @fn F041607
+    /// @fn F041606
+    /// @fn F045437
+    ///
+    /// An active world squad's check on its zone (`zone_timer`, from its leader's place), as its
+    /// faction's tick runs it (F041608 -> F041607): once the timer has run out and F044571 does
+    /// not keep it, the faction unloads it (F045437) when kept (F045424), else destroys it with
+    /// its people (F041606). So a squad carrying one of the player's people (whose zones are
+    /// loaded anyway, F039110 -> F051614) never goes off-screen.
+    fn active_zone_check(&mut self, k: usize, dt: f32) {
+        let members: Vec<usize> = self.world.squads[k].members.iter().copied().filter(|&m| !self.folk[m].dead && !self.folk[m].away).collect();
+        let at = self.zone_leader(&members).map_or(self.world.squads[k].pos, |l| self.folk[l].mover.position_units());
+        let mut timer = self.world.squads[k].outside;
+        let stays = self.zone_timer(at, &members, &mut timer, dt);
+        self.world.squads[k].outside = timer;
+        if stays {
+            return;
+        }
+        let kept = self.squad_kept(k);
+        let members = self.split_special(&members, kept, Some(k));
+        if self.wander_check(&members, kept) {
+            return;
+        }
+        if kept {
+            self.send_away(k);
+        } else {
+            if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                eprintln!("world: squad {k} ({}) left the loaded world unkept: gone", self.world.squads[k].template);
+            }
+            self.destroy_squad(k);
+        }
+    }
+
+    /// The world's own platoons here: each platoon number's people standing in the world (not
+    /// away, not dead), none of them the player's nor of a world squad, in the order made.
+    fn own_platoons(&self) -> std::collections::BTreeMap<usize, Vec<usize>> {
+        let mut of: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        let mut skip: HashSet<usize> = HashSet::new();
+        for p in &self.folk {
+            let Some(pid) = p.platoon else { continue };
+            if p.player || p.world_squad.is_some() {
+                skip.insert(pid);
+            } else if !p.away && !p.dead {
+                of.entry(pid).or_default().push(p.id);
+            }
+        }
+        of.retain(|pid, _| !skip.contains(pid));
+        of
+    }
+
+    /// @fn F044526
+    ///
+    /// One of the world's own platoons' home (Platoon vtable 0x98 +0x30): a homeless squad's as
+    /// it was made (F048137: a town or a nest), a nest's squads' nest, else its leader's town
+    /// (`home_town`).
+    pub(crate) fn own_platoon_home(&self, members: &[usize]) -> Option<Place> {
+        // a homeless squad: its home as made, none if it had none (its people's destination is
+        // only where they wander)
+        if let Some(pop) = self.population.as_ref()
+            && pop.squads.iter().any(|(ms, _, _)| members.iter().any(|m| ms.contains(m)))
+        {
+            return members.iter().find_map(|m| pop.home_town.get(m).copied()).map(|h| match h {
+                Ok(t) => Place::Town(t),
+                Err(n) => Place::Nest(n),
+            });
+        }
+        if let Some(n) = self.nests.iter().position(|n| members.iter().any(|m| n.members.contains(m))) {
+            return Some(Place::Nest(n));
+        }
+        let lead = self.zone_leader(members)?;
+        self.home_town(lead).map(Place::Town)
+    }
+
+    /// Whether the platoon of `members` is a wandering squad of the population tick (F048137)
+    /// or a nest's.
+    fn wanderers(&self, members: &[usize]) -> bool {
+        let homeless = self.population.as_ref().is_some_and(|pop| pop.squads.iter().any(|(m, _, _)| m.iter().any(|x| members.contains(x))));
+        homeless || self.nests.iter().any(|n| members.iter().any(|m| n.members.contains(m)))
+    }
+
+    /// @fn F045424
+    /// @fn F044627
+    /// @fn F038260
+    ///
+    /// Whether one of the world's own platoons is kept while its zone is not loaded
+    /// (Platoon::isPersistent, +0x115 as it was made): a town's residents and its prisoners
+    /// (Town::distributeResidents, F048907 -> F038260 -> F038259 with "persistent" true) and
+    /// its bar squads (F051414 -> F038271, true) are; a wandering squad (F048135 / F048138 ->
+    /// F038259, false) only with a unique among its people (F044627: its leader unique;
+    /// F044599: a unique among them as it is beaten). ((harness) the examples' own squads, made
+    /// as a town's, are kept)
+    pub(crate) fn own_platoon_kept(&self, members: &[usize]) -> bool {
+        // one F044570 made: as it was made
+        if let Some(&kept) = members.first().and_then(|&m| self.folk[m].platoon).and_then(|pid| self.world.split_kept.get(&pid)) {
+            return kept;
+        }
+        if !self.wanderers(members) {
+            return true;
+        }
+        members.iter().any(|&m| {
+            let p = &self.folk[m];
+            p.character.as_deref().and_then(|c| self.data.get(c)).is_some_and(|r| r.bools.get("unique").copied().unwrap_or(false))
+        })
+    }
+
+    /// @fn F036680
+    /// @fn F041607
+    /// @fn F041606
+    /// @fn F045437
+    /// @fn F044540
+    ///
+    /// The faction's tick over its active platoons (F041608 -> F041607), each frame, for the
+    /// world's own platoons (`own_platoons`: towns' residents, bar squads and prisoners,
+    /// wandering squads, nests' squads): each one's zone timer
+    /// (`zone_timer`, from its leader's place, F044487); run out, F044571 (`wander_check`) and
+    /// then unloaded when kept (`own_platoon_kept`; F045437: a world squad standing by,
+    /// `Goal::Stay`) or destroyed with its people (F041606; out of the wandering squads
+    /// counted and its home town's list, F044540).
+    pub(crate) fn own_platoons_tick(&mut self, dt: f32) {
+        let platoons = self.own_platoons();
+        self.world.platoon_outside.retain(|pid, _| platoons.contains_key(pid));
+        for (pid, members) in platoons {
+            let at = self.zone_leader(&members).map_or([0.0; 3], |l| self.folk[l].mover.position_units());
+            let mut timer = self.world.platoon_outside.get(&pid).copied().unwrap_or(OUTSIDE_SECS);
+            let stays = self.zone_timer(at, &members, &mut timer, dt);
+            self.world.platoon_outside.insert(pid, timer);
+            if stays {
+                continue;
+            }
+            let kept = self.own_platoon_kept(&members);
+            let members = self.split_special(&members, kept, None);
+            if self.wander_check(&members, kept) {
+                continue;
+            }
+            self.world.platoon_outside.remove(&pid);
+            if kept {
+                self.unload_platoon(pid, &members, at);
+            } else {
+                if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                    eprintln!("world: platoon {pid} ({:?}) left the loaded world unkept: gone", self.squad_template.get(&pid));
+                }
+                for &m in &members {
+                    crate::sim::destroy_body(&mut self.folk, &mut self.world, m);
+                }
+                self.platoon_gone(&members);
+            }
+        }
+    }
+
+    /// A platoon of the world's own gone (its people `members` destroyed): out of the
+    /// wandering squads counted (F048137's existing squads, the town's roaming list, F044540).
+    fn platoon_gone(&mut self, members: &[usize]) {
+        let folk = &self.folk;
+        if let Some(pop) = self.population.as_mut() {
+            pop.squads.retain(|(m, _, _)| !m.iter().any(|x| members.contains(x)) || m.iter().any(|&x| !folk[x].away));
+        }
+    }
+
+    /// @fn F045437
+    ///
+    /// One of the world's own platoons unloaded (Platoon::unload): a world squad standing by
+    /// (`Goal::Stay`) at its leader's place `at`, kept (persistent), its people away with it,
+    /// its home its people's (F044526 +0x30: a town, else a nest). The slot of a dead squad
+    /// that stood by is taken again for it.
+    fn unload_platoon(&mut self, pid: usize, members: &[usize], at: [f32; 3]) {
+        let lead = self.zone_leader(members).unwrap_or(members[0]);
+        let homeless = self.population.as_ref().and_then(|pop| pop.squads.iter().find(|(m, _, _)| m.iter().any(|x| members.contains(x))).map(|(_, _, t)| t.clone()));
+        let template = self.squad_template.get(&pid).cloned().or(homeless).unwrap_or_default();
+        let faction = self.folk[lead].faction.clone();
+        let home = self.home_town(lead);
+        let nest_home = if home.is_none() {
+            self.nests.iter().position(|n| members.iter().any(|m| n.members.contains(m))).or_else(|| {
+                self.population.as_ref().and_then(|pop| {
+                    members.iter().find_map(|m| match pop.home_town.get(m) {
+                        Some(Err(n)) => Some(*n),
+                        _ => None,
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        let s = WorldSquad { template, faction, pos: at, route: Vec::new(), goal: Goal::Stay, speed: 0.0, strength: 0.0, members: members.to_vec(), active: false, alive: true, order_timer: 0.0, won: None, captives: Vec::new(), announced: false, side: None, arrived: false, home, nest_home, able: true, campaign: None, persistent: true, job: 0, idle: 0.0, inside: five(), outside: four(), left_at: Some(at), last: None, loaded_seq: 0 };
+        let k = match (0..self.world.squads.len()).find(|&k| !self.world.squads[k].alive && matches!(self.world.squads[k].goal, Goal::Stay)) {
+            Some(k) => {
+                self.world.squads[k] = s;
+                k
+            }
+            None => {
+                self.world.squads.push(s);
+                self.world.squads.len() - 1
+            }
+        };
+        for &m in members {
+            self.folk[m].world_squad = Some(k);
+            self.folk[m].away = true;
+        }
+        if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+            eprintln!("world: platoon {pid} ({}) unloaded as squad {k} at {at:?}", self.world.squads[k].template);
+        }
+    }
+
+    /// @fn F045434
+    /// @fn F045414
+    /// @fn F028550
+    /// @fn F050353
+    /// @fn F045411
+    ///
+    /// UnloadedPlatoon::update for an away squad, as its faction's tick comes to it (one a
+    /// frame, `factions_frame`, F041590) with the game seconds since its last (+0x50):
+    /// - standing in a loaded zone's square moved in 170 (F045414) 2 s (5 as it is made), it is
+    ///   loaded (F045413, `make_real`; (harness) once the zone's navmesh is in);
+    /// - not kept (F045424): after 60 s it is loaded (F045413) where it stands, an active
+    ///   platoon with no people made in a zone not loaded, and destroyed 4 s on (F036670,
+    ///   F044571, F041607 -> F041606); standing meanwhile (here still on the unloaded list,
+    ///   the moment it goes taken at its next update);
+    /// - in a loaded zone moved in 178.5 (F051565) its mover stops;
+    /// - its job (+0x60): on a campaign (the war manager's map) travel to target (5, the
+    ///   instance's vtable 0x60) at its "travel speed unloaded" (+0x28, vtable 0x90); else its
+    ///   AI package's "unloaded func" (F028550: AI +0x48 +0x78). Not kept, no job is patrol
+    ///   short range (2). Kept with none: with no target, over 9216 from home it goes home (4),
+    ///   else (vtable 0xe8, F050353) one with no home and no campaign past assembling is no
+    ///   longer persistent (F045411); with a target, it goes home (4);
+    /// - going home (4): with no home F050353 as above; within 2000 of home its mover is sent
+    ///   there; with a target sent to it at 55;
+    /// - patrol short range (2): with no goal, or within 500 of it, its order state set
+    ///   (F045432, Platoon +0x1e8: 1, 2; then 0, 1 with a home) and its mover sent to a new
+    ///   goal (F048164: a point of its zone, F035db9 on +0x1e8's zone, F016c8e);
+    ///   travel (5, 6): to the target at 55 (JOG) / 90 (RUN) / else 25, job 6 with another
+    ///   mode 60 (90 over 25000 off); other jobs stand.
+    ///
+    /// Its target is `squad_target`'s (Platoon +0xb8), for jobs 5 / 6 with none its package's
+    /// (`package_target`, F028570 / F028571). The squad walks its long-distance route (`route_for`) at its mover's speed; with its route
+    /// done, its goal (`arrive`).
+    ///
+    /// Only jobs 4 with a target and 5 / 6 set a speed: F045434 caps the mover (+0xbc) at 0
+    /// first, and the mover goes at the lower of its own speed (+0xb4) and the cap unless it
+    /// follows a character (F040640, mode 3, none here). So a squad going home with no target
+    /// or patrolling short range stands where it is while unloaded; the goal its mover is
+    /// sent to is never walked and is not kept here; the order state F045432 sets is its
+    /// patrol area's (`set_patrol_ring`), which its Task_Patrol reads once it is loaded again.
+    fn unloaded_tick(&mut self, k: usize, dt: f32) {
+        let pos = self.world.squads[k].pos;
+        // F045414: in a loaded zone's square 2 s, loaded
+        if self.in_zone_square(pos, SQUARE_MARGIN) {
+            self.world.squads[k].inside -= dt;
+            // (harness) the navmesh there in: the zone's content loaded
+            let nav = self.nav.closest_point(pos.map(|v| v * kenshi_world::navmesh::METRES), 200.0 * kenshi_world::navmesh::METRES).is_some();
+            if self.world.squads[k].inside < 0.0 && nav {
+                self.world.squads[k].idle = 0.0;
+                self.world.squads[k].outside = OUTSIDE_SECS;
+                self.make_real(k);
+                return;
+            }
+        } else {
+            self.world.squads[k].inside = INSIDE_SECS;
+        }
+        let kept = self.squad_kept(k);
+        if !kept {
+            self.world.squads[k].idle += dt;
+            // past 60 s it is loaded (F045413) where it stands: an active platoon with no people
+            // made yet in a zone not loaded (F036679 waits), standing; its zone timer (4 as made,
+            // F036681) runs out 4 s on and, with no people for F044571, F041607 destroys it
+            if self.world.squads[k].idle > UNKEPT_SECS {
+                if self.world.squads[k].idle > UNKEPT_SECS + OUTSIDE_SECS {
+                    if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                        eprintln!("world: squad {k} ({}) unkept 60 s off-screen: gone", self.world.squads[k].template);
+                    }
+                    self.destroy_squad(k);
+                }
+                return;
+            }
+        }
+        // F051565: in a loaded zone, its mover stops
+        if self.loads_here(pos) {
+            return;
+        }
+        // its job
+        let data = self.data.clone();
+        let s = &self.world.squads[k];
+        let on_campaign = s.campaign.as_ref().filter(|c| self.world.phases.contains_key(*c)).and_then(|c| data.get(c));
+        let (mut job, mode) = match on_campaign {
+            Some(c) => (5, campaign_num(&data, c, "travel speed unloaded") as i32),
+            None => {
+                let package = s.members.first().and_then(|&m| self.folk[m].package.as_deref()).and_then(|p| data.get(p));
+                (package.and_then(|p| p.ints.get("unloaded func").copied()).unwrap_or(0) as u8, 4)
+            }
+        };
+        // F028570 / F028571 (the platoon AI's mission target, else its mission town, for jobs
+        // 5 / 6): with no campaign target, its contract's or package's (`package_target`)
+        let package_target = if on_campaign.is_none() && matches!(job, 5 | 6) { self.package_target(k) } else { None };
+        let target = self.squad_target(k).or(package_target);
+        let home = s.home.map(|t| self.towns[t].position).or(s.nest_home.map(|n| self.nests[n].at));
+        if !kept {
+            if job == 0 {
+                job = 2;
+            }
+        } else if job == 0 {
+            match target {
+                None => match home {
+                    Some(h) if (h[0] - pos[0]).powi(2) + (h[1] - pos[1]).powi(2) + (h[2] - pos[2]).powi(2) > HOME_FAR * HOME_FAR => job = 4,
+                    // F050353: no home and no campaign past assembling: no longer persistent
+                    None if s.campaign.as_ref().and_then(|c| self.world.phases.get(c)).is_none_or(|p| p.phase > 1) => {
+                        self.world.squads[k].persistent = false;
+                    }
+                    _ => {}
+                },
+                Some(_) => job = 4,
+            }
+        }
+        self.world.squads[k].job = job;
+        // patrol short range (2): its order state (F045432: 1 / 2, then 0 / 1 with a home); the
+        // goal its mover is sent to (F048164 over that area) it never walks (its cap stays 0)
+        if job == 2
+            && let Some(&m) = self.world.squads[k].members.first()
+            && let Some(pl) = self.folk[m].platoon
+        {
+            let pos = self.world.squads[k].pos;
+            self.set_patrol_ring(pl, m, pos, 1, 2);
+            if self.world.squads[k].home.is_some() || self.world.squads[k].nest_home.is_some() {
+                self.set_patrol_ring(pl, m, pos, 0, 1);
+            }
+        }
+        let cap = match job {
+            4 => {
+                // no home: F050353 (no home and no campaign past assembling: no longer
+                // persistent); home within 2000: its mover sent there, but with no target its
+                // cap stays 0 and it stands (the goal is not kept); a target: to it at 55
+                if home.is_none() && self.world.squads[k].campaign.as_ref().and_then(|c| self.world.phases.get(c)).is_none_or(|p| p.phase > 1) {
+                    self.world.squads[k].persistent = false;
+                }
+                if target.is_some() { SPEED_JOG } else { 0.0 }
+            }
+            5 | 6 if target.is_some() => {
+                let t = target.unwrap_or(pos);
+                let far = (t[0] - pos[0]).hypot(t[2] - pos[2]) > FAR_TARGET;
+                match mode {
+                    0 => SPEED_WALK,
+                    1 => SPEED_JOG,
+                    2 => SPEED_RUN,
+                    _ if job == 6 => {
+                        if far {
+                            SPEED_RUN
+                        } else {
+                            SPEED_FAST
+                        }
+                    }
+                    _ => SPEED_WALK,
+                }
+            }
+            _ => 0.0,
+        };
+        // AbstractMovementBase goTo (vtable 0x90) to the package's target: its long-distance way
+        // there (F040645 / F040644, `route_for`), taken again when the target moves
+        if let Some(to) = package_target.filter(|_| cap > 0.0) {
+            let s = &self.world.squads[k];
+            let there = (to[0] - s.pos[0]).hypot(to[2] - s.pos[2]) < 1.0;
+            if !there && s.route.last() != Some(&to) {
+                let preference = s.faction.as_deref().and_then(|f| self.data.get(f)).and_then(|f| f.floats.get("road preference").copied()).unwrap_or(0.0);
+                let route = self.world.grid.as_ref().map(|g| g.route_with(s.pos, to, preference)).unwrap_or_else(|| vec![to]);
+                self.world.squads[k].route = route;
+            }
+        }
+        let walking = !self.world.squads[k].route.is_empty();
+        // F040640: the lower of its own speed and the cap
         let s = &mut self.world.squads[k];
-        // F045434: the cap 90 while the target is over 25000 off, else the squad's own speed;
-        // the mover the lower of that and its own 70 (F040640)
-        let goal_at = s.route.last().copied().unwrap_or(s.pos);
-        let far = (goal_at[0] - s.pos[0]).hypot(goal_at[2] - s.pos[2]) > FAR_TARGET;
-        let cap = if far { s.speed.max(SPEED_FAR * s.speed / SPEED) } else { s.speed };
         let mut step = cap.min(OWN_SPEED) * dt;
         while step > 0.0 {
             let Some(&w) = s.route.first() else { break };
@@ -1097,9 +1965,73 @@ impl Sim {
                 step = 0.0;
             }
         }
+        if walking && package_target.is_some() && self.world.squads[k].route.is_empty() && std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+            let at = self.world.squads[k].pos;
+            let town = kenshi_world::town::current_town(&self.towns, at, None).map(|t| self.towns[t].name.clone());
+            eprintln!("world: squad {k} ({}) reaches {town:?} off-screen at {:?}", self.world.squads[k].template, at.map(|v| v as i32));
+        }
         if self.world.squads[k].route.is_empty() {
             self.arrive(k, dt);
         }
+    }
+
+    /// @fn F028570
+    /// @fn F028571
+    /// @fn F028933
+    /// @fn F028935
+    /// @fn F028926
+    /// @fn F029017
+    /// @fn F028938
+    /// @fn F028552
+    ///
+    /// Where an away squad's AI package sends it (UnloadedPlatoon::update, jobs 5 / 6). A
+    /// package keeps three hands: "mission town" (+0x08), "mission target" (+0x28) and
+    /// "mission employer" (+0x48). F045434 takes the AI's mission target (F028570: the
+    /// contract's (AI +0x210), else its faction's war manager's for it (a campaign, kept apart
+    /// here as `squad_target`), else its package's, vtable 8 = F028933 -> +0x28), and with none
+    /// that stands, its mission town (F028571, the same order -> +0x08); a target that is a
+    /// town (type 0xd) and the one its AI stands in (F028552, AI +0x138) is none: it stands.
+    ///
+    /// - A contract (AI +0x210, F028598 from the "AI contract" line, F028601): made with the
+    ///   hirer as its target and employer (AIPackage::createHandler F028935 sets +0x28 and
+    ///   +0x48 from it); its start (the base F028926 / Contract_HiredAlly F029017) sets the
+    ///   target from the employer again: it goes to its hirer. (assumption) Contract_DefendPlayerBase
+    ///   (F029040) taken the same.
+    /// - A wandering trader (Package_WanderingTrader, signal func 16): its start (F028938) sets
+    ///   the mission town to the town it picks (F048860; `Person::caravan`); its target is the
+    ///   base one, none: it goes to that town.
+    /// - The AI's own packages (F028587) are made with no target (F028935's hand NULL_ITEM)
+    ///   and the base start (F028926) copies the employer (none) to the target: with no start
+    ///   of their own setting a mission town they have none and stand ("Guard town", "Patrol
+    ///   map: Raiders" (a wandering squad, gone 60 s off-screen anyway), "Diplomat Mission",
+    ///   "Assault target squad", ...). (not ported: the mission towns their own starts set for
+    ///   Package_Refugee F028977, CannibalRetreatFromRaid F028996, SlaverPrisonerShipping
+    ///   F028971, Package_HangAroundBar F029219, Package_OccupyTown F029010 and
+    ///   PassingByTownAssault F029170: the port runs these packages' jobs on the planner and keeps
+    ///   no package hands for them; their squads off-screen are campaign squads (`squad_target`)
+    ///   or wanderers)
+    ///
+    /// The package is not run for an unloaded platoon (F045410 runs only F028579 on its AI, the
+    /// timers of its recent targets), so the trader's next town is not picked off-screen
+    /// (WanderingTrader::update F029005): an away caravan walks to its town and stands there
+    /// till it is loaded again.
+    fn package_target(&self, k: usize) -> Option<[f32; 3]> {
+        let members = &self.world.squads[k].members;
+        // the contract's target: its hirer
+        if let Some(c) = self.contracts.iter().find(|c| members.iter().any(|m| c.members.contains(m))) {
+            let h = c.hirer;
+            if !self.folk[h].dead {
+                return Some(self.folk[h].mover.position_units());
+            }
+        }
+        // the mission town: a wandering trader's
+        let (lead, t) = members.iter().find_map(|&m| self.folk[m].caravan.as_ref().and_then(|c| c.target).filter(|&t| t < self.towns.len()).map(|t| (m, t)))?;
+        // (stand-in for the AI's town, +0x138, set by F028554 in the loaded AI update F028603)
+        // the town its leader stood in as last loaded
+        if self.folk[lead].town == Some(t) {
+            return None;
+        }
+        Some(self.towns[t].position)
     }
 
     /// A squad at its goal.
@@ -1107,12 +2039,14 @@ impl Sim {
         let goal = self.world.squads[k].goal.clone();
         match goal {
             // (an older save's)
-            Goal::Patrol { .. } | Goal::Raid { .. } => self.legacy_gone(k),
+            Goal::Patrol { .. } | Goal::Raid { .. } => self.destroy_squad(k),
             // how long it stays and what ends it are its phase's (`campaign_phases`)
             Goal::Campaign { campaign, target, there, hostile } => {
                 let there = there + dt / self.hour_secs as f32;
                 self.world.squads[k].goal = Goal::Campaign { campaign, target, there, hostile };
             }
+            // standing by till its zone is loaded (`make_real`)
+            Goal::Stay => {}
             Goal::Home { to } => {
                 if !self.world.squads[k].active {
                     self.captives_home(k, to);
@@ -1162,6 +2096,15 @@ impl Sim {
                 self.messages.push(format!("{shown} has arrived at {}", self.outpost_name));
             }
         }
+        // the announcement is the Diplomat mission's (129: Task_MakeAnnouncement), whose
+        // precondition is atPackageTarget (131, F036792): while one of the campaign's people has
+        // the goal (its leading squad's leader, of its "pt1 AI leader" package), none but such
+        // a one makes it, and only at the target
+        let diplomat = |i: usize| !self.folk[i].dead && self.has_job(i, crate::raid_ai::DIPLOMAT_MISSION);
+        let any = self.world.squads.iter().filter(|s| first(s)).flat_map(|s| s.members.iter()).any(|&i| diplomat(i));
+        if !early && any && !(diplomat(leader) && self.at_package_target(leader)) {
+            return;
+        }
         let near = self.folk.iter().filter(|p| p.player && !p.down && !p.dead).map(|p| {
             let q = p.mover.position_units();
             (p.id, (q[0] - at[0]).hypot(q[2] - at[2]))
@@ -1183,35 +2126,56 @@ impl Sim {
         self.announce_run(leader, dialog.as_deref());
     }
 
-    /// "liberate captives" (276): squad `k`'s faction's people caged by the player, each let out
-    /// by one of `standing` not fighting nor already at it (`order_free`).
-    fn liberate(&mut self, k: usize, standing: &[usize]) {
-        let Some(faction) = self.world.squads[k].faction.clone() else { return };
-        let mine = self.folk.iter().find(|p| p.player).and_then(|p| p.faction.clone()).unwrap_or_else(|| crate::sim::PLAYER_FACTION.to_string());
-        let caged: Vec<usize> = self
-            .folk
-            .iter()
-            .filter(|p| !p.dead && p.faction.as_deref() == Some(faction.as_str()) && p.prison.as_ref().is_some_and(|c| c.faction == mine))
-            .map(|p| p.id)
-            .filter(|&c| !self.folk.iter().any(|q| q.freeing.as_ref().is_some_and(|f| f.0 == c)))
-            .collect();
-        for c in caged {
-            let free = standing.iter().copied().find(|&i| !self.arena.f[i].active && self.folk[i].freeing.is_none() && self.folk[i].carrying.is_none());
-            let Some(i) = free else { break };
-            if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
-                eprintln!("world: squad {k}'s {i} goes to free {c}");
-            }
-            self.order_free(i, c);
+    /// @fn F050791
+    /// @fn F050810
+    ///
+    /// Campaign squad `k` on its campaign's package for the phase it is in, on its way (0) or
+    /// the assault (1): CampaignData keeps a package per phase (F050810: "pt1 AI" 0, "pt2 AI"
+    /// 1, "retreat AI" 2, each a " leader" list, +0x140, and an " others" list, +0x168, which
+    /// is the leader's when it has none); CampaignInstance vtable 0x68 (F050791) gives the
+    /// campaign's leading squad (+0x80) the leader's of the phase it is in, any other squad the
+    /// others'. Its people take it (`take_package`: the first the package's leader list, the
+    /// rest its squad list) once. On its way that is the march ("Military Assemble leader /
+    /// forces": Travel to mission target, crate::raid_ai). Phase 2's "retreat AI" is
+    /// `retreat_package`'s.
+    pub(crate) fn phase_package(&mut self, k: usize) {
+        let Goal::Campaign { campaign, .. } = &self.world.squads[k].goal else { return };
+        let cid = campaign.clone();
+        let data = self.data.clone();
+        let Some(c) = data.get(&cid) else { return };
+        let pt = match self.world.phases.get(&cid).map(|p| p.phase) {
+            Some(PHASE_APPROACH) => "pt1",
+            Some(PHASE_ASSAULT) => "pt2",
+            _ => return,
+        };
+        let leader = campaign_refs(&data, c, &format!("{pt} AI leader")).first().map(|r| r.0.clone());
+        let pkg = if self.world.phases.get(&cid).and_then(|p| p.lead) == Some(k) {
+            leader
+        } else {
+            campaign_refs(&data, c, &format!("{pt} AI others")).first().map(|r| r.0.clone()).or(leader)
+        };
+        let Some(pkg) = pkg else { return };
+        let members = self.world.squads[k].members.clone();
+        if members.iter().all(|&m| self.folk[m].dead || self.folk[m].package.as_deref() == Some(pkg.as_str())) {
+            return;
+        }
+        self.take_package(&members, &pkg);
+        if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+            eprintln!("world: squad {k} takes package {}", data.get(&pkg).map_or(pkg.as_str(), |r| r.name.as_str()));
         }
     }
 
     /// A squad going home picks up its knocked out: each one down and not carried taken up by
     /// one standing who carries no one and is not already going for someone (`order_pickup`).
+    /// (stand-in) The leader is left to the squad's Find and rescue leader goal when one of it
+    /// has it (crate::rescue, F038559).
     fn carry_downed(&mut self, members: &[usize], standing: &[usize]) {
+        let by_plan = members.iter().any(|&m| self.has_job(m, crate::rescue::FIND_AND_RESCUE_LEADER));
         let downed: Vec<usize> = members
             .iter()
             .copied()
             .filter(|&i| self.folk[i].down && !self.folk[i].dead && self.folk[i].carried_by.is_none())
+            .filter(|&i| !(by_plan && self.folk[i].role == 5))
             .filter(|&i| !self.folk.iter().any(|q| q.pickup == Some(i)))
             .collect();
         for d in downed {
@@ -1249,10 +2213,30 @@ impl Sim {
         self.world.squads[k].route = self.route_for(&self.world.squads[k]);
     }
 
+    /// @fn F044599
+    /// @fn F044570
+    /// @fn F036785
+    ///
+    /// Squad `k` with a unique among its people (CHARACTER "unique", not being destroyed:
+    /// Character +0x5bc, F040010) is persistent (Platoon +0x115), as its active platoon sets up
+    /// its people.
+    pub(crate) fn mark_persistent(&mut self, k: usize) {
+        let unique = self.world.squads[k].members.iter().any(|&m| {
+            let p = &self.folk[m];
+            !p.dead && p.character.as_deref().and_then(|c| self.data.get(c)).is_some_and(|r| r.bools.get("unique").copied().unwrap_or(false))
+        });
+        if unique {
+            self.world.squads[k].persistent = true;
+        }
+    }
+
     /// Make an away squad real: its people where it is (made the first time), walking on.
+    /// (harness) Its place first put on the navmesh within 200 m, kept 5 units off the mesh's
+    /// boundary ((assumption) as Zone::spawnPoint keeps its point, F048102), so the leader made
+    /// right there (F038271) does not stand on the boundary's edge.
     fn make_real(&mut self, k: usize) {
         let pos = self.world.squads[k].pos;
-        let at = self.nav.closest_point(pos.map(|v| v * kenshi_world::navmesh::METRES), 200.0 * kenshi_world::navmesh::METRES).map_or(pos, |(_, q)| q.map(|v| v / kenshi_world::navmesh::METRES));
+        let at = self.nav.closest_point_clear(pos.map(|v| v * kenshi_world::navmesh::METRES), 200.0 * kenshi_world::navmesh::METRES, 5.0 * kenshi_world::navmesh::METRES).map_or(pos, |(_, q)| q.map(|v| v / kenshi_world::navmesh::METRES));
         if self.world.squads[k].members.is_empty() {
             let t = self.world.squads[k].template.clone();
             let Some(m) = self.spawn_template(&t, at) else {
@@ -1263,6 +2247,24 @@ impl Sim {
                 self.folk[i].world_squad = Some(k);
             }
             self.world.squads[k].members = m;
+        } else if let (Goal::Stay, Some(was)) = (&self.world.squads[k].goal, self.world.squads[k].left_at) {
+            // (assumption) a platoon of the world's own back where its people stood, moved as
+            // the squad moved; a platoon of its zone again (`own_platoons_tick`)
+            let shift = [pos[0] - was[0], pos[1] - was[1], pos[2] - was[2]];
+            for i in self.world.squads[k].members.clone() {
+                let p = &mut self.folk[i];
+                p.away = false;
+                p.world_squad = None;
+                p.mover.position = [p.mover.position[0] + shift[0] * 0.1, p.mover.position[1] + shift[1] * 0.1, p.mover.position[2] + shift[2] * 0.1];
+                self.arena.f[i].mover.position = p.mover.position;
+            }
+            let s = &mut self.world.squads[k];
+            s.alive = false;
+            s.active = false;
+            if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                eprintln!("world: squad {k} ({}) loaded again: a platoon of its zone", s.template);
+            }
+            return;
         } else {
             let members = self.world.squads[k].members.clone();
             for (j, &i) in members.iter().enumerate() {
@@ -1274,7 +2276,9 @@ impl Sim {
             }
         }
         self.world.squads[k].active = true;
+        self.world.squads[k].loaded_seq = self.next_loaded_seq();
         self.world.squads[k].order_timer = 0.0;
+        self.mark_persistent(k);
         self.captives_back(k);
         if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
             eprintln!("world: squad {k} ({}) arrives near the player at {at:?}", self.world.squads[k].template);
@@ -1291,7 +2295,6 @@ impl Sim {
         for &i in &members {
             self.folk[i].away = true;
         }
-        self.captives_away(k);
         self.world.squads[k].active = false;
         self.world.squads[k].route = self.route_for(&self.world.squads[k]);
     }
@@ -1318,9 +2321,8 @@ impl Sim {
         let at = self.folk[leader].mover.position_units();
         self.world.squads[k].pos = at;
         let fighting = standing.iter().any(|&i| self.arena.f[i].active);
-        // a campaign at its target: (stand-in: needs the campaign's "pt2 AI" package run on the
-        // planner, see crate::raid) one whose assault does not fight is won on arriving
-        // (F050820); a won one (but an occupation) plays out its win (`raid`)
+        // a campaign at its target: one whose assault does not fight is won on arriving
+        // (F050820)
         if let Goal::Campaign { campaign, .. } = self.world.squads[k].goal.clone()
             && self.campaign_there(k)
         {
@@ -1329,9 +2331,10 @@ impl Sim {
                 self.campaign_won(&campaign);
                 return;
             }
-            if won.is_some_and(|v| v != crate::raid::Victory::Occupy) {
+            // won, looting food first (crate::raid's `loots_first`)
+            if won == Some(crate::raid::Victory::LootFood) {
                 self.world.squads[k].order_timer -= dt;
-                self.victory_step(k, &standing, at);
+                self.loot_step(k, &standing);
                 self.arrive(k, dt);
                 return;
             }
@@ -1345,37 +2348,25 @@ impl Sim {
         {
             self.announce(k, &campaign, leader, at);
         }
-        // a campaign at its target in its assault (an ASSAULT_TOWN in phase 1): attack the
-        // player's people near
+        // a campaign on its way or in its assault phase: its people here on its "pt1 AI" /
+        // "pt2 AI" package (F050791)
+        if let Goal::Campaign { campaign, .. } = &self.world.squads[k].goal
+            && self.world.phases.get(campaign).is_some_and(|p| p.phase == PHASE_APPROACH || p.phase == PHASE_ASSAULT)
+        {
+            self.phase_package(k);
+        }
+        // a campaign at its target in its assault (an ASSAULT_TOWN in phase 1): its people run
+        // the package's goals on the planner (its "Attack enemies" on whom its handler tags
+        // temporary enemies as they are seen, `package_sees`, F029044; "assault player town
+        // gates", "liberate captives", "run around town looking for people", ...), the world
+        // giving them no orders
         if let Goal::Campaign { campaign, .. } = self.world.squads[k].goal.clone()
             && self.campaign_there(k)
             && self.assaulting(&campaign)
         {
-            // the assault's "liberate captives" (276, "Military Assault Town"): its faction's
-            // people the player holds in a cage are let out, one freer each, by those not fighting
-            self.liberate(k, &standing);
-            let foe = self.folk.iter().filter(|p| p.player && !p.down && !p.dead).min_by(|a, b| {
-                let d = |p: &crate::sim::Person| {
-                    let q = p.mover.position_units();
-                    (q[0] - at[0]).hypot(q[2] - at[2])
-                };
-                d(a).total_cmp(&d(b))
-            });
             self.world.squads[k].order_timer -= dt;
-            match foe {
-                Some(f) if !fighting && self.world.squads[k].order_timer <= 0.0 => {
-                    self.world.squads[k].order_timer = 10.0;
-                    let f = f.id;
-                    if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
-                        eprintln!("world: squad {k} attacks the player's {f}");
-                    }
-                    self.order_attack(&standing, f);
-                }
-                // none of the player's left standing: once won, its victory (`raid`); the win
-                // itself is the phase's (`campaign_phases`)
-                None if self.world.squads[k].won.is_some() => self.victory_step(k, &standing, at),
-                _ => {}
-            }
+            // (the win is the phase's, `campaign_phases`: over, its squads on their retreat
+            // package)
             self.arrive(k, dt);
             return;
         }
@@ -1399,15 +2390,12 @@ impl Sim {
             self.arrive(k, dt);
             return;
         }
-        // (those walking home on their Retreating goal go their own way, crate::raid_ai)
-        if self.world.squads[k].order_timer <= 0.0 && !self.retreats_by_plan(k) {
+        // (those walking home on their Retreating goal, or marching on their Travel to mission
+        // target, go their own way, crate::raid_ai)
+        if self.world.squads[k].order_timer <= 0.0 && !self.retreats_by_plan(k) && !self.marches_by_plan(k) {
             self.world.squads[k].order_timer = 5.0;
-            // (assumption) toward the waypoint, at most 1500 units a leg on the loaded navmesh
-            let w = self.world.squads[k].route[0];
-            let (dx, dz) = (w[0] - at[0], w[2] - at[2]);
-            let d = dx.hypot(dz).max(1.0);
-            let leg = d.min(1500.0);
-            let to = [at[0] + dx / d * leg, w[1], at[2] + dz / d * leg];
+            // to the waypoint (a move order, goTo; beyond the loaded area its edge point, F040653)
+            let to = self.world.squads[k].route[0];
             // (those taking a catch to a cage near go their own way)
             let walkers: Vec<usize> = standing
                 .iter()
@@ -1822,8 +2810,16 @@ impl Sim {
         self.squad_count(k)
     }
 
+    /// @fn F045524
+    ///
     /// A new squad of `template` for campaign `cid` at `at`, homed at `home` (the platoon
-    /// factory, F038271 / F038259, as an unloaded platoon of the faction there).
+    /// factory, F038271 / F038259 -> F045524). F045524 makes the platoon loaded: +0x118 = 4,
+    /// its people set up (F02c764) and appended to its faction's loaded platoons (F007400,
+    /// Faction +0x210), so one made in a loaded zone (where its campaign's leading squad stands,
+    /// F050785, or at a home's gate there) stands there at once, its people made, last in the
+    /// faction's loaded order (`make_real`, `loaded_seq`). (assumption) One made where no zone
+    /// is loaded starts unloaded: Kenshi's leaves the loaded world at its first zone check
+    /// (F044571's wander check), which the port's unloaded squad stands for.
     #[allow(clippy::too_many_arguments)]
     fn new_campaign_squad(&mut self, template: &str, at: [f32; 3], home: Option<Place>, cid: &str, side: &str, goal: &Goal, speed: f32) -> (usize, u32) {
         let k = self.add_world_squad(template, at, goal.clone(), speed);
@@ -1835,6 +2831,15 @@ impl Sim {
             Some(Place::Nest(n)) => Some(n),
             _ => None,
         };
+        // loaded where it is made in a loaded zone (with its navmesh, as `unloaded_tick` loads)
+        let nav = self.nav.closest_point(at.map(|v| v * kenshi_world::navmesh::METRES), 200.0 * kenshi_world::navmesh::METRES).is_some();
+        if self.in_zone_square(at, 0.0) && nav {
+            self.world.squads[k].outside = OUTSIDE_SECS;
+            self.make_real(k);
+            if !self.world.squads[k].alive {
+                return (k, 0);
+            }
+        }
         let n = self.take_on(k, cid, side, goal, speed);
         (k, n)
     }
@@ -1857,10 +2862,19 @@ impl Sim {
     /// homes, its squads free, able and listed whose home is that town or none, and squads made
     /// there (F050785, at most 100 tries: a template by its weight, the ref's value; made where
     /// its leading squad is, else at a spawn point of the zone of the home's gate point 700 out,
-    /// F048102: 0.3, 0.2). The people it has (F044491). (not ported: needs the factions'
-    /// platoons as Kenshi keeps them, loaded and unloaded, Faction +0x210 and the war manager's
-    /// map) Here the faction's squads are its world squads: the people of towns and the
-    /// wanderers about the player are none of them.
+    /// F048102: 0.3, 0.2). The people it has (F044491).
+    ///
+    /// "The faction's squads" are its loaded platoons (Faction +0x210: here its world squads
+    /// loaded and the world's own platoons of it, `own_platoons`: a wandering squad of no home
+    /// taken on becomes a world squad of its people), each with no home (Platoon vtable 0x98
+    /// +0x30, `own_platoon_home`), free and able (F04bd35) and no target (its hand +0xb8
+    /// empty, +0xc0 NULL_ITEM: `squad_target`); "the home's squads" are those of its war
+    /// manager's map (FactionWarMgr +0x28: every platoon it took on or made, loaded or not, its
+    /// campaign let go, F050875; here its world squads it set out, `side`), likewise with no
+    /// target. The faction's list in the order its platoons were loaded (each appended as it
+    /// loads, F041608 / F045524: `WorldSquad::loaded_seq`, `World::platoon_seq`). (assumption) The map in the order
+    /// the squads were made: Kenshi's is ordered by the platoons' heap addresses, which no port
+    /// can repeat.
     #[allow(clippy::too_many_arguments)]
     fn gather_forces(&mut self, c: &GameData, cid: &str, side: &str, target: [f32; 3], goal: &Goal, speed: f32, needed: u32) -> u32 {
         let data = self.data.clone();
@@ -1911,11 +2925,16 @@ impl Sim {
                 }
                 let away = self.folk[u].away;
                 let home = self.home_town(u);
+                if !away {
+                    self.world.squads[k].loaded_seq = self.next_loaded_seq();
+                }
                 let s = &mut self.world.squads[k];
                 s.members = members.clone();
                 s.active = !away;
                 s.faction = self.folk[u].faction.clone();
                 s.home = home;
+
+                self.mark_persistent(k);
                 forces += self.take_on(k, cid, side, goal, speed);
                 break;
             }
@@ -1933,12 +2952,51 @@ impl Sim {
         if forces > needed {
             return forces;
         }
-        // the faction's squads with no home
-        for k in 0..self.world.squads.len() {
-            let s = &self.world.squads[k];
-            if s.side.as_deref().or(s.faction.as_deref()) != Some(side) || s.home.is_some() || s.nest_home.is_some() || !self.squad_free(k) || !fits(self, k) || !self.squad_able(k) {
-                continue;
-            }
+        // the faction's loaded platoons with no home and no target (Faction +0x210, in the order
+        // they were loaded): its world squads loaded and the world's own platoons (wandering
+        // squads; a town's residents and bar squads have homes)
+        let mut loaded: Vec<(u64, usize, Option<(usize, Vec<usize>)>)> = (0..self.world.squads.len()).filter(|&k| self.world.squads[k].active).map(|k| (self.world.squads[k].loaded_seq, k, None)).collect();
+        for (pid, members) in self.own_platoons() {
+            let seq = self.world.platoon_seq.get(&pid).copied().unwrap_or(u64::MAX);
+            loaded.push((seq, usize::MAX, Some((pid, members))));
+        }
+        loaded.sort_by_key(|(seq, k, own)| (*seq, *k, own.as_ref().map(|o| o.0)));
+        for (seq, k, own) in loaded {
+            let k = match own {
+                None => {
+                    let s = &self.world.squads[k];
+                    if !s.active || s.faction.as_deref() != Some(side) || s.home.is_some() || s.nest_home.is_some() || self.squad_target(k).is_some() || !self.squad_free(k) || !fits(self, k) || !self.squad_able(k) {
+                        continue;
+                    }
+                    k
+                }
+                Some((pid, members)) => {
+                    let Some(lead) = self.zone_leader(&members) else { continue };
+                    // its template: the platoon's, a homeless squad's as spawned
+                    let template = self.squad_template.get(&pid).cloned().or_else(|| self.population.as_ref().and_then(|pop| pop.squads.iter().find(|(ms, _, _)| ms.contains(&lead)).map(|(_, _, t)| t.clone()))).unwrap_or_default();
+                    let listed_ok = listed.is_empty() || listed.iter().any(|(t, _)| *t == template);
+                    if self.folk[lead].faction.as_deref() != Some(side) || self.own_platoon_home(&members).is_some() || !listed_ok || !self.platoon_able(&members) {
+                        continue;
+                    }
+                    // the platoon itself taken on: here a world squad of its people, loaded
+                    let at = self.folk[lead].mover.position_units();
+                    let k = self.add_world_squad(&template, at, goal.clone(), speed);
+                    for &m in &members {
+                        self.folk[m].world_squad = Some(k);
+                    }
+                    self.world.platoon_outside.remove(&pid);
+                    let s = &mut self.world.squads[k];
+                    s.members = members.clone();
+                    s.active = true;
+                    s.faction = Some(side.to_string());
+                    s.loaded_seq = if seq == u64::MAX { 0 } else { seq };
+                    self.mark_persistent(k);
+                    if std::env::var("KENSHI_WORLD_DEBUG").is_ok() {
+                        eprintln!("world: {cid} takes on {side}'s homeless platoon {pid} ({template}, {} people) as squad {k}", members.len());
+                    }
+                    k
+                }
+            };
             forces += self.take_on(k, cid, side, goal, speed);
             if forces > needed {
                 return forces;
@@ -1950,7 +3008,9 @@ impl Sim {
             for k in 0..self.world.squads.len() {
                 let s = &self.world.squads[k];
                 let home = s.home.map(Place::Town).or(s.nest_home.map(Place::Nest));
-                if s.side.as_deref().or(s.faction.as_deref()) != Some(side) || !(home.is_none() || home == Some(h)) || !self.squad_free(k) || !fits(self, k) || !self.squad_able(k) {
+                // (the war manager's map: those it set out; an older save's with no side, its
+                // own faction's)
+                if matches!(s.goal, Goal::Stay) || s.side.as_deref().or(s.faction.as_deref()) != Some(side) || !(home.is_none() || home == Some(h)) || self.squad_target(k).is_some() || !self.squad_free(k) || !fits(self, k) || !self.squad_able(k) {
                     continue;
                 }
                 forces += self.take_on(k, cid, side, goal, speed);
@@ -2135,8 +3195,12 @@ impl Sim {
     /// zones", those in its "no-go zones"; then for each of its homes in turn
     /// (`campaign_homes`), the nearest of the outposts left (of the five nearest, the first not
     /// destroyed) within its "range far" (x 10 as loaded, F050812) is the target, from that
-    /// home. (not ported: needs the world's unloaded characters, UnloadedPlatoon) A specific
-    /// target NPC away in an unloaded zone, which Kenshi still finds.
+    /// home. A specific target NPC is found as the unique table has it (F050473: its state
+    /// not dead, a hand and a place; F050805 takes it only when the hand finds it, a character
+    /// loaded, F03242f, or one of an unloaded platoon, F044481): here one standing in a loaded
+    /// zone, or one of a world squad's people away with it; one left in a zone not loaded (its
+    /// content saved, no object: here still in `folk`) is not. (No campaign of the data lists
+    /// "specific target NPC".)
     fn campaign_way(&mut self, c: &GameData, side: &str) -> Option<(CampaignTarget, Option<Place>)> {
         let data = self.data.clone();
         if self.war_towns(side).is_empty() {
@@ -2147,7 +3211,14 @@ impl Sim {
                 if self.world.dead_uniques.contains(&npc) {
                     continue;
                 }
-                if let Some(p) = self.folk.iter().find(|p| p.character.as_deref() == Some(npc.as_str()) && !p.dead) {
+                let found = |p: &crate::sim::Person| {
+                    let q = p.mover.position_units();
+                    match p.world_squad.and_then(|k| self.world.squads.get(k)).filter(|s| s.alive) {
+                        Some(_) => true,
+                        None => !p.away && self.live_zones.contains_key(&kenshi_world::zone_of(q[0], q[2])),
+                    }
+                };
+                if let Some(p) = self.folk.iter().find(|p| p.character.as_deref() == Some(npc.as_str()) && !p.dead && found(p)) {
                     return Some((CampaignTarget::Person(p.id), None));
                 }
             }
@@ -2337,15 +3408,15 @@ impl Sim {
         let (inner, outer) = (layout("layout interior"), layout("layout exterior"));
         let only_liked = !liked.is_empty() && inner.is_none();
         let data = self.data.clone();
-        let fits = |b: &str, l: &Option<String>| l.as_deref().is_none_or(|l| self.layouts.as_ref().is_some_and(|ls| !ls.for_building(&data, b, l).is_empty()));
+        let fits = |b: &str, l: &Option<String>, ext: bool| l.as_deref().is_none_or(|l| self.layouts.as_ref().is_some_and(|ls| !ls.for_building_as(&data, b, l, ext).is_empty()));
         let weights: Vec<(usize, f32)> = free
             .iter()
             .filter_map(|&b| {
                 let rec = &self.placed[b].building;
-                if (only_liked && !liked.contains(&rec)) || !fits(rec, &inner) {
+                if (only_liked && !liked.contains(&rec)) || !fits(rec, &inner, false) {
                     return None;
                 }
-                let mut w = if fits(rec, &outer) { 1.0 } else { 0.4 };
+                let mut w = if fits(rec, &outer, true) { 1.0 } else { 0.4 };
                 if liked.contains(&rec) {
                     w *= 10.0;
                 }
@@ -2378,7 +3449,7 @@ impl Sim {
     }
 
     /// Where a campaign's target is: its outpost's centre, its character's place.
-    fn target_at(&self, t: CampaignTarget) -> Option<[f32; 3]> {
+    pub(crate) fn target_at(&self, t: CampaignTarget) -> Option<[f32; 3]> {
         match t {
             CampaignTarget::Outpost(o) => self.outposts.get(o).copied(),
             CampaignTarget::Person(p) => self.folk.get(p).map(|q| q.mover.position_units()),
@@ -2411,7 +3482,9 @@ impl Sim {
     /// Campaign `cid` to phase `phase` (a line's DA_ASSAULT_PHASE / DA_RETREAT_PHASE /
     /// DA_VICTORY_PHASE, F040912 cases 0x25..0x27, and the arrival): the assault (1) when the
     /// campaign has one (its "pt2 AI leader", CampaignData +0x110), else over (2); both clocks
-    /// restart. Over, its squads go home; victory (3), its squads play out their win (`raid`).
+    /// restart. Over, its squads go home (their retreat package); victory (3): F050791 finds no
+    /// package for it (F050810 loads none: "... is missing AI data!", 0x141743ef0, logged) and
+    /// its squads keep theirs.
     pub fn set_campaign_phase(&mut self, cid: &str, phase: u8) {
         let Some(c) = self.data.get(cid).cloned() else { return };
         let phase = if phase == PHASE_ASSAULT && campaign_refs(&self.data, &c, "pt2 AI leader").is_empty() { PHASE_OVER } else { phase };
@@ -2425,10 +3498,12 @@ impl Sim {
                     self.go_home(k);
                 }
             }
-            PHASE_VICTORY => {
-                let victory = crate::raid::victory_of(&self.data, &c);
+            // the assault: its squads here on its "pt2 AI" package (F050791)
+            PHASE_ASSAULT => {
                 for k in ks {
-                    self.begin_victory(k, victory);
+                    if self.world.squads[k].active {
+                        self.phase_package(k);
+                    }
                 }
             }
             _ => {}
@@ -2526,10 +3601,13 @@ impl Sim {
 
     /// Town +0x128: whether one of the player's outposts holds hostile occupiers (its "Hostile
     /// Occupiers" set, Town +0x118, filled as Package_OccupyTown starts and emptied as it ends,
-    /// F029245): a won campaign's squad occupying it.
+    /// F029245): a campaign's squad on it whose leader runs a package of Package_OccupyTown
+    /// (its "signal func" SIG_OCCUPY_CONQUERED_TOWN, crate::raid_ai).
     fn outpost_occupied(&self, o: usize) -> bool {
         self.world.squads.iter().any(|s| {
-            s.alive && s.won == Some(crate::raid::Victory::Occupy) && matches!(&s.goal, Goal::Campaign { campaign, .. } if self.world.phases.get(campaign).is_some_and(|p| p.target == CampaignTarget::Outpost(o)))
+            s.alive
+                && s.members.first().is_some_and(|&l| self.occupies(l))
+                && matches!(&s.goal, Goal::Campaign { campaign, .. } if self.world.phases.get(campaign).is_some_and(|p| p.target == CampaignTarget::Outpost(o)))
         })
     }
 
@@ -2633,7 +3711,7 @@ impl Sim {
             .world
             .squads
             .iter()
-            .filter(|s| s.alive && s.won.is_none())
+            .filter(|s| s.alive)
             .filter_map(|s| match &s.goal {
                 Goal::Campaign { campaign, .. } => Some(campaign.clone()),
                 _ => None,
@@ -2851,13 +3929,19 @@ impl Sim {
         }
         let Some(home) = home else { return false };
         let origin = self.place_pos(home);
-        // (testing) KENSHI_CAMPAIGN_NEAR: from 5000 units off
-        let origin = if std::env::var("KENSHI_CAMPAIGN_NEAR").is_ok() { [target[0] + 5000.0, target[1], target[2]] } else { origin };
+        // (testing) KENSHI_CAMPAIGN_NEAR: from 5000 units off (east; "dx,dz": that far off)
+        let near = std::env::var("KENSHI_CAMPAIGN_NEAR").ok().map(|v| {
+            let d: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if d.len() == 2 { (d[0], d[1]) } else { (5000.0, 0.0) }
+        });
+        let origin = if let Some((dx, dz)) = near { [target[0] + dx, target[1], target[2] + dz] } else { origin };
         let hostile = campaign_bool(&data, c, "is hostile");
         // F050803: "num forces" x the options' raid size (as a whole number)
         let size = if self.world.raid_size > 0.0 { self.world.raid_size } else { 1.0 };
         let needed = (campaign_num(&data, c, "num forces") * size) as u32;
-        let speed = SPEED * campaign_num(&data, c, "travel speed unloaded").max(1.0);
+        // CampaignInstance +0x28 (F050925): its "travel speed unloaded" (MoveSpeed), which the
+        // unloaded tick reads from the campaign (`unloaded_tick`)
+        let speed = campaign_num(&data, c, "travel speed unloaded");
         let goal = Goal::Campaign { campaign: cid.to_string(), target, there: 0.0, hostile };
         // F050792: its first squad leads (+0x80, `take_on`); the phase is there as its squads
         // gather
@@ -2941,9 +4025,9 @@ impl Sim {
     /// has ended" ({1} its own "display name", F050926; {2} its target's name); one of its
     /// "victory trigger" campaigns (`pick_campaign`: a single roll over their chances) is
     /// scheduled by its faction's war manager between the ref's first and second values of
-    /// hours, at its target (F050814: none without one). Then over (F050809). (stand-in: Kenshi
-    /// puts its squads on its "retreat AI" packages, F050791, and has no victory package, the
-    /// "victory AI leader" never being read; here its squads play out the port's win, `raid`)
+    /// hours, at its target (F050814: none without one). Then over (F050809): its squads on its
+    /// "retreat AI" package (F050791 with phase 2; the data's "victory AI leader" is never read,
+    /// the game having no such key), and home.
     pub(crate) fn campaign_won(&mut self, cid: &str) {
         let data = self.data.clone();
         let Some(c) = data.get(cid) else { return };
@@ -2960,10 +4044,14 @@ impl Sim {
             self.schedule_campaign(&next, &side, lo, hi, true, target, home, Some(&side));
         }
         self.campaign_ends(cid);
-        let victory = crate::raid::victory_of(&data, c);
         let ks: Vec<usize> = self.campaign_squads(cid).into_iter().filter(|&k| self.world.squads[k].alive).collect();
+        let loots = self.loots_first(c);
         for k in ks {
-            self.begin_victory(k, victory);
+            if loots {
+                self.world.squads[k].won = Some(crate::raid::Victory::LootFood);
+            } else {
+                self.go_home(k);
+            }
         }
         eprintln!("world: campaign {} won", c.name);
     }
@@ -3051,5 +4139,246 @@ mod tests {
         s.prosperity = 1000.0;
         s.tick(1.0);
         assert_eq!(s.prosperity, 1000.0);
+    }
+
+    /// F048108: a patrol zone's weight by the squads in it and its ring round the area's home.
+    #[test]
+    fn patrol_zone_weights() {
+        let home = kenshi_world::biome::zone_centre(30, 30);
+        let mut a = PatrolArea::made(Some(0), None, None);
+        // no home: by the squads only; a zone not loaded 1
+        assert_eq!(a.weight((31, 30), false, 0.0), 1.0);
+        assert_eq!(a.weight((31, 30), true, 0.0), 10.0);
+        assert_eq!(a.weight((31, 30), true, 1.5), 5.0);
+        assert_eq!(a.weight((31, 30), true, 2.0), 1.0);
+        assert_eq!(a.weight((31, 30), true, 4.0), 0.25);
+        // a home: Task_Patrol's 0 / 1 ring keeps it to its home zone and those about it
+        a.centre = Some([home.0, 0.0, home.1]);
+        (a.min, a.max) = (0, 1);
+        assert_eq!(a.weight((30, 30), true, 0.0), 50.0);
+        assert_eq!(a.weight((31, 29), true, 0.0), 50.0);
+        assert_eq!(a.weight((32, 30), true, 0.0), 0.0);
+        // no home's 1 / 2 (as the unloaded patrol sets it, F045432): its own zone 0, the next
+        // ring 5 x, between 10 x
+        (a.min, a.max) = (1, 3);
+        assert_eq!(a.weight((30, 30), true, 0.0), 0.0);
+        assert_eq!(a.weight((31, 30), true, 0.0), 50.0);
+        assert_eq!(a.weight((32, 30), true, 0.0), 100.0);
+        assert_eq!(a.weight((33, 30), true, 0.0), 50.0);
+        assert_eq!(a.weight((34, 30), true, 0.0), 0.0);
+    }
+}
+
+/// What the camera sees, as F039194 / F041469 / F041470 ask it (world units).
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenView {
+    pub frustum: Option<[[f32; 4]; 6]>,
+    pub focus: Option<[f32; 3]>,
+    pub npc_range: f32,
+}
+
+impl ScreenView {
+    /// @fn F041470
+    ///
+    /// A sphere at `p` of radius `r` is in the frustum: no plane has it wholly behind (a plane's
+    /// distance below -r). (stand-in for the missing window) Run headless, with no frustum, any
+    /// point within the npc range of the focus counts as in view.
+    pub fn sphere_in_view(&self, p: [f32; 3], r: f32) -> bool {
+        match &self.frustum {
+            Some(planes) => planes.iter().all(|h| h[0] * p[0] + h[1] * p[1] + h[2] * p[2] + h[3] >= -r),
+            None => self.in_range(p),
+        }
+    }
+
+    /// @fn F041469
+    ///
+    /// A point is in the frustum: on no plane's outer side. (stand-in for the missing window)
+    /// Headless, with no frustum, no point is in view. A frustum is far smaller than the npc
+    /// range's sphere that stands in for it in `sphere_in_view`, and F024358 (its one user)
+    /// frees a mover with a point in view by 0.5 m only, not 3: taking the sphere left the
+    /// squads of Clownsteady that the first tick's push (F024364, unswept) carries off the
+    /// navmesh stuck there for good, asking for a path every tick.
+    pub fn point_in_view(&self, p: [f32; 3]) -> bool {
+        self.frustum.is_some() && self.sphere_in_view(p, 0.0)
+    }
+
+    /// F039194's distance test: within the npc range of the camera (F045492, squared).
+    pub fn in_range(&self, p: [f32; 3]) -> bool {
+        self.focus.is_some_and(|f| (f[0] - p[0]).powi(2) + (f[1] - p[1]).powi(2) + (f[2] - p[2]).powi(2) <= self.npc_range * self.npc_range)
+    }
+
+    /// @fn F041478
+    ///
+    /// The camera's test of the stretch `a` to `b` (units): coming into view (starting outside
+    /// some plane, ending inside all), the share of the stretch where it does (1: the last plane
+    /// crossed within it, Ogre's Ray::intersects with the stretch as the ray's direction); else
+    /// none (Kenshi's 2, leaving the view, and 0 are not taken by its one caller, F024362).
+    /// (stand-in for the missing window, as `sphere_in_view`) Headless, the view is the sphere of
+    /// the npc range round the focus: the share where the stretch enters it.
+    pub fn segment_enters(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        match &self.frustum {
+            Some(planes) => {
+                let side = |h: &[f32; 4], p: [f32; 3]| h[0] * p[0] + h[1] * p[1] + h[2] * p[2] + h[3];
+                let start_in = planes.iter().all(|h| side(h, a) >= 0.0);
+                let end_in = planes.iter().all(|h| side(h, b) >= 0.0);
+                if start_in || !end_in {
+                    return None;
+                }
+                let mut far = 0.0f32;
+                for h in planes {
+                    let denom = h[0] * d[0] + h[1] * d[1] + h[2] * d[2];
+                    if denom.abs() < f32::EPSILON {
+                        continue;
+                    }
+                    let t = -side(h, a) / denom;
+                    if t >= 0.0 && t <= 1.0 {
+                        far = far.max(t);
+                    }
+                }
+                Some(far)
+            }
+            None => {
+                let f = self.focus?;
+                if self.in_range(a) || !self.in_range(b) {
+                    return None;
+                }
+                // |a + t d - f|^2 = r^2, the smaller root
+                let o = [a[0] - f[0], a[1] - f[1], a[2] - f[2]];
+                let qa = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                let qb = 2.0 * (o[0] * d[0] + o[1] * d[1] + o[2] * d[2]);
+                let qc = o[0] * o[0] + o[1] * o[1] + o[2] * o[2] - self.npc_range * self.npc_range;
+                let disc = (qb * qb - 4.0 * qa * qc).max(0.0);
+                if qa <= 0.0 {
+                    return None;
+                }
+                Some(((-qb - disc.sqrt()) / (2.0 * qa)).clamp(0.0, 1.0))
+            }
+        }
+    }
+}
+
+/// F039194's frustum tests take the character's bounding radius (Character +0x448 +0xe8 +0xec)
+/// times 1.5 (0x14168ad18). (assumption) That radius is the footprint radius (units).
+const SCREEN_RADIUS_MULT: f32 = 1.5;
+/// F039194's second sphere: 18 units up (0x1416b3ac0), the head.
+const SCREEN_HEAD_UP: f32 = 18.0;
+/// F040642's reach for the mesh (F032174's 1000 units, in metres).
+const SNAP_REACH: f32 = 100.0;
+
+impl Sim {
+    /// The camera as the on-screen tests see it: the game's focus and frustum. (stand-in for
+    /// the missing window) Run headless the focus is the one the game starts with: the first
+    /// of the player's people (`camera_at`), else the scene's origin (`Sim::start_focus`).
+    pub fn screen_view(&self) -> ScreenView {
+        ScreenView { frustum: self.camera_frustum, focus: self.camera_at().or(self.start_focus), npc_range: self.npc_range }
+    }
+
+    /// @fn F039194
+    /// @fn F039108
+    /// @fn F050795
+    ///
+    /// Character +0x1a9 for everyone, as each one's update sets it (F039194): held on by
+    /// F039108 for one of the player's faction (Faction +0x250) and for the leader of a squad
+    /// its faction's war manager runs a campaign with (F050795) standing in a loaded zone's
+    /// square grown by 170 (F051564); else off beyond the npc range of the camera (F045492),
+    /// unless its race is "gigantic" (RaceData +0x78); else on when a sphere of its radius x 1.5
+    /// at its feet, or at its head (18 up), is in the frustum (F041470). (assumption) Character
+    /// +0x250, F039108's other way on, is unset. (not ported) F039194's last two tests, for one
+    /// near the frustum's edge (an animation bone's point in view, F041469, and the distance
+    /// from the frustum to the animation's bounding radius): they need the skeleton the sim
+    /// does not keep.
+    pub fn screen_tick(&mut self) {
+        let view = self.screen_view();
+        let n = self.folk.len();
+        let mut on = vec![false; n];
+        for (i, slot) in on.iter_mut().enumerate() {
+            let p = &self.folk[i];
+            if p.away {
+                continue;
+            }
+            let at = p.mover.position_units();
+            let player = p.player || p.faction.as_deref() == Some(crate::sim::PLAYER_FACTION);
+            let campaign_leader = p.role == 5
+                && p.world_squad
+                    .and_then(|k| self.world.squads.get(k))
+                    .is_some_and(|s| matches!(s.goal, Goal::Campaign { .. }) && s.campaign.as_ref().is_some_and(|c| self.world.phases.contains_key(c)))
+                && self.in_zone_square(at, SQUARE_MARGIN);
+            if player || campaign_leader {
+                *slot = true;
+                continue;
+            }
+            let gigantic = self
+                .race_of(i)
+                .and_then(|r| self.data.get(&r).or_else(|| self.data.of_type(ItemType::Race).find(|x| x.name == r)))
+                .is_some_and(|r| r.bools.get("gigantic").copied().unwrap_or(false));
+            if !gigantic && !view.in_range(at) {
+                continue;
+            }
+            let r = p.mover.radius / kenshi_char::movement::TO_METRES * SCREEN_RADIUS_MULT;
+            *slot = view.sphere_in_view(at, r) || view.sphere_in_view([at[0], at[1] + SCREEN_HEAD_UP, at[2]], r);
+        }
+        for (p, o) in self.folk.iter_mut().zip(on) {
+            p.on_screen = o;
+        }
+    }
+
+    /// @fn F040642
+    ///
+    /// CharMovement's ground probe, its part for a mover with no navmesh face. The downward ray
+    /// (`law::ground_ray`, from 20 units up; read a frame late in Kenshi, see `law::ground_group`)
+    /// meeting anything gives the body its height and returns (0x14065f4df: a hit with a height
+    /// and a distance under 1e8), on screen or not. Only when it meets nothing, and the last
+    /// ground it met was a building's part or the character is in a building (not both handles
+    /// NULL_ITEM: CharMovement +0x340, Character vtable 0x1d8 +8, type 0xb; `law_state.grounds`
+    /// as `floors_tick` keeps it), with its face gone (AICharacter +0x14 = -1) and the navmesh
+    /// there loaded (F032226): the closest point of the mesh within 1000 units kept its radius x
+    /// scale off the boundary (F032174, `NavWorld::closest_point_clear`), and the mover set
+    /// there (setPosition, F024357). Outdoors the ray takes the ground (group 2) too, so one on
+    /// the terrain is never put back.
+    /// Not gated by Character +0x1a9: F040650 (CharMovement vtable 11) runs it for everyone
+    /// walking.
+    /// (assumption) F051553 on Character vtable 0xc8's answer (its byte +0xb1), asked when the
+    /// ray met nothing, is read as passing. (not ported) The second ray F040642 casts before
+    /// the snap (groups 0x10088200 and the floors' below) only sets the body's height, which the
+    /// sim keeps on the mover. With no collision world loaded (headless runs) no ray is cast
+    /// and no one is put back, as `floors_tick`.
+    pub fn ground_snap(&mut self) {
+        if self.arena.obstacles.is_none() {
+            return;
+        }
+        for i in 0..self.folk.len() {
+            let p = &self.folk[i];
+            if p.away || p.down || p.dead || p.carried_by.is_some() || p.pathing.face.is_some() {
+                continue;
+            }
+            let at = p.mover.position_units();
+            let inside = p.inside.is_some();
+            let terrain = if inside { None } else { self.terrain.height_at(at[0], at[2]).ok() };
+            if crate::law::ground_ray(&self.arena.obstacles, at, inside, terrain, p.on_screen).is_some() {
+                continue;
+            }
+            let last = self.law_state.grounds.get(i).copied().unwrap_or(crate::law::GROUND_GROUP);
+            if last == crate::law::GROUND_GROUP && !inside {
+                continue;
+            }
+            let p = &self.folk[i];
+            let Some((f, q)) = self.nav.closest_point_clear(p.mover.position, SNAP_REACH, p.mover.radius) else { continue };
+            // setPosition (F024357) with the face F032174 found
+            let p = &mut self.folk[i];
+            p.mover.position = q;
+            p.pathing.face = Some(f);
+            p.pathing.last = Some([q[0], q[2]]);
+            // one following a path asks for it again (+0x88 2: +0x90 = 6); another's goal
+            // becomes where it now stands (+0x40)
+            if p.pathing.follow.is_some() {
+                p.pathing.again = true;
+            } else {
+                p.pathing.goal = Some(q);
+            }
+            if std::env::var("TOWN_DEBUG").is_ok() {
+                eprintln!("t {:.1} person {} put back on the navmesh (F040642) at {:?} face {:?} cut {} vertical {:?}", self.t, i, q.map(|v| (v / kenshi_char::movement::TO_METRES) as i32), f, self.nav.face_cut(f), self.nav.vertical_face(q, 4.0).map(|x| x.0));
+            }
+        }
     }
 }

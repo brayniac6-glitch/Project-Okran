@@ -156,17 +156,43 @@ impl Medical {
 
     /// @fn F040423
     ///
-    /// The limbs' factor of an activity: the worn robotic limbs' own factors ((not ported): 1),
-    /// and x 0.66 while either arm is out of use, for the activities that use the arms (1, 2, 6,
-    /// 9, 10, 0xb, 0x12, 0x13, 0x16, 0x17, 0x1e, 0x23, 0x25; the legs' 0x10, 0x11 only by their
-    /// limbs); others 1.
+    /// The limbs' factor of an activity: the product of the robotic limbs' factors for it
+    /// (F022542: the limb's own factor for the stat, 1 for one it lacks; a part with no robotic
+    /// limb 1): the arms' for the activities that use the arms (1, 2, 6, 9, 10, 0xb, 0x12, 0x13,
+    /// 0x16, 0x1e, 0x23, 0x25), the legs' for stealth and athletics (0x10, 0x11), all four for
+    /// swimming (0x17); then x 0.66 while either arm is out of use (+0x165 / +0x166), but not for
+    /// 0x10 / 0x11; others 1.
     pub fn limbs_factor(&self, activity: i32, animal: bool, ko: f32) -> f32 {
-        match activity {
-            1 | 2 | 6 | 9 | 10 | 0xb | 0x12 | 0x13 | 0x16 | 0x17 | 0x1e | 0x23 | 0x25 => {
-                let (a, b) = self.arms_usable(animal, ko);
-                if a && b { 1.0 } else { 0.66 }
-            }
-            _ => 1.0,
+        let v = match activity {
+            1 | 2 | 6 | 9 | 10 | 0xb | 0x12 | 0x13 | 0x16 | 0x1e | 0x23 | 0x25 => self.robot_limbs(&[2], activity),
+            0x10 | 0x11 => return self.robot_limbs(&[1], activity),
+            0x17 => self.robot_limbs(&[1, 2], activity),
+            _ => return 1.0,
+        };
+        let (a, b) = self.arms_usable(animal, ko);
+        if a && b { v } else { v * 0.66 }
+    }
+
+    /// The product of the robotic limbs' factors for `stat` over the limbs of `kinds` (1 legs, 2
+    /// arms): F022542 per limb, the limb's factor for the stat, 1 for one it lacks or no limb.
+    pub fn robot_limbs(&self, kinds: &[i32], stat: i32) -> f32 {
+        self.parts
+            .iter()
+            .filter(|p| kinds.contains(&p.kind))
+            .map(|p| p.limb_mults.iter().find(|(s, _)| *s == stat).map_or(1.0, |(_, m)| *m))
+            .product()
+    }
+
+    /// @fn F047020
+    ///
+    /// The robotic limbs' factor for `stat` (the stat window's "Robotics:"): the arms' alone for
+    /// strength, thievery, turrets, dexterity, crossbows and lockpicking (1, 10, 0xb, 0x12, 0x23,
+    /// 0x25), the legs' alone for stealth and athletics (0x10, 0x11), all four for any other.
+    pub fn robot_factor(&self, stat: i32) -> f32 {
+        match stat {
+            1 | 10 | 0xb | 0x12 | 0x23 | 0x25 => self.robot_limbs(&[2], stat),
+            0x10 | 0x11 => self.robot_limbs(&[1], stat),
+            _ => self.robot_limbs(&[1, 2], stat),
         }
     }
 

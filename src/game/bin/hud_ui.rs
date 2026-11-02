@@ -41,9 +41,13 @@ pub struct Hud {
     hidden: bool,
     /// The jobs panel's rows (`jobs_panel`).
     jobs: Jobs,
-    /// The last portrait clicked: whom and when (a second click on it soon after is a double
-    /// click).
-    portrait_click: Option<(usize, f32)>,
+    /// MyGUI's double-click timer (InputManager::mTimerDoubleClick, real seconds): reset as a
+    /// single left click is let go over the GUI (`portrait_double_click`).
+    double_timer: Option<f32>,
+    /// The orders panel's toggle buttons' selected states (MainBarGUI's OrdersPanel +0x58 ..
+    /// +0x88, in `ORDER_BUTTONS`' order) and the character they were last read from.
+    orders_lit: [bool; 7],
+    orders_for: Option<usize>,
 }
 
 /// What a tutorial page's pointer frames (`tutorial_ui::pointer`, F049757): the widget it
@@ -125,6 +129,39 @@ impl Hud {
             29 => one("OrdersMedicButton"),
             30 => one("OrdersRescueButton"),
             _ => None,
+        }
+    }
+}
+
+/// F033288: a squad portrait double-clicked has the camera follow that character (F045568 ->
+/// F045566 -> F045539). MyGUI's double click (InputManager::injectMouseRelease): the left
+/// button let go over the GUI less than 250 ms after the last single click was let go (its
+/// timer reset only by a single click), on whichever widget has the mouse then. Taken from
+/// the mouse's own presses and releases, not the buttons' states, so a quick double click
+/// whose clicks fall in one frame (a slow frame) still counts.
+pub fn portrait_double_click(
+    mut hud: ResMut<Hud>,
+    mut mouse: MessageReader<bevy::input::mouse::MouseButtonInput>,
+    gui: Res<kenshi_gui::ui::GuiMouse>,
+    states: Query<&Interaction>,
+    time: Res<Time<Real>>,
+    mut rig: ResMut<super::camera::CameraRig>,
+) {
+    let now = time.elapsed_secs();
+    for m in mouse.read() {
+        if m.button != MouseButton::Left || m.state != bevy::input::ButtonState::Released || !gui.over {
+            continue;
+        }
+        let under = hud.squad.iter().find(|(_, b, _, _)| states.get(*b).is_ok_and(|i| *i != Interaction::None)).map(|&(_, _, id, _)| id);
+        if hud.double_timer.is_some_and(|t| now - t < 0.25) {
+            if let Some(id) = under {
+                if std::env::var("KENSHI_INPUT").is_ok() {
+                    eprintln!("hud: portrait double-clicked, the camera follows {id}");
+                }
+                rig.follow(id);
+            }
+        } else {
+            hud.double_timer = Some(now);
         }
     }
 }
@@ -224,6 +261,9 @@ pub(super) struct Row {
     pub tip: String,
     /// A button line (DataPanelLine_Button, F042415 / F042374); the value is its caption.
     pub button: Option<LineButton>,
+    /// A progress line (DataPanelLine_Progress, F042406 / F042366, type 0xb): its bar filled to
+    /// this share (F042332: whole percents), the value written over it.
+    pub bar: Option<f32>,
 }
 
 /// A datapanel line's button: the click's action (its widget is named "Datapanel:" and the
@@ -237,8 +277,22 @@ pub(super) struct LineButton {
     pub checked: Option<bool>,
 }
 
+/// @fn F047083
+///
+/// A stat's value against its unbuffed level: "{buffed}", "{buffed} (+n)" in #a8b774 or
+/// "{buffed} (n)" in #59231a (n the buffed less the raw).
+pub(super) fn compared(label: &str, raw: i32, buffed: i32) -> Row {
+    let d = buffed - raw;
+    let (value, colour) = match d {
+        d if d > 0 => (format!("{} (+{})", num(buffed as i64), num(d as i64)), BONUS),
+        d if d < 0 => (format!("{} ({})", num(buffed as i64), num(d as i64)), PENALTY),
+        _ => return row(label, num(buffed as i64)),
+    };
+    Row { label: label.into(), value, colour, tip: String::new(), button: None, bar: None }
+}
+
 pub(super) fn row(label: impl Into<String>, value: impl Into<String>) -> Row {
-    Row { label: label.into(), value: value.into(), colour: LIGHT, tip: String::new(), button: None }
+    Row { label: label.into(), value: value.into(), colour: LIGHT, tip: String::new(), button: None, bar: None }
 }
 
 /// A text's leading MyGUI colour code ("#rrggbb"), and the text after it.
@@ -313,6 +367,50 @@ impl Command for SetRows {
             // (MyGUI's colour codes: a text's leading "#rrggbb" colours it)
             let (lc, label) = colour_code(&r.label);
             let (vc, value) = colour_code(&r.value);
+            if let Some(share) = r.bar {
+                // F042380: the label's box over 0.02 - 0.48 of the width, the bar
+                // (Kenshi_ProgressBarFill, 101 steps, F042332) over 0.5 - 0.98, the value's text
+                // over the bar ((assumption) centred on it); the line 1.2 lines high as the
+                // button lines
+                let h = (self.font.1 * 1.2).floor();
+                world.entity_mut(line).insert(Node { width: Val::Percent(100.0), height: Val::Px(h), flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() });
+                let l = world.spawn(text(label.to_string(), lc.unwrap_or(self.label_colour))).id();
+                world.entity_mut(l).insert(Node { position_type: PositionType::Absolute, left: Val::Percent(2.0), ..default() });
+                world.entity_mut(line).add_child(l);
+                let w = (panel_w * 0.48).floor().max(1.0);
+                let def = kenshi_gui::res::WidgetDef {
+                    kind: "ProgressBar".into(),
+                    skin: "Kenshi_ProgressBarFill".into(),
+                    pos: kenshi_gui::res::Pos::Px([0.0, 0.0, w, h]),
+                    align: Default::default(),
+                    name: String::new(),
+                    layer: None,
+                    props: Vec::new(),
+                    user: Vec::new(),
+                    children: Vec::new(),
+                };
+                let holder = world
+                    .spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), top: Val::Px(0.0), width: Val::Px(w), height: Val::Px(h), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() })
+                    .id();
+                world.entity_mut(line).add_child(holder);
+                let mut queue = bevy::ecs::world::CommandQueue::default();
+                let built = {
+                    let gui = world.resource::<kenshi_gui::GuiRes>().0.clone();
+                    let assets = world.resource::<AssetServer>().clone();
+                    let mut cmds = Commands::new(&mut queue, world);
+                    kenshi_gui::ui::spawn(&mut cmds, &gui, &assets, &[def], Some(holder), [w, h])
+                };
+                queue.apply(world);
+                let steps = (share * 100.0).round().clamp(0.0, 100.0) / 100.0;
+                for e in &built.roots {
+                    kenshi_gui::SetProgress(*e, steps).apply(world);
+                }
+                let v = world.spawn(text(value.to_string(), vc.unwrap_or(r.colour))).id();
+                world.entity_mut(v).insert((Node { position_type: PositionType::Absolute, ..default() }, TextLayout::no_wrap()));
+                world.entity_mut(holder).add_child(v);
+                world.entity_mut(column).add_child(line);
+                continue;
+            }
             if let Some(LineButton { action, width: share, skin, checked }) = &r.button {
                 // F042374: the line 1.2 lines high, the button from 0.99 - its share of the
                 // datapanel's width to 0.99, its label hidden over 0.9 wide (F042415)
@@ -447,7 +545,7 @@ fn bonus_line(n: i32) -> String {
 const BARS: usize = 9;
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 /// The main panel's buttons' tooltips (F043076: the orders panel's, the sneak one its two
@@ -565,7 +663,9 @@ pub fn open(mut commands: Commands, gui: Res<GuiRes>, assets: Res<AssetServer>, 
         unfolded_top: None,
         jobs: Jobs::default(),
         hidden: false,
-        portrait_click: None,
+        double_timer: None,
+        orders_lit: [false; 7],
+        orders_for: None,
     });
 }
 
@@ -617,7 +717,7 @@ fn draw_bars(commands: &mut Commands, hud: &mut Hud, ui: &Built, nodes: &mut Que
             commands.queue(SetCaption(e, b.value.clone()));
         }
         // (the arrows in the "Alert" colour, kenshi_colours.xml's #000000)
-        let label = vec![Row { label: b.label.clone(), value: b.arrow.clone(), colour: ALERT, tip: String::new(), button: None }];
+        let label = vec![Row { label: b.label.clone(), value: b.arrow.clone(), colour: ALERT, tip: String::new(), button: None, bar: None }];
         let name = format!("LifeBar{}Datapanel", k + 1);
         hud.rows(commands, &name, label, false, DARK, true);
         // its tip (F043001 / F043002 onto the bar's tooltip widget)
@@ -939,6 +1039,33 @@ fn status_line(sim: &kenshi_game::sim::Sim, id: usize) -> (&'static str, String)
 /// ("Looks like a slave:", the state object +0xf4 x 100), whether it has been found out
 /// ("Situation:" "Seen!" while its disguise is blown, +0x110) and the hours left (F038568: 12
 /// less the hours escaping, 96 less those as an ex-slave).
+/// @fn F046532
+///
+/// A crime's name as the tooltips print it: Kenshi names slave freeing (7) "Terrorism" too, and
+/// none (0) "".
+fn crime_name(c: kenshi_ai::CrimeEnum) -> &'static str {
+    use kenshi_ai::CrimeEnum::*;
+    match c {
+        CrimeNone => "",
+        CrimeEnslaving => "Enslaving",
+        CrimeLockpicking => "Burglary",
+        CrimeStealing => "Theft",
+        CrimeMurder => "Murder",
+        CrimeAssault => "Assault",
+        CrimeAssaultVip => "Treason",
+        CrimeSlaveFreeing | CrimeTerrorism => "Terrorism",
+        CrimeSmuggling => "Smuggling",
+        CrimeLooting => "Looting",
+        CrimeTresspassing => "Trespassing",
+        CrimeEscapePrison => "Escaping Prison",
+        CrimeFencing => "Fencing",
+        CrimeFarmEating => "Crop Theft",
+        CrimeKidnapping => "Kidnapping",
+        CrimeUniformTheft => "Uniform Theft",
+        CrimeEnd => "crime",
+    }
+}
+
 fn state_line(sim: &kenshi_game::sim::Sim, id: usize) -> (&'static str, String) {
     let p = &sim.folk[id];
     let m = &sim.arena.f[id].medical;
@@ -998,9 +1125,18 @@ fn state_line(sim: &kenshi_game::sim::Sim, id: usize) -> (&'static str, String) 
         return ("Unconscious", "This guy is unconscious and probably needs medical attention and rest.".into());
     }
     if let Some(c) = &p.crime {
-        // (assumption) the crime named from its enum (CrimeTheft: "theft")
-        let what = format!("{:?}", c.kind).trim_start_matches("Crime").to_lowercase();
-        return ("Committing Crime!", format!("This character is currently committing {what}, make sure nobody witnesses it."));
+        // F039272 0x1405d8922..: the crime's name (F046532), then by its time left (Character
+        // +0x180, CharacterCrimes +0x90): at most 3 still being committed, else caught, with the
+        // bounty (F046513 with no faction: its town's, F046482) when over 0
+        let what = crime_name(c.kind);
+        if c.left <= 3.0 {
+            return ("Committing Crime!", format!("This character is currently committing {what}, make sure nobody witnesses it."));
+        }
+        let bounty = p.town.and_then(|t| sim.towns.get(t)).and_then(|t| t.faction.as_deref()).map_or(0, |fac| sim.bounty_with(id, fac));
+        if bounty > 0 {
+            return ("Committing Crime!", format!("This character has been caught committing {what}! He might end up with a bounty on his head if he can't vanish. Current bounty is c.{}", num(bounty as i64)));
+        }
+        return ("Committing Crime!", format!("This character has been caught committing {what}! He might end up with a bounty on his head if he can't vanish."));
     }
     if p.escaped.is_some() {
         // (F039272 shows a fixed 99999 hrs: the status lasts until the character leaves town)
@@ -1009,7 +1145,110 @@ fn state_line(sim: &kenshi_game::sim::Sim, id: usize) -> (&'static str, String) 
     if p.bed.is_some() {
         return ("Sleeping...", String::new());
     }
+    // fighting one still standing (F033833 with its target check): the gun's lines
+    // (`gun_state_rows`, F033857) and no state of its own. (assumption) A turret's gunner fights
+    // its turret's target (the sim keeps the target on the turret, not on the gunner)
+    let f = &sim.arena.f[id];
+    if f.active || sim.arena.turrets.iter().any(|t| t.operator == Some(id) && t.target.is_some_and(|q| !sim.folk[q].down)) {
+        return ("", String::new());
+    }
+    // F029592: in the block stance and not prone
+    if p.stance.block && !f.prone() {
+        return ("Defensive", "In defensive combat mode the character will not even try to attack, focusing entirely on defense for a +20 skill bonus.".into());
+    }
     ("Normal", String::new())
+}
+
+/// @fn F033857
+///
+/// A fighter's "State:" lines (F039272 in a fight, mode 3), progress lines (F042406): with a
+/// gun (F033777: the crossbow it holds, else the turret it mans) "Aiming..." (an empty bar),
+/// or while it reloads (the RangedCombat's +0x80) "Reloading..." with the reload's progress
+/// (the gun's +0xe0), each with " [shots/num shots]"; then for a turret drawing power and
+/// getting none (F033819 -> F029261) "No Power!" in #59231a with the shots again. No gun, no
+/// lines.
+fn gun_state_rows(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<Row> {
+    let f = &sim.arena.f[id];
+    let turret = sim.arena.turrets.iter().find(|t| t.operator == Some(id));
+    let (gun, ranged, building, furniture) = match (f.gun.as_ref(), turret) {
+        (Some(g), _) => (g, &f.ranged, None, None),
+        (None, Some(t)) => (&t.gun, &t.ranged, t.building, t.furniture),
+        (None, None) => return Vec::new(),
+    };
+    let ammo = format!(" [{}/{}]", gun.shots, gun.num_shots);
+    let bar = |value: String, share: f32| Row { bar: Some(share), ..row("State:", value) };
+    let mut rows = vec![if ranged.reloading { bar(format!("Reloading...{ammo}"), ranged.progress) } else { bar(format!("Aiming...{ammo}"), 0.0) }];
+    // a town's turret by its town's power (`Sim::town_power_factor`: 1 drawing none)
+    let unpowered = furniture.is_some_and(|f| sim.town_power_factor(f) <= 0.0)
+        || building.is_some_and(|b| {
+            let draws = sim.buildings.get(b).and_then(|pb| sim.data.get(&pb.record)).is_some_and(|r| r.floats.get("power output").copied().or_else(|| r.ints.get("power output").map(|&v| v as f32)).unwrap_or(0.0) < 0.0);
+            draws && sim.power_efficiency(b) <= 0.0
+        });
+    if unpowered {
+        rows.push(bar(format!("#59231aNo Power!{ammo}"), 0.0));
+    }
+    rows
+}
+
+/// @fn F047088
+///
+/// The run speed's tooltip lines (the extended stats' "Run speed:", the state panel's
+/// "Athletics:"): "Athletics Skill:", "Max possible speed:", "Leg injury:" and "Encumbrance:"
+/// when any, "Total speed:".
+pub(super) fn run_speed_lines(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<String> {
+    use kenshi_char::StatsEnumerated as S;
+    let p = &sim.folk[id];
+    let f = &sim.arena.f[id];
+    let ec = kenshi_char::encumbrance::EncumbranceConstants::default();
+    let strength = kenshi_char::encumbrance::strength_level(f.level(S::StatStrength), 1.0);
+    let load = kenshi_char::encumbrance::load(kenshi_char::encumbrance::carried_weight(p.inventory.weight(), p.carrying.is_some(), &ec), 1.0, strength, &ec);
+    let run = if f.run > 0.0 { f.run } else { sim.run };
+    let mut lines = vec![format!("Athletics Skill:\t{}\t", num(f.level(S::StatAthletics) as i64)), format!("Max possible speed:\t{} mph\t", num((run * 0.2237) as i64))];
+    let legs = ((1.0 - f.legs) * 100.0) as i32;
+    if legs > 0 {
+        lines.push(format!("Leg injury:\t-{}%\tr", num(legs as i64)));
+    }
+    let heavy = ((1.0 - load) * 100.0) as i32;
+    if heavy > 0 {
+        lines.push(format!("Encumbrance:\t-{}%\tr", num(heavy as i64)));
+    }
+    lines.push(format!("Total speed:\t{} mph\tk", num((p.own_speed * 0.2237) as i64)));
+    lines
+}
+
+/// @fn F047453
+///
+/// The toughness XP multiplier and its tooltip lines (the extended stats' "Toughness XP:", the
+/// stats window's "Toughness current XP rate:").
+pub(super) fn toughness_xp(sim: &kenshi_game::sim::Sim, id: usize) -> (f32, Vec<String>) {
+    let m = &sim.arena.f[id].medical;
+    let crippled = |side_name: &str| {
+        m.parts.iter().any(|q| q.kind == 2 && sim.data.get(&q.id).is_some_and(|r| r.name.contains(side_name)) && (q.slot == 1 || q.health() <= 0.0))
+    };
+    let (left, right) = (crippled("Left"), crippled("Right"));
+    let trauma = 0.0 < m.bleed_rate;
+    let worst = m.parts.iter().filter(|q| !q.robotic).map(|q| (q.treatment + q.flesh) / q.max_health().max(1e-3)).fold(1.0f32, f32::min);
+    let worst = if 0.999 < worst { 1.0 } else { worst };
+    let mut mult = if left { 2.0 } else { 1.0 };
+    let mut lines = Vec::new();
+    if left {
+        lines.push("Crippled left arm:\t+1x\t".to_string());
+    }
+    if right {
+        mult += 2.0;
+        lines.push("Crippled right arm:\t+2x\t".into());
+    }
+    if trauma {
+        mult += 2.0;
+        lines.push("Blood loss trauma:\t+2x\t".into());
+    }
+    if worst < 15.0 {
+        mult += 2.0;
+    }
+    if worst < 0.0 {
+        lines.push("Critical wounds:\t+2x\t".into());
+    }
+    (mult, lines)
 }
 
 /// @fn F047093
@@ -1040,7 +1279,6 @@ fn extended_stats(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<Row> {
     use kenshi_char::StatsEnumerated as S;
     let p = &sim.folk[id];
     let f = &sim.arena.f[id];
-    let m = &f.medical;
     let ec = kenshi_char::encumbrance::EncumbranceConstants::default();
     let strength = kenshi_char::encumbrance::strength_level(f.level(S::StatStrength), 1.0);
     let load = kenshi_char::encumbrance::load(kenshi_char::encumbrance::carried_weight(p.inventory.weight(), p.carrying.is_some(), &ec), 1.0, strength, &ec);
@@ -1051,6 +1289,7 @@ fn extended_stats(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<Row> {
         colour: LIGHT,
         tip: lines.into_iter().chain(std::iter::once(about.to_string())).collect::<Vec<_>>().join("\n"),
         button: None,
+        bar: None,
     };
     let mut rows = Vec::new();
     // Athletics XP (F047452)
@@ -1086,32 +1325,7 @@ fn extended_stats(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<Row> {
     }
     rows.push(tipped("Strength XP:", format!("{shown}%"), lines, "This is the rate at which your strength is increasing."));
     // Toughness XP (F047453)
-    let crippled = |side_name: &str| {
-        m.parts.iter().any(|q| q.kind == 2 && sim.data.get(&q.id).is_some_and(|r| r.name.contains(side_name)) && (q.slot == 1 || q.health() <= 0.0))
-    };
-    let (left, right) = (crippled("Left"), crippled("Right"));
-    let trauma = 0.0 < m.bleed_rate;
-    let worst = m.parts.iter().filter(|q| !q.robotic).map(|q| (q.treatment + q.flesh) / q.max_health().max(1e-3)).fold(1.0f32, f32::min);
-    let worst = if 0.999 < worst { 1.0 } else { worst };
-    let mut mult = if left { 2.0 } else { 1.0 };
-    let mut lines = Vec::new();
-    if left {
-        lines.push("Crippled left arm:\t+1x\t".to_string());
-    }
-    if right {
-        mult += 2.0;
-        lines.push("Crippled right arm:\t+2x\t".into());
-    }
-    if trauma {
-        mult += 2.0;
-        lines.push("Blood loss trauma:\t+2x\t".into());
-    }
-    if worst < 15.0 {
-        mult += 2.0;
-    }
-    if worst < 0.0 {
-        lines.push("Critical wounds:\t+2x\t".into());
-    }
+    let (mult, lines) = toughness_xp(sim, id);
     rows.push(tipped("Toughness XP:", format!("{}x", mult as i32), lines, "This is the rate at which your toughness increases when you get hurt."));
     // KO point (F040402)
     let ko = kenshi_char::medical::Medical::ko_point(&f.stats, &sim.arena.sh.mc) as i64;
@@ -1130,17 +1344,8 @@ fn extended_stats(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<Row> {
     };
     // (F047093 writes the run speed in its red, 0x141f492c0, whenever it differs, faster too)
     // its tip (F047088): what makes it up
-    let mut lines = vec![format!("Athletics Skill:\t{}\t", num(f.level(S::StatAthletics) as i64)), format!("Max possible speed:\t{} mph\t", num((run * 0.2237) as i64))];
-    let legs = ((1.0 - f.legs) * 100.0) as i32;
-    if legs > 0 {
-        lines.push(format!("Leg injury:\t-{}%\tr", num(legs as i64)));
-    }
-    let heavy = ((1.0 - load) * 100.0) as i32;
-    if heavy > 0 {
-        lines.push(format!("Encumbrance:\t-{}%\tr", num(heavy as i64)));
-    }
-    lines.push(format!("Total speed:\t{} mph\tk", num((p.own_speed * 0.2237) as i64)));
-    rows.push(Row { label: "Run speed:".into(), value: speed, colour: if diff != 0 { PENALTY } else { LIGHT }, tip: lines.join("\n"), button: None });
+    let lines = run_speed_lines(sim, id);
+    rows.push(Row { label: "Run speed:".into(), value: speed, colour: if diff != 0 { PENALTY } else { LIGHT }, tip: lines.join("\n"), button: None, bar: None });
     // Hunger Rate (F047009)
     let [_, _, bed, enc, race_rate] = sim.hunger_c;
     let activity = if p.down || p.bed.is_some() {
@@ -1207,6 +1412,112 @@ pub fn cycle_squads(act: super::bindings::Actions, mut hud: ResMut<Hud>, mut gam
 }
 
 #[allow(clippy::too_many_arguments)]
+/// (testing) KENSHI_ORDERS_LOG: the selection's jobs, errand and prospecting after an order.
+pub fn log_orders(game: &Game, what: &str) {
+    if std::env::var("KENSHI_ORDERS_LOG").is_err() {
+        return;
+    }
+    let states: Vec<String> = game
+        .selected
+        .iter()
+        .filter_map(|&id| game.sim.folk.get(id).map(|p| (id, p)))
+        .map(|(id, p)| {
+            let jobs: Vec<&str> = p.jobs.iter().map(|j| j.label.as_str()).collect();
+            format!("{} [{id}]: jobs on {} jobs {:?} errand {:?} prospecting {:?}", p.name, p.jobs_on, jobs, p.job, game.sim.prospect_status(id))
+        })
+        .collect();
+    eprintln!("orders: {what} -> {}", states.join("; "));
+}
+
+/// The orders panel's toggle buttons (MainBarGUI's OrdersPanel +0x58 .. +0x88, F043076), each
+/// a Kenshi_TickButton1 lit while selected.
+pub const ORDER_BUTTONS: [&str; 7] =
+    ["OrdersBlockButton", "OrdersHoldButton", "OrdersPassiveButton", "OrdersChaseButton", "OrdersTauntButton", "OrdersRangedButton", "OrdersSneakButton"];
+
+/// @fn F043054
+///
+/// The toggles' states read from the character shown (F043069 on a new one): BLOCK its stats'
+/// +0x128, HOLD +0x12b, PASSIVE +0x12c, JOBS its AI's free will (+0x35), TAUNT +0x12a (F039176
+/// 0xc / 0xd / 0xf / 0xe), RANGED +0x129, SNEAK sneaking out of a fight (F039177).
+fn orders_of(sim: &kenshi_game::sim::Sim, id: usize) -> [bool; 7] {
+    use kenshi_game::orders::StanceOrder::*;
+    let Some(p) = sim.folk.get(id) else { return [false; 7] };
+    let fighting = sim.arena.f.get(id).is_some_and(|f| f.active);
+    [
+        sim.has_stance(id, Block),
+        sim.has_stance(id, Hold),
+        sim.has_stance(id, Passive),
+        p.jobs_on,
+        sim.has_stance(id, Taunt),
+        sim.has_stance(id, Ranged),
+        p.sneaking && !fighting,
+    ]
+}
+
+/// @fn F042999
+///
+/// A toggle pressed, or its key (F042999's actions 0x17 .. 0x1d run the same as the buttons'
+/// handlers F042962 .. F042968): the button's selected state flipped, whatever the characters
+/// then do (it is read from the shown character again only when another is shown, F043069).
+/// SNEAK gives order 3 (sneak) to the selection when lit, 4 (stop) when not; the rest give their
+/// order (0xb block, 0xc hold, 0xd passive, 0xf jobs, 0xe taunt, 0x11 ranged) through F045513:
+/// on unless the character shown already has it (F039176), for each selected (F039205).
+/// Its sound: "Blocks_Only" for block, hold, passive and ranged, "General_Click" for jobs,
+/// "Taunt", "Stealth" as SNEAK lights (none as it goes dark).
+fn order_button(hud: &mut Hud, game: &mut Game, k: usize) -> Option<&'static str> {
+    use kenshi_game::orders::StanceOrder::*;
+    hud.orders_lit[k] = !hud.orders_lit[k];
+    let sel = game.selected.clone();
+    let shown = game.selected.first().copied();
+    let has = |sim: &kenshi_game::sim::Sim, f: &dyn Fn(&kenshi_game::sim::Sim, usize) -> bool| shown.is_none_or(|s| !f(sim, s));
+    match k {
+        3 => {
+            let on = has(&game.sim, &|sim, s| sim.folk.get(s).is_some_and(|p| p.jobs_on));
+            game.sim.set_jobs(&sel, on);
+        }
+        6 => game.sim.set_sneak(&sel, hud.orders_lit[k]),
+        _ => {
+            let which = [Block, Hold, Passive, Block, Taunt, Ranged][k];
+            let on = has(&game.sim, &|sim, s| sim.folk.get(s).is_some() && sim.has_stance(s, which));
+            game.sim.set_stance(&sel, which, on);
+        }
+    }
+    // (testing) KENSHI_ORDERS_LOG: what the order changed in the sim
+    if std::env::var("KENSHI_ORDERS_LOG").is_ok() {
+        let states: Vec<String> = sel
+            .iter()
+            .filter_map(|&id| game.sim.folk.get(id).map(|p| (id, p)))
+            .map(|(id, p)| {
+                let s = &p.stance;
+                format!(
+                    "{}: block {} hold {}{} passive {} jobs {} taunt {} ranged {} sneaking {}",
+                    p.name,
+                    s.block,
+                    s.hold,
+                    p.hold_at.map_or(String::new(), |a| format!(" at ({:.0},{:.0})", a[0], a[2])),
+                    s.passive,
+                    p.jobs_on,
+                    s.taunt,
+                    s.ranged,
+                    p.sneaking
+                ) + &format!(" [{id}]")
+            })
+            .collect();
+        eprintln!("orders: {} lit {} -> {}", ORDER_BUTTONS[k], hud.orders_lit[k], states.join("; "));
+    }
+    order_sound(k, hud.orders_lit[k])
+}
+
+/// The toggle `k`'s sound as it goes to `lit` (F042962 .. F042968).
+fn order_sound(k: usize, lit: bool) -> Option<&'static str> {
+    match k {
+        3 => Some("General_Click"),
+        4 => Some("Taunt"),
+        6 => lit.then_some("Stealth"),
+        _ => Some("Blocks_Only"),
+    }
+}
+
 pub fn update(
     mut commands: Commands,
     mut hud: ResMut<Hud>,
@@ -1218,8 +1529,8 @@ pub fn update(
     mut open: ResMut<super::OpenBuildings>,
     mut edits: MessageReader<GuiEdit>,
     boxes: Query<&EditText>,
-    mut rig: ResMut<super::camera::CameraRig>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut sound: Option<ResMut<super::sound::Sound>>,
 ) {
     // the outpost's name typed (TownPanel's OutpostNameEditBox)
     let name_box = hud.ui.get("OutpostNameEditBox");
@@ -1229,12 +1540,20 @@ pub fn update(
         }
     }
     game.sim.squads_ready();
+    // another character shown: the toggles read from it (F043069 -> F043054)
+    let shown = game.selected.first().copied();
+    if shown != hud.orders_for {
+        hud.orders_for = shown;
+        if let Some(id) = shown {
+            hud.orders_lit = orders_of(&game.sim, id);
+        }
+    }
     for c in clicks.read() {
         // a datapanel button of the building picked (building_ui)
         if let Some(action) = c.name.strip_prefix("Datapanel:") {
-            let Game { selected_building, sim, selected, dismantle_request, .. } = &mut *game;
+            let Game { selected_building, sim, selected, dismantle_request, ask, .. } = &mut *game;
             if let Some(b) = selected_building.as_mut().and_then(|s| s.resolve(sim)) {
-                super::building_ui::act(sim, selected, b, action, dismantle_request);
+                super::building_ui::act(sim, selected, b, action, dismantle_request, ask);
             }
             continue;
         }
@@ -1274,40 +1593,32 @@ pub fn update(
             "ShortcutInventoryButton" => presses.next.push("toggle_inventory".into()),
             "ShortcutStatsButton" => presses.next.push("toggle_stats".into()),
             "OpenToPublicCheckBox" => game.sim.outpost_public = !game.sim.outpost_public,
-            "OrdersProspectButton" => {
-                let sel = game.selected.clone();
-                game.sim.order_prospect(&sel);
-            }
-            // the Medic and Rescue orders (kenshi_game::routines)
+            // (PROSPECT: prospect_ui)
+            // the Medic and Rescue orders (kenshi_game::routines), "Medic" played (F045578,
+            // F042969)
             "OrdersMedicButton" => {
                 let sel = game.selected.clone();
                 game.sim.order_medic(&sel);
+                if let Some(s) = sound.as_mut() {
+                    s.post("Medic", super::sound::Channel::Ui);
+                }
+                log_orders(&game, "OrdersMedicButton");
             }
             "OrdersRescueButton" => {
                 let sel = game.selected.clone();
                 game.sim.order_rescue(&sel);
+                if let Some(s) = sound.as_mut() {
+                    s.post("Medic", super::sound::Channel::Ui);
+                }
+                log_orders(&game, "OrdersRescueButton");
             }
-            "OrdersSneakButton" => {
-                let sel = game.selected.clone();
-                game.sim.toggle_sneak(&sel);
-            }
-            // the JOBS button (named "OrdersChaseButton" in the layout): the job list on or off
-            "OrdersChaseButton" => {
-                let sel = game.selected.clone();
-                game.sim.toggle_jobs(&sel);
-            }
-            // the stance orders (kenshi_char::stance)
-            "OrdersBlockButton" | "OrdersHoldButton" | "OrdersPassiveButton" | "OrdersTauntButton" | "OrdersRangedButton" => {
-                use kenshi_game::orders::StanceOrder::*;
-                let which = match c.name.as_str() {
-                    "OrdersBlockButton" => Block,
-                    "OrdersHoldButton" => Hold,
-                    "OrdersPassiveButton" => Passive,
-                    "OrdersTauntButton" => Taunt,
-                    _ => Ranged,
-                };
-                let sel = game.selected.clone();
-                game.sim.toggle_stance(&sel, which);
+            // the toggles: BLOCK, HOLD, PASSIVE, JOBS ("OrdersChaseButton" in the layout),
+            // TAUNT, RANGED, SNEAK
+            name if ORDER_BUTTONS.contains(&name) => {
+                let k = ORDER_BUTTONS.iter().position(|&n| n == name).expect("an orders button");
+                if let (Some(e), Some(s)) = (order_button(&mut hud, &mut game, k), sound.as_mut()) {
+                    s.post(e, super::sound::Channel::Ui);
+                }
             }
             _ => {
                 if let Some(&(_, _, id, _)) = hud.squad.iter().find(|(_, b, _, _)| *b == c.widget) {
@@ -1321,15 +1632,14 @@ pub fn update(
                     } else if game.selected.len() >= 2 {
                         game.selected.retain(|&k| k != id);
                     }
-                    // F033288: a portrait double-clicked (MyGUI's 250 ms) has the camera
-                    // follow them (F045568 -> F045566 -> F045539)
-                    let now = time.elapsed_secs();
-                    if hud.portrait_click.is_some_and(|(who, t)| who == id && now - t <= 0.25) {
-                        rig.follow(id);
-                    }
-                    hud.portrait_click = Some((id, now));
+                    // (a double click: `portrait_double_click`)
                 }
             }
+        }
+    }
+    for (k, name) in ORDER_BUTTONS.iter().enumerate() {
+        if let Some(e) = hud.ui.get(name) {
+            commands.entity(e).insert(kenshi_gui::ui::Checked(hud.orders_lit[k]));
         }
     }
     // the texts, a few times a second
@@ -1357,27 +1667,6 @@ pub fn update(
                 _ => Ranged,
             };
             game.sim.toggle_stance(&sel, which);
-        }
-    }
-    // the stance buttons held down as the first selected has them
-    if let Some(&first) = game.selected.first() {
-        use kenshi_game::orders::StanceOrder::*;
-        for (name, which) in [("OrdersBlockButton", Block), ("OrdersHoldButton", Hold), ("OrdersPassiveButton", Passive), ("OrdersTauntButton", Taunt), ("OrdersRangedButton", Ranged)] {
-            if let Some(e) = ui.get(name) {
-                commands.entity(e).insert(kenshi_gui::ui::Checked(game.sim.has_stance(first, which)));
-            }
-        }
-    }
-    // the JOBS button as the first selected has it (its job list: `jobs_panel`)
-    if let Some(&first) = game.selected.first()
-        && let Some(p) = game.sim.folk.get(first)
-    {
-        if let Some(e) = ui.get("OrdersChaseButton") {
-            commands.entity(e).insert(kenshi_gui::ui::Checked(p.jobs_on));
-        }
-        // SNEAK held down while the first selected sneaks
-        if let Some(e) = ui.get("OrdersSneakButton") {
-            commands.entity(e).insert(kenshi_gui::ui::Checked(p.sneaking));
         }
     }
     if let Some(p) = ui.get("PausedPanel") {
@@ -1438,7 +1727,7 @@ pub fn update(
             f => f.and_then(|s| sim.data.get(s)).map_or(String::new(), |r| r.name.clone()),
         };
         // the name, and its faction faded at the right
-        let name_row = vec![Row { label: name, value: faction, colour: FADED, tip: String::new(), button: None }];
+        let name_row = vec![Row { label: name, value: faction, colour: FADED, tip: String::new(), button: None, bar: None }];
         // the medical state (F047087's status list), on the status box
         let (status, about) = status_line(sim, id);
         if let Some(e) = ui.get("HealthText") {
@@ -1458,7 +1747,9 @@ pub fn update(
         let ec = kenshi_char::encumbrance::EncumbranceConstants::default();
         let capacity = ec.carry_weight_mult * f.level(kenshi_char::StatsEnumerated::StatStrength) + ec.encumbrance_base;
         let enc = (p.inventory.weight() / capacity.max(1.0) * 100.0).round() as i32;
-        let mut info = vec![row("State:", state), row("Goal:", goal), row("Encumbrance:", format!("{enc}%"))];
+        // in a fight, F033857's gun lines in place of the state (none without a gun)
+        let mut info = if state.is_empty() { gun_state_rows(sim, id) } else { vec![row("State:", state)] };
+        info.extend([row("Goal:", goal), row("Encumbrance:", format!("{enc}%"))]);
         // the current skill (F039272, its "Current Skill" line): in a fight the wielded weapon's
         // category's (CharStats +0x3d8: Heavy, Katana, Hacker, Sabre, Martial Arts unarmed,
         // Polearm; blunt weapons none), else sneaking Stealth, else moving over 9 Athletics
@@ -1484,8 +1775,24 @@ pub fn update(
             } else {
                 None
             };
-            if let Some((label, stat)) = skill {
-                info.push(row(label, (f.level(stat) as i32).to_string()));
+            match skill {
+                // F047089: the stealth skill against the stealth level x 100 (F047083), its
+                // tip F047090
+                Some((label, S::StatStealth)) => {
+                    let raw = f.level(S::StatStealth) as i32;
+                    let buffed = (super::stat_tips::stealth_level(&game.sim, id, true) * 100.0) as i32;
+                    let mut r = compared(label, raw, buffed);
+                    r.tip = super::stat_tips::stealth_breakdown(&game.sim, id).join("\n");
+                    info.push(r);
+                }
+                // athletics (CharStats +0x94), its tip F047088
+                Some((label, S::StatAthletics)) => {
+                    let mut r = row(label, num(f.level(S::StatAthletics) as i64));
+                    r.tip = run_speed_lines(&game.sim, id).join("\n");
+                    info.push(r);
+                }
+                Some((label, stat)) => info.push(row(label, (f.level(stat) as i32).to_string())),
+                None => {}
             }
         }
         // F039271: "Imprisoned, sentence time remaining:"
@@ -1510,8 +1817,8 @@ pub fn update(
             let n = total as i32;
             match bonus {
                 0 => row(label, n.to_string()),
-                b if b > 0 => Row { label: label.into(), value: format!("{n} (+{b})"), colour: BONUS, tip: String::new(), button: None },
-                b => Row { label: label.into(), value: format!("{n} ({b})"), colour: PENALTY, tip: String::new(), button: None },
+                b if b > 0 => Row { label: label.into(), value: format!("{n} (+{b})"), colour: BONUS, tip: String::new(), button: None, bar: None },
+                b => Row { label: label.into(), value: format!("{n} ({b})"), colour: PENALTY, tip: String::new(), button: None, bar: None },
             }
         };
         let mode = if f.wielded.category == kenshi_combat::WeaponCategory::SkillUnarmed {
@@ -1522,12 +1829,43 @@ pub fn update(
             0
         };
         let mut stats = Vec::new();
+        let sim = &game.sim;
+        let dust = if f.dust > 0.0 { (f.dust * 10.0) as i32 } else { 0 };
+        let indoors = if p.inside.is_some() { bonus_line(indoors_penalty(&game.sim, p)) } else { "-\t".into() };
         match mode {
             1 => {
-                let total = f.attack_level();
-                stats.push(with("MARTIAL ARTS:", total, (total - f.level(S::StatMartialarts)).round() as i32));
+                // F047032: the unarmed attack bonus (F047030) + the encumbrance's (F047031:
+                // -(lerp(load, 0.8, 0) x martial arts)); its tip the equipment's unarmed bonus
+                // (+0x2c), "Indoors bonus:" (+8 inside, F047081), the weather's (F040399), the
+                // encumbrance's, the strength XP ((1 - load) x 100%) and the damage
+                // (attackDamage F047066: cut + blunt + pierce)
+                let enc = -(kenshi_char::medical::lerp(f.load, 0.8, 0.0) * f.level(S::StatMartialarts)) as i32;
+                let total = f.martial();
+                let mut r = with("MARTIAL ARTS:", total, f.unarmed_bonus() + enc);
+                r.tip = [
+                    format!("Total equipment bonuses:\t{}", bonus_line(f.gear.unarmed)),
+                    format!("Indoors bonus:\t{}", if p.inside.is_some() { bonus_line(8) } else { "-\t".into() }),
+                    format!("Weather penalty:\t{}", if dust != 0 { bonus_line(-dust) } else { "-\t".into() }),
+                    format!("Encumbrance penalty:\t{}", bonus_line(enc)),
+                    format!("Strength XP:\t{}%\t", num(((1.0 - f.load) * 100.0) as i64)),
+                    format!("Damage:\t{}\t", num(super::stat_tips::damages(sim, id).0 as i64)),
+                ]
+                .join("\n");
+                stats.push(r);
             }
-            2 => stats.push(row("CROSSBOWS:", (f.ranged_level(S::StatCrossbows) as i32).to_string())),
+            2 => {
+                // F047272 (F047083 of the raw and buffed levels, F047040) and its breakdown
+                // (F047091): crossbows, precision shooting ("Careful Shooting"), perception
+                for (label, stat, title) in
+                    [("CROSSBOWS:", S::StatCrossbows, "Crossbows"), ("PRECISION:", S::StatFriendlyFire, "Careful Shooting"), ("PERCEPTION:", S::StatPerception, "Perception")]
+                {
+                    let raw = super::stat_tips::level(sim, id, stat, true) as i32;
+                    let buffed = super::stat_tips::level(sim, id, stat, false) as i32;
+                    let mut r = compared(label, raw, buffed);
+                    r.tip = super::stat_tips::breakdown(sim, id, stat, title).join("\n");
+                    stats.push(r);
+                }
+            }
             _ => {
                 // the attack skill (F047043: the attack bonus + melee attack, the weapon's own
                 // skill not in it) and the buffed melee defence (F047044: the defence bonus +
@@ -1535,8 +1873,6 @@ pub fn update(
                 // their tooltips (F047092): the equipment's bonus, the weapon's indoors penalty
                 // (`indoors_penalty`; "-" outside), the weather's ("-" with none), the base hit
                 // chance; the block stance's +20 in green and what defense is
-                let dust = if f.dust > 0.0 { (f.dust * 10.0) as i32 } else { 0 };
-                let indoors = if p.inside.is_some() { bonus_line(indoors_penalty(&game.sim, p)) } else { "-\t".into() };
                 let mut attack = with("ATTACK:", f.attack_level(), f.attack_bonus());
                 attack.tip = [
                     format!("Total equipment bonuses:\t{}", bonus_line(f.gear.attack + f.weapon_mods.0)),
@@ -1558,14 +1894,81 @@ pub fn update(
                 stats.push(defense);
             }
         }
-        stats.push(row("STRENGTH:", (f.level(S::StatStrength) as i32).to_string()));
-        stats.push(row("DEXTERITY:", (f.level(S::StatDexterity) as i32).to_string()));
-        stats.push(row("TOUGHNESS:", (f.level(S::StatToughness) as i32).to_string()));
+        let (_, cut, blunt) = super::stat_tips::damages(sim, id);
+        // strength: F047083(the strength level, F030932); its tip the strength XP rate (in a
+        // fight the strain, +0x184, else F047455's walking rate), the max carry weight (F030932
+        // + "encumbrance base", written with a "%" as Kenshi does), the blunt damage (F047016),
+        // then F047091's breakdown. (assumption) F047092's fourth argument, in a fight.
+        {
+            let rate = if f.active { f.strain } else {
+                let ec = kenshi_char::encumbrance::EncumbranceConstants::default();
+                let strength = kenshi_char::encumbrance::strength_level(f.level(S::StatStrength), 1.0);
+                let load = kenshi_char::encumbrance::load(kenshi_char::encumbrance::carried_weight(p.inventory.weight(), p.carrying.is_some(), &ec), 1.0, strength, &ec);
+                kenshi_char::encumbrance::strength_xp_from_walking(load, p.carrying.is_some(), &ec)
+            };
+            let mut lines = vec![
+                format!("Strength XP rate:\t{}%\t", num((rate * 100.0) as i64)),
+                format!("Max carry weight:\t{}%\t", num(super::stat_tips::max_carry(sim, id) as i64)),
+                format!("Blunt weapon damage:\t{}\t", num(blunt as i64)),
+            ];
+            lines.extend(super::stat_tips::breakdown(sim, id, S::StatStrength, "Strength"));
+            let raw = f.strength_level() as i32;
+            let buffed = super::stat_tips::level(sim, id, S::StatStrength, false) as i32;
+            let mut r = compared("STRENGTH:", raw, buffed);
+            r.tip = lines.join("\n");
+            stats.push(r);
+        }
+        // dexterity: F047083(dexterity x maturity, F047008); its tip the attack and block
+        // speeds (+0x188, +0x18c), the cutting damage (F047014), then F047091's breakdown
+        {
+            let mut lines = vec![
+                format!("Attack speed:\t{:.2}x\t", f.attack_speed),
+                format!("Block speed:\t{:.2}x\t", f.defence_speed),
+                format!("Weapon cutting damage:\t{cut:.2}\t"),
+            ];
+            lines.extend(super::stat_tips::breakdown(sim, id, S::StatDexterity, "Dexterity"));
+            let raw = super::stat_tips::level(sim, id, S::StatDexterity, true) as i32;
+            let buffed = super::stat_tips::level(sim, id, S::StatDexterity, false) as i32;
+            let mut r = compared("DEXTERITY:", raw, buffed);
+            r.tip = lines.join("\n");
+            stats.push(r);
+        }
+        // toughness x maturity; its tip the toughness XP rate (F047453), the KO point
+        // (F040402), the wound degeneration speed (F040405) and the damage resistance (F040418)
+        {
+            let ko = kenshi_char::medical::Medical::ko_point(&f.stats, &sim.arena.sh.mc) as i64;
+            let lines = [
+                format!("Toughness XP rate:\t{}x\t", num(toughness_xp(sim, id).0.round() as i64)),
+                format!("Health KO point:\t{}\t", num(ko)),
+                format!("Wound degeneration speed:\t{:.2}x\t", super::stat_tips::wound_speed(sim, id)),
+                format!("Damage resistance:\t{}%\t", num((super::stat_tips::damage_resistance(sim, id) * 100.0) as i64)),
+            ];
+            let mut r = row("TOUGHNESS:", num((f.level(S::StatToughness) * f.body.maturity) as i64));
+            r.tip = lines.join("\n");
+            stats.push(r);
+        }
         if mode != 2 {
-            // F047048 buffed against base: the armour's dodge mult
-            let base = f.level(S::StatDodge);
-            let buffed = base * f.gear.dodge;
-            stats.push(with("DODGE:", buffed, (buffed - base + 0.5).floor() as i32));
+            // F047048 buffed against base, "(+N)" its floor(difference); its tip each part
+            // (F047081): the dodge skill, the encumbrance's (F047046: -(1 - load within 0.4 ..
+            // 1) x dodge), the legs' (F047047: -(1 - leg fitness within 0.5 .. 1) x dodge), the
+            // equipment's (dodge x the armour's mult - dodge), the block stance's +20
+            // (F029592), "-End total:"
+            let base = f.dodge_level(false);
+            let buffed = f.dodge_level(true);
+            let mut r = with("DODGE:", buffed, (buffed - base).floor() as i32);
+            let d = base;
+            let mut lines = vec![
+                format!("Dodge skill:\t{}", bonus_line(d.floor() as i32)),
+                format!("Encumbrance penalty:\t{}", bonus_line((-(1.0 - f.load.clamp(0.4, 1.0)) * d).floor() as i32)),
+                format!("Leg injury penalty:\t{}", bonus_line((-(1.0 - f.legs.clamp(0.5, 1.0)) * d).floor() as i32)),
+                format!("Equipment penalty:\t{}", bonus_line((d * f.gear.dodge - d).floor() as i32)),
+            ];
+            if f.targeting.stance.block && !f.prone() {
+                lines.push(format!("Defensive mode:\t{}", bonus_line(20)));
+            }
+            lines.push(format!("-End total:\t{}", bonus_line(buffed.floor() as i32)));
+            r.tip = lines.join("\n");
+            stats.push(r);
         }
         // the bars (F047087): blood, the body parts head to legs, hunger
         let mut bars: Vec<Bar> = Vec::new();
@@ -1679,17 +2082,20 @@ fn town_panel(commands: &mut Commands, ui: &Built, game: &Game, boxes: &Query<&E
     let first = sim.research_queue.first().and_then(|r| sim.data.get(r));
     set(commands, "ResearchProgressBarCaption", first.map_or("None".to_string(), |r| r.name.clone()));
     bar(commands, "ResearchProgressBar", first.map_or(0.0, |r| sim.research_progress / kenshi_game::production::research_time(r).max(0.01)));
-    let (supply, demand) = (sim.power_supply, sim.power_demand);
+    // the outpost's power manager (F048864): supply +0x474, draw +0x47c, charge +0x48c,
+    // capacity +0x490
+    let p = game.selected.first().and_then(|&id| sim.outpost_power_at(sim.folk[id].mover.position_units())).unwrap_or_default();
+    let (supply, demand, stored, capacity) = (p.supply, p.demand, p.charge, p.capacity);
     bar(commands, "PowerProgressBar", if supply <= 0.0 { if demand > 0.0 { 1.0 } else { 0.0 } } else { demand / supply });
     set(commands, "PowerProgressBarCaption", format!("{}/{}", num(demand as i64), num(supply as i64)));
-    let mut charge = format!("{}/{}", num(sim.battery as i64), num(sim.battery_capacity as i64));
-    if supply > demand && sim.battery < sim.battery_capacity {
+    let mut charge = format!("{}/{}", num(stored as i64), num(capacity as i64));
+    if supply > demand && stored < capacity {
         charge.push_str(" >>");
-    } else if supply < demand && sim.battery > 0.0 {
+    } else if supply < demand && stored > 0.0 {
         charge.insert_str(0, "<< ");
     }
     set(commands, "BatteryProgressBarCaption", charge);
-    bar(commands, "BatteryProgressBar", if sim.battery_capacity > 0.0 { sim.battery / sim.battery_capacity } else { 0.0 });
+    bar(commands, "BatteryProgressBar", if capacity > 0.0 { stored / capacity } else { 0.0 });
 }
 
 /// The squad panel: the squad's tab (Kenshi_SquadTabButton, ButtonWidth 200, the squad's name)
@@ -1819,6 +2225,13 @@ pub fn squad_panel(
             hud.squad_names[k].1 = name;
         }
     }
+    // F033298 (the cell's update): BorderPanel held down (setStateSelected) by the portrait's
+    // flag bit 0, which F033297 sets from F045533, the character in the player's selection
+    // (the player object's +0x208 set, F045566): Kenshi_PortraitFrameSkin's checked states are
+    // the pale frame, its "normal" the dark one
+    for &(_, button, id, _) in &hud.squad {
+        commands.entity(button).insert(kenshi_gui::ui::Checked(game.selected.contains(&id)));
+    }
     // the faces
     for (_, _, id, img) in &hud.squad {
         let (Some(img), Some((_, image))) = (img, portraits.by.get(id)) else { continue };
@@ -1881,33 +2294,30 @@ pub fn banner(mut commands: Commands, mut hud: ResMut<Hud>, game: Res<Game>, wea
 }
 
 
-/// The main panel's keys (F031456's actions, as its buttons do): the stances (toggle_block,
-/// toggle_hold, toggle_passive, toggle_ranged, toggle_taunt), JOBS (toggle_jobs), the Medic,
-/// Rescue and Prospect orders, the floor arrows (floor_up, floor_down), the next and previous
+/// The main panel's keys (F031456's actions; F042999 runs the buttons' own handlers): the
+/// toggles (toggle_block, toggle_hold, toggle_passive, toggle_jobs, toggle_ranged,
+/// toggle_sneak, toggle_taunt), medic, rescue and prospect, each as its button pressed; the
+/// floor arrows (floor_up, floor_down), the next and previous
 /// character of the squad shown (character_next, character_prev) and the panel itself hidden
 /// or shown (toggle_bar).
-pub fn hotkeys(act: super::bindings::Actions, mut hud: ResMut<Hud>, mut game: ResMut<Game>, mut open: ResMut<super::OpenBuildings>) {
+pub fn hotkeys(
+    act: super::bindings::Actions,
+    mut hud: ResMut<Hud>,
+    mut game: ResMut<Game>,
+    mut open: ResMut<super::OpenBuildings>,
+    mut out: MessageWriter<GuiClick>,
+) {
     if act.is_typing() {
         return;
     }
-    use kenshi_game::orders::StanceOrder::*;
-    let sel = game.selected.clone();
-    for (action, which) in [("toggle_block", Block), ("toggle_hold", Hold), ("toggle_passive", Passive), ("toggle_ranged", Ranged), ("toggle_taunt", Taunt)] {
-        if act.just(action) {
-            game.sim.toggle_stance(&sel, which);
+    let keys = ["toggle_block", "toggle_hold", "toggle_passive", "toggle_jobs", "toggle_taunt", "toggle_ranged", "toggle_sneak", "medic", "rescue", "prospect"];
+    let buttons = ORDER_BUTTONS.iter().copied().chain(["OrdersMedicButton", "OrdersRescueButton", "OrdersProspectButton"]);
+    for (action, name) in keys.iter().zip(buttons) {
+        if act.just(action)
+            && let Some(widget) = hud.ui.get(name)
+        {
+            out.write(GuiClick { widget, name: name.to_string() });
         }
-    }
-    if act.just("toggle_jobs") {
-        game.sim.toggle_jobs(&sel);
-    }
-    if act.just("medic") {
-        game.sim.order_medic(&sel);
-    }
-    if act.just("rescue") {
-        game.sim.order_rescue(&sel);
-    }
-    if act.just("prospect") {
-        game.sim.order_prospect(&sel);
     }
     for (action, d) in [("floor_up", 1), ("floor_down", -1)] {
         if act.just(action) && open.open_any() {
@@ -2193,13 +2603,23 @@ fn move_job(p: &mut kenshi_game::sim::Person, from: usize, to: Option<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::part_tip;
+    use super::{ORDER_BUTTONS, order_sound, part_tip};
     use kenshi_char::medical::BodyPart;
 
     fn part(vital: bool, kind: i32) -> BodyPart {
         let mut q = BodyPart { vital, kind, max_a: 100.0, max_b: 1.0, max_c: 1.0, ..Default::default() };
         q.flesh = 100.0;
         q
+    }
+
+    #[test]
+    fn order_buttons_sounds() {
+        // F042963 block, F042965 hold, F042966 passive, F042967 jobs, F042968 taunt, F042964
+        // ranged, F042962 sneak
+        let on: Vec<_> = (0..7).map(|k| order_sound(k, true)).collect();
+        assert_eq!(on, [Some("Blocks_Only"), Some("Blocks_Only"), Some("Blocks_Only"), Some("General_Click"), Some("Taunt"), Some("Blocks_Only"), Some("Stealth")]);
+        assert_eq!(order_sound(6, false), None);
+        assert_eq!(ORDER_BUTTONS[3], "OrdersChaseButton");
     }
 
     #[test]

@@ -161,6 +161,109 @@ pub fn parse(s: &str) -> Option<Combo> {
     Some(Combo { mods, button: parse_button(rest)? })
 }
 
+/// The actions as Kenshi registers them (F031456 -> F031453: the action, its default keys in
+/// OIS codes turned into controls.cfg's names, its context: 1 the build mode's, 0 the rest;
+/// and whether it is held, its id 0: a held action may be bound to a lone modifier, as
+/// highlight to Left Alt). F031452 then reads controls.cfg over these: an action the file
+/// names takes the file's keys; one it leaves out keeps these. toggle_jobs, prospect and
+/// toggle_faction have no default key.
+pub const DEFAULTS: &[(&str, &[&str], u8, bool)] = &[
+    ("mouse_select", &["Mouse1"], 0, true),
+    ("mouse_command", &["Mouse2"], 0, true),
+    ("camera_forward", &["Up", "W"], 0, true),
+    ("camera_back", &["Down", "S"], 0, true),
+    ("camera_left", &["Left", "A"], 0, true),
+    ("camera_right", &["Right", "D"], 0, true),
+    ("camera_tilt+", &[","], 0, true),
+    ("camera_tilt-", &["."], 0, true),
+    ("camera_rotate_left", &["Q"], 0, true),
+    ("camera_rotate_right", &["E"], 0, true),
+    ("mouse_rotate", &["Left Control", "Mouse3"], 0, true),
+    ("camera_zoom_in", &["Home"], 0, true),
+    ("camera_zoom_out", &["End"], 0, true),
+    ("toggle_fps_camera", &[";"], 0, false),
+    ("toggle_camera_grid", &["Shift+;"], 0, false),
+    ("highlight", &["Left Alt"], 0, true),
+    ("floor_up", &["PgUp"], 0, false),
+    ("floor_down", &["PgDn"], 0, false),
+    ("speed_1", &["F2"], 0, false),
+    ("speed_2", &["F3"], 0, false),
+    ("speed_3", &["F4"], 0, false),
+    ("stop_movement", &["R"], 0, false),
+    ("toggle_block", &["NUM0"], 0, false),
+    ("toggle_hold", &["NUM1"], 0, false),
+    ("toggle_passive", &["NUM2"], 0, false),
+    ("toggle_jobs", &[], 0, false),
+    ("toggle_ranged", &["NUM3"], 0, false),
+    ("toggle_sneak", &["NUM4"], 0, false),
+    ("toggle_taunt", &["NUM5"], 0, false),
+    ("cycle_run_speed", &["NUM6"], 0, false),
+    ("medic", &["NUM7"], 0, false),
+    ("rescue", &["NUM8"], 0, false),
+    ("prospect", &[], 0, false),
+    ("pause", &["Space"], 0, false),
+    ("screenshot", &["SYSRQ", "F8"], 0, false),
+    ("toggle_bar", &["F7"], 0, false),
+    ("toggle_map", &["M"], 0, false),
+    ("toggle_inventory", &["I"], 0, false),
+    ("toggle_stats", &["C"], 0, false),
+    ("toggle_faction", &[], 0, false),
+    ("toggle_research", &["T"], 0, false),
+    ("toggle_crafting", &["Y"], 0, false),
+    ("toggle_help", &["F1"], 0, false),
+    ("quicksave", &["F5"], 0, false),
+    ("quickload", &["F9"], 0, false),
+    ("toggle_build", &["B"], 0, false),
+    ("focus_char", &["F"], 0, false),
+    ("select_0", &["1"], 0, false),
+    ("select_1", &["2"], 0, false),
+    ("select_2", &["3"], 0, false),
+    ("select_3", &["4"], 0, false),
+    ("select_4", &["5"], 0, false),
+    ("select_5", &["6"], 0, false),
+    ("select_6", &["7"], 0, false),
+    ("select_7", &["8"], 0, false),
+    ("select_8", &["9"], 0, false),
+    ("select_9", &["0"], 0, false),
+    ("select_all", &["GRAVE"], 0, false),
+    ("change_squad", &["Tab"], 0, false),
+    ("character_next", &["]"], 0, false),
+    ("character_prev", &["["], 0, false),
+    ("build_undo", &["Backspace"], 1, false),
+    ("build_apply", &["Space"], 1, false),
+    ("build_rotate_left", &[","], 1, true),
+    ("build_rotate_right", &["."], 1, true),
+    ("build_move_up", &["=", "NUM+"], 1, true),
+    ("build_move_down", &["-", "NUM-"], 1, true),
+    ("build_tilt_increase", &["]", "NUM+"], 1, true),
+    ("build_tilt_decrease", &["[", "NUM-"], 1, true),
+    ("editor_toggle", &["Shift+F12"], 0, false),
+    ("editor_delete", &["Delete"], 0, true),
+    ("reload_biomes", &["Ctrl+F6"], 0, false),
+    ("rebuild_navmesh", &["Ctrl+Shift+F11"], 0, false),
+    ("gizmo_move", &["H"], 0, false),
+    ("gizmo_rotate", &["J"], 0, false),
+    ("gizmo_scale", &["K"], 0, false),
+];
+
+/// The default bindings (F031456) as controls.cfg lines.
+pub fn defaults() -> Cfg {
+    Cfg { lines: DEFAULTS.iter().flat_map(|(a, keys, _, _)| keys.iter().map(move |k| (a.to_string(), k.to_string()))).collect() }
+}
+
+/// The bindings as the game starts with them (F031456's defaults, controls.cfg over them: the
+/// install's, the rewrite's own saved copy over that).
+pub fn load_cfg(root: &std::path::Path) -> Cfg {
+    let mut c = defaults();
+    c.overlay(&kenshi_io::cfg::load(root, "controls.cfg"));
+    c
+}
+
+/// An action's context (F031453's last argument: 1 the build mode's) and whether it is held.
+pub fn kind(action: &str) -> (u8, bool) {
+    DEFAULTS.iter().find(|(a, ..)| *a == action).map_or((0, false), |(_, _, c, h)| (*c, *h))
+}
+
 /// The bindings, controls.cfg's (the install's, the rewrite's own saved copy over it).
 #[derive(Resource, Default)]
 pub struct Bindings {
@@ -179,7 +282,15 @@ impl Bindings {
     }
 
     pub fn load(root: &std::path::Path) -> Bindings {
-        Bindings::from_cfg(&kenshi_io::cfg::load(root, "controls.cfg"))
+        Bindings::from_cfg(&load_cfg(root))
+    }
+
+    /// The mouse button an action is bound to (its first), as mouse_select's Mouse1.
+    pub fn mouse_button(&self, action: &str) -> Option<MouseButton> {
+        self.actions.get(action)?.iter().find_map(|c| match c.button {
+            Button::Mouse(m) if !c.mods.any() => Some(m),
+            _ => None,
+        })
     }
 }
 
@@ -281,6 +392,19 @@ impl Actions<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_are_the_installs() {
+        // F031456's defaults name every key as controls.cfg does, and each parses
+        for (a, keys, _, _) in DEFAULTS {
+            for k in *keys {
+                assert!(parse(k).is_some(), "{a}={k}");
+            }
+        }
+        let c = defaults();
+        assert_eq!(c.all("camera_forward"), vec!["Up".to_string(), "W".to_string()]);
+        assert!(c.all("toggle_faction").is_empty());
+    }
 
     #[test]
     fn names_round_trip() {

@@ -159,6 +159,10 @@ pub struct Menu {
     in_game: bool,
     /// The new game panel to open on the next frame.
     want_panel: bool,
+    /// The credits' scroll (TitleScreen +0xec: the content's top in the credits panel, layout
+    /// pixels) while they show, and whether credits.txt is read in (+0xe8).
+    credits: Option<f32>,
+    credits_read: bool,
     /// What to load once the game before is unloaded (`super::unload_world`).
     pending: Option<After>,
 }
@@ -206,6 +210,8 @@ impl Menu {
             in_game: false,
             want_panel: false,
             pending: None,
+            credits: None,
+            credits_read: false,
         }
     }
 
@@ -258,7 +264,7 @@ pub struct MenuCamera;
 pub struct MenuUi;
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 pub fn open(mut commands: Commands, gui: Res<GuiRes>, assets: Res<AssetServer>, mut menu: ResMut<Menu>, windows: Query<&Window>) {
@@ -438,6 +444,11 @@ fn begin_new(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, menu: 
     } else {
         (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) as usize) % start.spots.len()
     };
+    // (testing) KENSHI_START_ZONE=x.z: the start's place in that zone, when it has one
+    let pick = std::env::var("KENSHI_START_ZONE")
+        .ok()
+        .and_then(|z| start.spots.iter().position(|(c, _)| format!("{}.{}", c.0, c.1) == z))
+        .unwrap_or(pick);
     let (zone, at) = start.spots.get(pick).copied().unwrap_or(((34, 46), [f32::NAN; 2]));
     eprintln!("new game: {} ({} people) in zone {}.{} at {at:?}", start.name, start.members, zone.0, zone.1);
     let (tx, rx) = channel();
@@ -463,6 +474,101 @@ fn begin_new(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, menu: 
     loading_screen(commands, gui, assets, size, Some(text));
 }
 
+/// @fn F048528
+///
+/// The title screen's windows all closed: the new game panel, the options window, the load or
+/// import panel, and the credits (F048525 hiding them). Each main-menu button calls it first, so
+/// one window shows at a time.
+fn close_all(commands: &mut Commands, menu: &mut Menu, saves: &mut SavesPanel, options: &mut super::options_ui::Menus) {
+    menu.close_panel(commands);
+    options.close_options(commands);
+    saves.close(commands);
+    if let Some(p) = menu.ui.get("CreditsPanel") {
+        commands.queue(SetVisible(p, false));
+    }
+    menu.credits = None;
+}
+
+/// The credits text (F048525): data/credits.txt's lines, each "-" an empty line.
+fn credits_text(root: &std::path::Path) -> String {
+    // (not UTF-8: Windows-1252, its quotes, dashes and signs)
+    let cp1252 = |b: u8| match b {
+        0x85 => '\u{2026}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201c}',
+        0x94 => '\u{201d}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x99 => '\u{2122}',
+        b => b as char,
+    };
+    let t: String = std::fs::read(root.join("data/credits.txt")).unwrap_or_default().into_iter().map(cp1252).collect();
+    t.lines().map(|l| if l.trim_end() == "-" { "" } else { l.trim_end_matches('\r') }).fold(String::new(), |mut s, l| {
+        s.push_str(l);
+        s.push('\n');
+        s
+    })
+}
+
+/// @fn F048525
+///
+/// The credits shown: CreditsPanel made visible, its content (credits.txt, read the first
+/// time) put 0.85 of the panel's height down, from where it rises 25 pixels a second
+/// (`credits_scroll`, F048516) for as long as the panel shows.
+fn show_credits(commands: &mut Commands, menu: &mut Menu, sizes: &Query<&ComputedNode>) {
+    let (Some(panel), Some(content)) = (menu.ui.get("CreditsPanel"), menu.ui.get("CreditsPanelContent")) else { return };
+    commands.queue(SetVisible(panel, true));
+    let h = sizes.get(panel).map(|n| n.size().y * n.inverse_scale_factor()).ok().filter(|h| *h > 0.0).or_else(|| menu.ui.sizes.get(&panel).map(|s| s[1])).unwrap_or(0.0);
+    let y = h * 0.85;
+    menu.credits = Some(y);
+    if !menu.credits_read {
+        menu.credits_read = true;
+        let text = credits_text(&menu.root);
+        let lines = text.lines().count() as f32;
+        commands.queue(SetCaption(content, text));
+        // the content as tall as its text and 100 more (F048525), inside its holder, which
+        // clips it; (stand-in) the text's height taken as its lines at the font's line height
+        commands.queue(move |w: &mut World| {
+            let line = w
+                .get::<kenshi_gui::Caption>(content)
+                .and_then(|c| w.get::<bevy::text::TextFont>(c.0))
+                .map_or(20.0, |f| match f.font_size {
+                    bevy::text::FontSize::Px(px) => px * 1.2,
+                    _ => 20.0,
+                });
+            if let Some(mut n) = w.get_mut::<Node>(content) {
+                n.height = Val::Px(lines * line + 100.0);
+            }
+            if let Some(parent) = w.get::<ChildOf>(content).map(|c| c.parent())
+                && let Some(mut n) = w.get_mut::<Node>(parent)
+            {
+                n.overflow = Overflow::clip();
+            }
+        });
+    }
+    let top = y.round();
+    commands.queue(move |w: &mut World| {
+        if let Some(mut n) = w.get_mut::<Node>(content) {
+            n.top = Val::Px(top);
+        }
+    });
+}
+
+/// F048516 (the title screen's frame): the credits, while shown, rise 25 pixels a second (the
+/// real time since the last frame), the content's top rounded to a pixel; they are not wrapped
+/// round: past their end the panel is empty.
+pub fn credits_scroll(time: Res<Time<Real>>, mut menu: ResMut<Menu>, mut nodes: Query<&mut Node>) {
+    let Some(y) = menu.credits else { return };
+    let y = y - time.delta_secs() * 25.0;
+    menu.credits = Some(y);
+    if let Some(content) = menu.ui.get("CreditsPanelContent")
+        && let Ok(mut n) = nodes.get_mut(content)
+    {
+        n.top = Val::Px(y.round());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn buttons(
     mut commands: Commands,
@@ -474,7 +580,7 @@ pub fn buttons(
     mut exit: MessageWriter<AppExit>,
     mut saves: ResMut<SavesPanel>,
     mut done: MessageReader<SavesDone>,
-    (mut options, monitors): (ResMut<super::options_ui::Menus>, Query<&bevy::window::Monitor>),
+    (mut options, monitors, credit_sizes): (ResMut<super::options_ui::Menus>, Query<&bevy::window::Monitor>, Query<&ComputedNode>),
 ) {
     let size = window_size(&windows);
     let idle = menu.loading.lock().is_ok_and(|l| l.is_none());
@@ -515,6 +621,12 @@ pub fn buttons(
     let got = menu.starts_rx.lock().ok().and_then(|rx| rx.as_ref().and_then(|r| r.try_recv().ok()));
     if let Some(s) = got {
         menu.starts = s;
+        // (testing) KENSHI_START=<name>: that start picked, once the starts are read
+        if let Ok(want) = std::env::var("KENSHI_START")
+            && let Some(k) = menu.starts.iter().position(|s| s.name.eq_ignore_ascii_case(&want))
+        {
+            menu.pick = k;
+        }
         if let Ok(mut rx) = menu.starts_rx.lock() {
             *rx = None;
         }
@@ -533,30 +645,47 @@ pub fn buttons(
             continue;
         }
         match c.name.as_str() {
-            "ExitButton" => {
+            // F048534: every window closed, then the game ends
+            "ExitButton" if !menu.in_game => {
+                close_all(&mut commands, &mut menu, &mut saves, &mut options);
                 exit.write(AppExit::Success);
             }
-            "CreditsButton" => {
-                if let Some(p) = menu.ui.get("CreditsPanel") {
-                    commands.queue(SetVisible(p, true));
+            // F048533: every window closed (the credits with them), then the credits shown
+            // again from the start (F048525)
+            "CreditsButton" if !menu.in_game => {
+                close_all(&mut commands, &mut menu, &mut saves, &mut options);
+                show_credits(&mut commands, &mut menu, &credit_sizes);
+            }
+            // F048543: the new game panel, the others closed first (nothing while it shows)
+            "NewGameButton" if menu.panel.is_none() => {
+                if !menu.in_game {
+                    close_all(&mut commands, &mut menu, &mut saves, &mut options);
                 }
-                if let Some(t) = menu.ui.get("CreditsPanelContent") {
-                    commands.queue(SetCaption(
-                        t,
-                        "Kenshi by Lo-Fi Games.\n\nThis is a rewrite that runs on your own copy of the game's data.".to_string(),
-                    ));
+                open_panel(&mut commands, &gui, &assets, &mut menu, size)
+            }
+            // F048532: the options window, the others closed; pressed again it closes
+            "OptionsButton" if !menu.in_game => {
+                let was = options.options_open();
+                close_all(&mut commands, &mut menu, &mut saves, &mut options);
+                if !was {
+                    options.open_options(&mut commands, &gui, &assets, &menu.root.clone(), size, &monitors);
                 }
             }
-            "NewGameButton" if menu.panel.is_none() => open_panel(&mut commands, &gui, &assets, &mut menu, size),
-            // F048551's OPTIONS: the options window over the title screen (options_ui)
-            "OptionsButton" if !menu.in_game && !saves.is_open() => options.open_options(&mut commands, &gui, &assets, &menu.root.clone(), size, &monitors),
+            // F048530 / F048531: the load (import) panel, the others closed; pressed again it
+            // closes
+            "LoadGameButton" | "ImportGameButton" if !menu.in_game => {
+                let kind = if c.name == "LoadGameButton" { Kind::Load } else { Kind::Import };
+                let was = saves.open_kind() == Some(kind);
+                close_all(&mut commands, &mut menu, &mut saves, &mut options);
+                if !was {
+                    saves.open(&mut commands, &gui, &assets, kind, size);
+                }
+            }
             "LeftButton" | "RightButton" if !menu.starts.is_empty() => {
                 let n = menu.starts.len();
                 menu.pick = if c.name == "LeftButton" { (menu.pick + n - 1) % n } else { (menu.pick + 1) % n };
                 show_start(&mut commands, &menu);
             }
-            "LoadGameButton" if !saves.is_open() => saves.open(&mut commands, &gui, &assets, Kind::Load, size),
-            "ImportGameButton" if !saves.is_open() => saves.open(&mut commands, &gui, &assets, Kind::Import, size),
             "CancelButton" if ours => {
                 menu.close_panel(&mut commands);
                 // over a game: back to the game's Esc menu
@@ -564,7 +693,9 @@ pub fn buttons(
                     commands.remove_resource::<Menu>();
                 }
             }
+            // F048529: every window closed, then the save loaded
             "ContinueButton" if idle => {
+                close_all(&mut commands, &mut menu, &mut saves, &mut options);
                 // a restarted program's save (KENSHI_LOAD), else the one Continue loads
                 let (path, reset, import) = match std::env::var_os("KENSHI_LOAD") {
                     Some(p) => (
@@ -796,15 +927,46 @@ pub fn arrive(mut commands: Commands, menu: ResMut<Menu>, ui: Query<Entity, With
     });
 }
 
-/// (testing) KENSHI_MENU_SCRIPT="NewGameButton@60,shot:out.png@90,...": press named buttons and
-/// take screenshots at those frames.
-pub fn script(mut frames: Local<u32>, mut commands: Commands, widgets: Query<(Entity, &kenshi_gui::GuiWidget)>, mut out: MessageWriter<GuiClick>) {
+/// (testing) A script step "size:WxH": the window resized to W x H pixels, as a player
+/// dragging its border or maximizing it does.
+pub fn script_size(what: &str, windows: &mut Query<&mut Window>) -> bool {
+    // "minimize" / "unminimize": the window minimized (as alt-tabbing out of the full screen
+    // does) or brought back
+    if what == "minimize" || what == "unminimize" {
+        if let Some(mut win) = windows.iter_mut().next() {
+            eprintln!("script: window {what}d");
+            win.set_minimized(what == "minimize");
+        }
+        return true;
+    }
+    // "cursor:XxY": the mouse moved there (window pixels, logical)
+    if let Some((x, y)) = what.strip_prefix("cursor:").and_then(|s| s.split_once('x')) {
+        if let (Ok(x), Ok(y), Some(mut win)) = (x.parse::<f32>(), y.parse::<f32>(), windows.iter_mut().next()) {
+            eprintln!("script: cursor to {x} {y}");
+            win.set_cursor_position(Some(Vec2::new(x, y)));
+        }
+        return true;
+    }
+    let Some((w, h)) = what.strip_prefix("size:").and_then(|s| s.split_once('x')) else { return false };
+    if let (Ok(w), Ok(h), Some(mut win)) = (w.parse::<u32>(), h.parse::<u32>(), windows.iter_mut().next()) {
+        eprintln!("script: window to {w} x {h}");
+        win.resolution.set_physical_resolution(w, h);
+    }
+    true
+}
+
+/// (testing) KENSHI_MENU_SCRIPT="NewGameButton@60,shot:out.png@90,size:1920x1080@100,...": press
+/// named buttons, take screenshots and resize the window at those frames.
+pub fn script(mut frames: Local<u32>, mut commands: Commands, widgets: Query<(Entity, &kenshi_gui::GuiWidget)>, mut out: MessageWriter<GuiClick>, mut windows: Query<&mut Window>) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
     *frames += 1;
     let Ok(s) = std::env::var("KENSHI_MENU_SCRIPT") else { return };
     for step in s.split(',') {
         let Some((what, at)) = step.rsplit_once('@') else { continue };
         if at.parse::<u32>().ok() != Some(*frames) {
+            continue;
+        }
+        if script_size(what, &mut windows) {
             continue;
         }
         if let Some(path) = what.strip_prefix("shot:") {
@@ -818,24 +980,83 @@ pub fn script(mut frames: Local<u32>, mut commands: Commands, widgets: Query<(En
 /// (testing) KENSHI_UI_SCRIPT, as KENSHI_MENU_SCRIPT in the game: "list@300" prints the named
 /// buttons shown, "InventoryButton@320" presses one (the last of that name), "SaveRow0@330"
 /// picks a save panel's row, "shot:out.png@340" takes a screenshot, "quit@400" ends the
-/// program; frames from the world being ready (counting on in a game loaded after).
+/// program, "click:XxY@350" moves the mouse there (window pixels, logical) and presses the left
+/// button through the window's own input messages (the cursor moved, the button down, up two
+/// frames on), as a real click; frames from the world being ready (counting on in a game loaded
+/// after; over the title screen, from its first frame); "press:XxY@360" and "release:XxY@380" the
+/// button's press and release alone there (a drag between them).
+#[allow(clippy::too_many_arguments)]
 pub fn ui_script(
     mut frames: Local<u32>,
+    mut release: Local<Option<(u32, Entity)>>,
+    mut moved: MessageWriter<bevy::window::CursorMoved>,
+    mut mouse: MessageWriter<bevy::input::mouse::MouseButtonInput>,
+    window_ids: Query<Entity, With<Window>>,
+    placed: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform)>,
     mut commands: Commands,
     widgets: Query<(Entity, &kenshi_gui::GuiWidget, &InheritedVisibility)>,
     mut out: MessageWriter<GuiClick>,
     mut exit: MessageWriter<AppExit>,
     mut rows: Query<(&mut Interaction, &super::saves_ui::SaveRow)>,
+    mut windows: Query<&mut Window>,
 ) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
     let Ok(s) = std::env::var("KENSHI_UI_SCRIPT") else { return };
     *frames += 1;
+    if let Some((f, window)) = *release
+        && f == *frames
+    {
+        mouse.write(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state: bevy::input::ButtonState::Released, window });
+        *release = None;
+    }
     for step in s.split(',') {
         let Some((what, at)) = step.rsplit_once('@') else { continue };
         if at.parse::<u32>().ok() != Some(*frames) {
             continue;
         }
-        if let Some(path) = what.strip_prefix("shot:") {
+        if script_size(what, &mut windows) {
+            continue;
+        }
+        // "clickon:Name": a real click on the middle of the last shown widget of that name
+        let on = what.strip_prefix("clickon:").and_then(|n| {
+            let (e, _, _) = widgets.iter().filter(|(_, w, v)| w.name == n && v.get()).last()?;
+            let (node, t) = placed.get(e).ok()?;
+            let scale = windows.iter().next().map_or(1.0, |w| w.scale_factor());
+            let _ = node;
+            Some(format!("{}x{}", t.translation.x / scale, t.translation.y / scale))
+        });
+        if what.starts_with("clickon:") && on.is_none() {
+            eprintln!("ui: no {what} shown");
+        }
+        let what = on.as_ref().map_or(what, |s| s.as_str());
+        if let Some((x, y)) = what.strip_prefix("click:").or(on.as_deref()).and_then(|s| s.split_once('x')) {
+            if let (Ok(x), Ok(y), Some(window)) = (x.parse::<f32>(), y.parse::<f32>(), window_ids.iter().next()) {
+                eprintln!("ui: click at {x} {y}");
+                if let Ok(mut win) = windows.get_mut(window) {
+                    win.set_cursor_position(Some(Vec2::new(x, y)));
+                }
+                moved.write(bevy::window::CursorMoved { window, position: Vec2::new(x, y), delta: None });
+                mouse.write(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state: bevy::input::ButtonState::Pressed, window });
+                *release = Some((*frames + 2, window));
+            }
+        } else if let Some((down, (x, y))) = what
+            .strip_prefix("press:")
+            .map(|r| (true, r))
+            .or_else(|| what.strip_prefix("release:").map(|r| (false, r)))
+            .and_then(|(d, r)| Some((d, r.split_once('x')?)))
+        {
+            // "press:XxY" / "release:XxY": the mouse moved there and its left button only pressed
+            // or only let go (a drag, the frames between held)
+            if let (Ok(x), Ok(y), Some(window)) = (x.parse::<f32>(), y.parse::<f32>(), window_ids.iter().next()) {
+                eprintln!("ui: {} at {x} {y}", if down { "press" } else { "release" });
+                if let Ok(mut win) = windows.get_mut(window) {
+                    win.set_cursor_position(Some(Vec2::new(x, y)));
+                }
+                moved.write(bevy::window::CursorMoved { window, position: Vec2::new(x, y), delta: None });
+                let state = if down { bevy::input::ButtonState::Pressed } else { bevy::input::ButtonState::Released };
+                mouse.write(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state, window });
+            }
+        } else if let Some(path) = what.strip_prefix("shot:") {
             eprintln!("ui: shot {path}");
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(PathBuf::from(path)));
         } else if what == "quit" {

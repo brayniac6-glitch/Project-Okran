@@ -1,191 +1,123 @@
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\1628313635\CheatTrainings.mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\2766413504\Cheat Trainings (No Research).mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\1577062693\Cheat Start.mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\726254871\RecruitPrisoners.mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\1396056759\Peeler Machine.mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\705119823\256 Squad Limit.mod
-mod: C:/Program Files (x86)/Steam/steamapps\workshop/content\233860\2697336337\Own the Hub.mod
+mods: off (KENSHI_NO_MODS): Kenshi's base data only
 99 town nodes (45 general)
 town Mourn at [12507.244, 956.0521, 65253.223], type 2, radius 2500
 310 pieces of furniture, bars: ["Storm House"]
-17 interior volumes, 4 doors
+19 interior volumes, 4 doors
 mourn hq at Ancient Lab: 0 leader(s), 0 others, package animals in building, hostile
 Mourn squatters at Watchtower: 1 leader(s), 2 others, package Squatters
 Mourn squatters at Watchtower: 1 leader(s), 0 others, package Squatters
 super adventure shop at Old Storm House: 1 leader(s), 3 others, package Shop
 Bar Mourn at Storm House: 1 leader(s), 4 others, package Shop-24hr
-Mourn squatters at Outpost s-IV: 1 leader(s), 1 others, package Squatters
-Mourn squatters at Outpost s-IV: 1 leader(s), 1 others, package Squatters
+Mourn squatters at Outpost s-IV: 0 leader(s), 0 others, package Squatters
+Mourn squatters at Outpost s-IV: 1 leader(s), 0 others, package Squatters
 Fog raid: 0 leader(s), 18 others, package Cannibal patrol map (short range), formation Loose
-35 people (arresting 0, watching slaves 0, getting food 0, kidnapping 18, capturing 18)
+32 people (arresting 0, watching slaves 0, getting food 0, kidnapping 18, capturing 18)
 faction Tech Hunters: enemies here ["Fogmen"]
 faction Trade Ninjas: enemies here ["Fogmen"]
 faction Fogmen: enemies here ["Tech Hunters", "Trade Ninjas"]
-Fogmen x18 [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34] [Drifters: enemy, Tech Hunters: enemy, Vagrants: enemy]
-Drifters x1 [35] [Fogmen: enemy, Tech Hunters: ally, Vagrants: -10]
-Tech Hunters x3 [36, 37, 38] [Fogmen: enemy, Drifters: 0, Vagrants: -10]
-Vagrants x1 [39] [Fogmen: enemy, Drifters: -10, Tech Hunters: -10]
+Fogmen x18 [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] [Drifters: enemy, Tech Hunters: enemy, Drifters: enemy, Vagrants: enemy]
+Drifters x1 [32] [Fogmen: enemy, Tech Hunters: ally, Vagrants: -10]
+Tech Hunters x4 [33, 34, 35, 36] [Fogmen: enemy, Drifters: 0, Drifters: 0, Vagrants: -10]
+Drifters x1 [37] [Fogmen: enemy, Tech Hunters: ally, Vagrants: -10]
+Vagrants x1 [38] [Fogmen: enemy, Drifters: -10, Tech Hunters: -10, Drifters: -10]
 world: 0 squads abroad, 304 towns
-t    2  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12436,65265) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11862,65224) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11322,64833) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13277,65500) | others fighting 0 | in bed 0
-t    4  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12281,65315) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11843,65237) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11352,64829) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13260,65514) | others fighting 0 | in bed 0
-t    6  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12119,65333) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11825,65252) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11382,64825) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13244,65527) | others fighting 0 | in bed 0
-t    8  Fogmen fight 10 drawn 18 down 0 task Some(16) q [4, 16] at (12074,65269) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11809,65274) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11412,64820) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t   10  Fogmen fight 17 drawn 18 down 0 task Some(16) q [4, 16] at (12078,65257) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11831,65295) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11441,64816) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 7 | in bed 0
-t   12  Fogmen fight 17 drawn 18 down 0 task Some(16) q [4, 16] at (12078,65258) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11851,65318) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11471,64812) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 9 | in bed 0
-t   14  Fogmen fight 17 drawn 16 down 2 task Some(16) q [4, 16] at (12078,65261) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11872,65339) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11501,64808) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t   16  Fogmen fight 17 drawn 16 down 2 task Some(16) q [4, 16] at (12078,65262) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11892,65361) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11529,64811) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t 16.1 person 6 picks up 27
-t 16.6 person 9 is knocked out
-t 17.0 person 17 goes to capture 9
-t 17.3 person 5 picks up 27
-t   18  Fogmen fight 17 drawn 16 down 2 task Some(16) q [4, 16] at (12078,65263) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11912,65364) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11551,64832) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 7 | in bed 0
-t 18.1 person 18 is knocked out
-t 18.1 person 22 is knocked out
-t 18.3 person 23 is knocked out
-t 18.6 person 7 picks up 27
-t   20  Fogmen fight 18 drawn 13 down 5 task Some(16) q [4, 16] at (12076,65268) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11940,65353) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11572,64853) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 7 | in bed 0
-t 20.3 person 12 is knocked out
-t 20.4 person 26 is knocked out
-t 21.0 person 33 is knocked out
-t 21.0 person 19 goes to capture 12
-t 21.1 person 19 is knocked out
-t   22  Fogmen fight 18 drawn 10 down 8 task Some(16) q [4, 16] at (12077,65268) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11970,65344) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11594,64874) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 8 | in bed 0
-t 22.1 person 10 is knocked out
-t 22.1 person 11 picks up 19
-t 22.5 person 24 is knocked out
-t 23.0 person 20 goes to capture 10
-t 23.1 person 8 is knocked out
-t 23.3 person 11 picks up 19
-t 23.5 person 25 is knocked out
-t 24.0 person 20 picks up 10
-t   24  Fogmen fight 17 drawn 8 down 10 task Some(16) q [4, 16] at (12077,65270) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11998,65333) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11615,64894) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 9 | in bed 0
-t 24.8 person 28 is knocked out
-t 25.3 person 11 picks up 19
-t   26  Fogmen fight 17 drawn 7 down 11 task Some(32) q [4, 13, 32] at (12070,65278) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12029,65320) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11637,64915) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 12 | in bed 0
-t 26.2 person 29 is knocked out
-t 27.3 person 11 picks up 19
-t 27.7 person 34 is knocked out
-t   28  Fogmen fight 17 drawn 5 down 13 task Some(32) q [4, 13, 32] at (12075,65278) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12044,65306) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11658,64936) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 9 | in bed 0
-t 28.2 person 17 is knocked out
-t 29.2 person 31 is knocked out
-t 29.3 person 11 picks up 19
-t   30  Fogmen fight 17 drawn 3 down 15 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12051,65290) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11680,64956) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 11 | in bed 0
-t 31.3 person 11 picks up 19
-t 31.7 person 20 is knocked out
-t   32  Fogmen fight 18 drawn 2 down 16 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12071,65268) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11702,64977) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 7 | in bed 0
-t 33.3 person 11 picks up 19
-t 33.5 person 32 is knocked out
-t   34  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12078,65239) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11723,64998) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 6 | in bed 0
-t 34.7 person 12 comes round
-t 35.3 person 11 picks up 19
-t   36  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11745,65019) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t 37.3 person 11 picks up 19
-t   38  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11766,65039) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t 38.4 person 6 picks up 27
-t 39.3 person 11 picks up 19
-t   40  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11788,65060) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t 40.4 person 5 picks up 27
-t 41.3 person 11 picks up 19
-t 41.4 person 9 comes round
-t 41.6 person 7 picks up 27
-t   42  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 3 down 0 task Some(214) q [1, 87, 214] at (11876,65122) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 5 | in bed 0
-t 43.3 person 11 picks up 19
-t   44  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 2 down 0 task Some(214) q [1, 87, 214] at (11967,65134) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 4 | in bed 0
-t 45.3 person 11 picks up 19
-t   46  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 2 down 0 task Some(58) q [67, 25, 58] at (11989,65212) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 4 | in bed 0
-t 47.3 person 11 picks up 19
-t   48  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 1 down 0 task Some(214) q [1, 87, 214] at (12040,65122) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 4 | in bed 0
-t 49.0 person 3 is knocked out
-t 49.3 person 11 picks up 19
-t 50.0 person 21 goes to capture 3
-t   50  Fogmen fight 17 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 2 down 0 task Some(1) q [1] at (12015,65133) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 51.3 person 11 picks up 19
-t 51.9 person 21 is knocked out
-t   52  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(1) q [1] at (12179,65150) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 53.3 person 11 picks up 19
-t   54  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(1) q [1] at (12343,65201) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 55.3 person 11 picks up 19
-t   56  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(1) q [1] at (12505,65191) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 57.3 person 11 picks up 19
-t   58  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(1) q [1] at (12658,65113) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 59.3 person 11 picks up 19
-t   60  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12706,65086) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 61.3 person 11 picks up 19
-t   62  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12556,65174) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 63.3 person 11 picks up 19
-t   64  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12407,65260) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 65.3 person 11 picks up 19
-t   66  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12248,65318) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 67.3 person 11 picks up 19
-t   68  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12080,65329) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 69.0 person 6 picks up 27
-t 69.3 person 11 picks up 19
-t   70  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 70.3 person 5 picks up 27
-t 71.3 person 11 picks up 19
-t 71.6 person 7 picks up 27
-t   72  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 73.3 person 11 picks up 19
-t   74  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 75.3 person 11 picks up 19
-t   76  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 77.3 person 11 picks up 19
-t   78  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 79.3 person 11 picks up 19
-t   80  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 81.3 person 11 picks up 19
-t   82  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 83.3 person 11 picks up 19
-t   84  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 85.3 person 11 picks up 19
-t   86  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 87.3 person 11 picks up 19
-t   88  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 89.3 person 11 picks up 19
-t   90  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 90.3 person 6 picks up 27
-t 91.3 person 11 picks up 19
-t   92  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 93.3 person 5 picks up 27
-t 93.3 person 11 picks up 19
-t   94  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 95.3 person 11 picks up 19
-t 95.5 person 7 picks up 27
-t   96  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 97.3 person 11 picks up 19
-t   98  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 99.3 person 11 picks up 19
-t  100  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 101.3 person 11 picks up 19
-t  102  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 103.3 person 11 picks up 19
-t  104  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 105.3 person 11 picks up 19
-t  106  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 107.3 person 11 picks up 19
-t  108  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 109.3 person 11 picks up 19
-t  110  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 111.3 person 11 picks up 19
-t  112  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 113.3 person 11 picks up 19
-t 113.4 person 28 comes round
-t 114.0 person 6 picks up 27
-t  114  Fogmen fight 17 drawn 0 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 115.3 person 5 picks up 27
-t 115.3 person 11 picks up 19
-t  116  Fogmen fight 17 drawn 0 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-t 117.3 person 11 picks up 19
-t  118  Fogmen fight 18 drawn 1 down 17 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 6 | in bed 0
-t 118.3 person 7 picks up 27
-t 119.3 person 11 picks up 19
-t 119.4 person 7 picks up 27
-t 119.8 person 28 is knocked out
-t  120  Fogmen fight 18 drawn 0 down 18 task Some(32) q [] at (12076,65279) | Drifters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12063,65245) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13222,65530) | others fighting 3 | in bed 0
-duties Drifters: 1 people, arresting 0, watching slaves 0, getting food 0, kidnapping 0
+t    2  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12411,65278) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13626,65202) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13603,65311) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13724,65191) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11008,65380) | others fighting 0 | in bed 0
+t    4  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12255,65315) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13601,65218) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13605,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13695,65186) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11038,65376) | others fighting 0 | in bed 0
+t    6  Fogmen fight 0 drawn 18 down 0 task Some(16) q [4, 16] at (12090,65329) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13578,65237) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13621,65365) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13665,65189) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11067,65372) | others fighting 0 | in bed 0
+t    8  Fogmen fight 7 drawn 18 down 0 task Some(16) q [4, 16] at (12051,65232) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13562,65262) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13629,65393) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13636,65197) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11094,65368) | others fighting 2 | in bed 0
+t 10.0 person 18 is knocked out
+t   10  Fogmen fight 18 drawn 17 down 1 task Some(16) q [4, 16] at (12052,65212) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13548,65289) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13625,65423) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13610,65211) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11124,65369) | others fighting 5 | in bed 0
+t   12  Fogmen fight 18 drawn 17 down 1 task Some(16) q [4, 16] at (12055,65197) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13543,65318) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13619,65449) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13586,65229) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11154,65371) | others fighting 5 | in bed 0
+t 12.3 person 19 is knocked out
+t 12.3 person 23 is knocked out
+t   14  Fogmen fight 18 drawn 15 down 3 task Some(16) q [4, 16] at (12053,65195) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13540,65348) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13597,65465) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13567,65252) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11183,65373) | others fighting 5 | in bed 0
+t 15.2 person 28 is knocked out
+t 15.8 person 22 is knocked out
+t   16  Fogmen fight 18 drawn 13 down 5 task Some(16) q [4, 16] at (12052,65191) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13545,65378) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13570,65478) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13553,65278) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11213,65375) | others fighting 5 | in bed 0
+t 16.6 person 30 is knocked out
+t 17.1 person 21 is knocked out
+t 17.2 person 27 is knocked out
+t   18  Fogmen fight 18 drawn 10 down 8 task Some(16) q [4, 16] at (12060,65181) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13550,65407) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13542,65491) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13544,65306) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11242,65377) | others fighting 6 | in bed 0
+t 19.0 person 15 is knocked out
+t 19.3 person 26 is knocked out
+t 19.6 person 29 is knocked out
+t   20  Fogmen fight 18 drawn 7 down 11 task Some(16) q [4, 16] at (12065,65177) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13551,65436) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13515,65504) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13541,65336) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11269,65383) | others fighting 4 | in bed 0
+t 20.0 person 11 picks up 15
+t 20.3 person 10 picks up 26
+t 20.4 person 14 is knocked out
+t 20.5 person 24 is knocked out
+t 21.4 person 5 picks up 14
+t   22  Fogmen fight 18 drawn 5 down 13 task Some(16) q [] at (12055,65197) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13536,65459) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13487,65517) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13543,65366) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11298,65389) | others fighting 3 | in bed 0
+t 23.2 person 31 is knocked out
+t 23.9 person 20 is knocked out
+t   24  Fogmen fight 18 drawn 3 down 15 task Some(16) q [] at (12046,65249) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13521,65478) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13459,65530) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13548,65395) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11328,65396) | others fighting 2 | in bed 0
+t 24.3 person 17 is knocked out
+t   26  Fogmen fight 18 drawn 2 down 16 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13494,65486) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13430,65544) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13552,65425) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11357,65403) | others fighting 3 | in bed 0
+t   28  Fogmen fight 18 drawn 2 down 16 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13464,65491) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13402,65561) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13542,65450) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11386,65410) | others fighting 5 | in bed 0
+t 29.0 person 25 is knocked out
+t 29.9 person 16 is knocked out
+t   30  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13434,65496) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13375,65571) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13527,65470) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11415,65417) | others fighting 0 | in bed 0
+t   32  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13405,65501) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13345,65577) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13505,65485) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11444,65425) | others fighting 0 | in bed 0
+t 33.6 person 12 picks up 15
+t   34  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13376,65510) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13316,65583) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13476,65489) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11471,65432) | others fighting 0 | in bed 0
+t   36  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13350,65523) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13286,65587) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13446,65494) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11494,65442) | others fighting 0 | in bed 0
+t   38  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13323,65537) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13257,65590) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13416,65499) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11524,65440) | others fighting 0 | in bed 0
+t   40  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13296,65550) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13227,65594) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13387,65505) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11554,65438) | others fighting 0 | in bed 0
+t   42  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13269,65563) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13197,65595) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13360,65518) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11584,65436) | others fighting 0 | in bed 0
+t   44  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13242,65576) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13168,65587) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13333,65531) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11614,65434) | others fighting 0 | in bed 0
+t   46  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13216,65589) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13140,65578) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13307,65545) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11644,65432) | others fighting 0 | in bed 0
+t   48  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12031,65334) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13187,65591) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13111,65571) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13280,65558) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11673,65430) | others fighting 0 | in bed 0
+t 48.3 person 5 picks up 14
+t   50  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13158,65583) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13081,65570) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13253,65571) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11703,65428) | others fighting 0 | in bed 0
+t 51.8 person 10 picks up 26
+t   52  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13129,65575) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13051,65571) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13226,65584) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11733,65424) | others fighting 0 | in bed 0
+t   54  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13100,65569) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13021,65573) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13198,65594) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11763,65420) | others fighting 0 | in bed 0
+t 55.0 person 11 picks up 15
+t   56  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13070,65570) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12991,65574) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13170,65586) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11793,65416) | others fighting 0 | in bed 0
+t   58  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13040,65572) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12961,65575) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13141,65578) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11822,65413) | others fighting 0 | in bed 0
+t   60  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13010,65573) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12931,65577) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13112,65570) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11852,65408) | others fighting 0 | in bed 0
+t   62  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12980,65575) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12902,65577) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13082,65570) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11879,65396) | others fighting 0 | in bed 0
+t   64  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12951,65576) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12880,65559) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13052,65571) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11906,65382) | others fighting 0 | in bed 0
+t   66  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12921,65577) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12862,65535) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (13022,65573) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11933,65369) | others fighting 0 | in bed 0
+t   68  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12891,65575) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12845,65510) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12993,65574) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11960,65355) | others fighting 0 | in bed 0
+t   70  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12046,65306) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12874,65551) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12825,65488) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12963,65575) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (11986,65342) | others fighting 0 | in bed 0
+t 70.7 person 5 picks up 14
+t   72  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12040,65288) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12856,65526) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12803,65467) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12933,65577) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12013,65329) | others fighting 0 | in bed 0
+t   74  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12839,65502) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12780,65449) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12903,65578) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12039,65313) | others fighting 0 | in bed 0
+t   76  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12817,65481) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12751,65443) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12881,65560) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12051,65289) | others fighting 0 | in bed 0
+t   78  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12796,65460) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12721,65438) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12863,65536) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12071,65267) | others fighting 0 | in bed 0
+t 78.5 person 10 picks up 26
+t   80  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12770,65447) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12692,65433) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12846,65511) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12078,65238) | others fighting 0 | in bed 0
+t   82  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12740,65441) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12663,65426) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12826,65489) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   84  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12711,65436) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12640,65406) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12804,65468) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   86  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12681,65431) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12617,65387) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12782,65449) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 86.5 person 11 picks up 15
+t   88  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12655,65419) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12588,65380) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12752,65443) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   90  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12632,65399) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12559,65373) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12723,65438) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   92  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12607,65384) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12529,65367) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12693,65433) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   94  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12578,65377) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12500,65360) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12664,65427) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 94.3 person 5 picks up 14
+t   96  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12548,65371) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12471,65354) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12641,65407) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t   98  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12519,65365) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12442,65348) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12618,65388) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  100  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12490,65358) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12412,65342) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12589,65380) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  102  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12460,65352) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12383,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12560,65374) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 102.2 person 10 picks up 26
+t  104  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12431,65346) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12353,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12531,65367) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  106  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12402,65341) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12323,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12502,65361) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 107.7 person 12 picks up 15
+t  108  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12372,65340) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12293,65339) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12472,65355) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  110  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12342,65340) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12264,65339) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12443,65349) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  112  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12313,65340) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12234,65339) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12414,65343) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  114  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12283,65339) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12204,65338) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12384,65340) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 115.0 person 11 picks up 15
+t  116  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12017,65340) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12253,65339) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12175,65338) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12354,65340) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t 116.6 person 5 picks up 14
+t  118  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12016,65341) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12223,65339) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12145,65338) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12325,65340) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+t  120  Fogmen fight 18 drawn 0 down 18 task Some(16) q [] at (12016,65341) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12194,65338) | Tech Hunters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12115,65337) | Drifters fight 0 drawn 0 down 0 task Some(214) q [1, 87, 214] at (12295,65339) | Vagrants fight 0 drawn 0 down 0 task Some(214) q [87, 214] at (12096,65228) | others fighting 0 | in bed 0
+duties Drifters: 2 people, arresting 0, watching slaves 0, getting food 0, kidnapping 0
 duties Fogmen: 18 people, arresting 0, watching slaves 0, getting food 0, kidnapping 18
-duties Tech Hunters: 15 people, arresting 4, watching slaves 0, getting food 0, kidnapping 0
+duties Tech Hunters: 13 people, arresting 4, watching slaves 0, getting food 0, kidnapping 0
 duties Trade Ninjas: 5 people, arresting 5, watching slaves 0, getting food 0, kidnapping 0
 duties Vagrants: 1 people, arresting 0, watching slaves 0, getting food 0, kidnapping 0
-fighting by goal: {15: 1, 16: 3, 32: 17}
+fighting by goal: {16: 18}
 exit 0

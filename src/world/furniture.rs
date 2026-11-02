@@ -33,7 +33,20 @@ pub struct Furniture {
     pub name: String,
     /// The placement (index into the zone's placements) whose building holds it.
     pub placement: usize,
+    /// Destroyed: the building holding it was bought (F037770, `Sim::destroy_interior`).
+    /// Kenshi deletes the object; here it stays in the list (others index it) with its
+    /// function [`GONE`], so no finder by function takes it.
+    pub gone: bool,
+    /// It stands in a building (vtable 0x1d8, F037671: its +0x80 parent hand, set (+0xf8) and
+    /// not NULL_ITEM): furniture of a building's instances or layouts; a building that is
+    /// itself furniture only when it has a parent placement.
+    pub inside: bool,
+    /// Its record's "ceiling placement" (vtable 0x428, F023210).
+    pub ceiling: bool,
 }
+
+/// The function a destroyed piece of furniture is given (no BuildingFunction has it).
+pub const GONE: i32 = -1;
 
 /// The functionality of a BUILDING record: (function, max operators, use range).
 pub fn functionality(data: &GameDataContainer, b: &GameData) -> Option<(i32, i32, f32)> {
@@ -61,8 +74,9 @@ fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 /// The furniture of a zone's building placements, world placed: a building with a functionality
-/// itself, instances of the building record (and its parts and interiors) and of its interior
-/// and exterior layouts.
+/// itself, instances of the building record (and its parts and interiors), at their position
+/// times the building's "scale" (F037795, `crate::building_scale`), and of its interior and
+/// exterior layouts, as the layout has them (F037767).
 pub fn furniture(
     data: &GameDataContainer,
     layouts: &Layouts,
@@ -71,18 +85,19 @@ pub fn furniture(
     fn local<'a>(
         data: &'a GameDataContainer,
         b: &'a GameData,
+        scale: f32,
         depth: u32,
         out: &mut Vec<(&'a GameData, [f32; 3], [f32; 4])>,
     ) {
         for i in &b.instances {
             if let Some(t) = data.get(&i.target) {
-                out.push((t, i.position, i.rotation));
+                out.push((t, i.position.map(|v| v * scale), i.rotation));
             }
         }
         if depth < 4 {
             for (sid, _) in b.refs("parts").iter().chain(b.refs("interior")) {
                 if let Some(p) = data.get(sid) {
-                    local(data, p, depth + 1, out);
+                    local(data, p, scale, depth + 1, out);
                 }
             }
         }
@@ -93,9 +108,9 @@ pub fn furniture(
             continue;
         };
         let mut items = vec![];
-        local(data, b, 0, &mut items);
-        for name in p.interior.iter().chain(&p.exterior) {
-            for i in layouts.for_building(data, &p.building, name) {
+        local(data, b, crate::building_scale(b), 0, &mut items);
+        for (name, ext) in p.layouts() {
+            for i in layouts.for_building_as(data, &p.building, name, ext) {
                 if let Some(t) = data.get(&i.target) {
                     items.push((t, i.position, i.rotation));
                 }
@@ -118,6 +133,9 @@ pub fn furniture(
                 record: b.string_id.clone(),
                 name: b.name.clone(),
                 placement: pi,
+                gone: false,
+                inside: p.parent.is_some(),
+                ceiling: b.bools.get("ceiling placement").copied().unwrap_or(false),
             });
         }
         for (t, pos, rot) in items {
@@ -134,6 +152,9 @@ pub fn furniture(
                 record: t.string_id.clone(),
                 name: t.name.clone(),
                 placement: pi,
+                gone: false,
+                inside: true,
+                ceiling: t.bools.get("ceiling placement").copied().unwrap_or(false),
             });
         }
     }
@@ -166,21 +187,24 @@ pub struct ItemSpot {
 }
 
 /// The item spots of `placements`: their buildings' and layouts' ITEM_PLACEMENT_GROUP
-/// instances.
+/// instances. A layout's are placed as the layout has them (F037767); (assumption) a building
+/// record's own, which F037795 does not place, at their position times its "scale" as the
+/// record's other instances are.
 pub fn item_spots(data: &GameDataContainer, layouts: &Layouts, placements: &[Placement]) -> Vec<ItemSpot> {
     let mut out = vec![];
     for (pi, p) in placements.iter().enumerate() {
         let Some(b) = data.get(&p.building) else { continue };
         let base = [p.position[0], p.world_y.unwrap_or(p.position[1]), p.position[2]];
-        let mut found: Vec<&kenshi_io::fcs::Instance> = b.instances.iter().collect();
-        for name in p.interior.iter().chain(&p.exterior) {
-            found.extend(layouts.for_building(data, &p.building, name));
+        let scale = crate::building_scale(b);
+        let mut found: Vec<(&kenshi_io::fcs::Instance, f32)> = b.instances.iter().map(|i| (i, scale)).collect();
+        for (name, ext) in p.layouts() {
+            found.extend(layouts.for_building_as(data, &p.building, name, ext).iter().map(|i| (i, 1.0)));
         }
-        for i in found {
+        for (i, scale) in found {
             if data.get(&i.target).and_then(|t| t.item_type()) != Some(ItemType::ItemPlacementGroup) {
                 continue;
             }
-            let o = rotate(p.rotation, i.position);
+            let o = rotate(p.rotation, i.position.map(|v| v * scale));
             out.push(ItemSpot { group: i.target.clone(), position: [base[0] + o[0], base[1] + o[1], base[2] + o[2]], rotation: i.rotation, placement: pi });
         }
     }
@@ -188,7 +212,8 @@ pub fn item_spots(data: &GameDataContainer, layouts: &Layouts, placements: &[Pla
 }
 
 /// The containers of `placements`: the buildings with "has inventory", and the furniture in
-/// buildings (their instances, parts and layouts) that has it. Player-buildable storage
+/// buildings (their instances, at their position times the building's "scale", F037795, and
+/// their layouts', F037767) that has it. Player-buildable storage
 /// (`base`) is left to the base code: here only what towns and ruins place.
 pub fn containers(data: &GameDataContainer, layouts: &Layouts, placements: &[Placement]) -> Vec<Container> {
     let holds = |b: &GameData| b.item_type() == Some(ItemType::Building) && b.bools.get("has inventory").copied().unwrap_or(false);
@@ -204,13 +229,14 @@ pub fn containers(data: &GameDataContainer, layouts: &Layouts, placements: &[Pla
             out.push(Container { record: b.string_id.clone(), name: b.name.clone(), position: base, placement: pi, size: size(b) });
         }
         let mut items = vec![];
+        let scale = crate::building_scale(b);
         for i in &b.instances {
             if let Some(t) = data.get(&i.target) {
-                items.push((t, i.position));
+                items.push((t, i.position.map(|v| v * scale)));
             }
         }
-        for name in p.interior.iter().chain(&p.exterior) {
-            for i in layouts.for_building(data, &p.building, name) {
+        for (name, ext) in p.layouts() {
+            for i in layouts.for_building_as(data, &p.building, name, ext) {
                 if let Some(t) = data.get(&i.target) {
                     items.push((t, i.position));
                 }

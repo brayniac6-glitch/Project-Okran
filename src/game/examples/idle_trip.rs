@@ -1,7 +1,7 @@
 //! The AI options' idle habits as built-in goals (`kenshi_game::jobs`, F036915), with JOBS on:
 //! at home (a building of the player's about), one with nothing to do sits (Sitting around),
 //! then given a job leaves the seat for it; one hurt but bandaged goes to bed (Going to bed ->
-//! Sleeping) and, healed, gets up once the goal's hours are out (Getting out of bed):
+//! Sleeping, in a bed of a house of the player's) and, healed, gets up once the goal's hours are out (Getting out of bed):
 //! `KENSHI_JOBS_DEBUG=1 cargo run --release -p kenshi-game --example idle_trip -- <install> X Y`
 use kenshi_game::base::{BUILDING_OWNER, PlayerBuilding};
 use kenshi_game::orders::Job;
@@ -23,6 +23,14 @@ fn main() {
     (pb.confirmed, pb.done, pb.progress, pb.used) = (true, true, t as f32, t);
     sim.buildings.push(pb);
     let dummy = sim.buildings.len() - 1;
+    // the house of the nearest bed the player's (bought): the beds Going to bed takes are the
+    // player's own (F047587; a town's are rented, F030720, crate::bed_rental)
+    let near = |f: usize| (sim.furn[f].position[0] - at[0]).hypot(sim.furn[f].position[2] - at[2]);
+    if let Some(bed) = (0..sim.furn.len()).filter(|&f| sim.furn[f].function == kenshi_game::sim::BF_BED).min_by(|&x, &y| near(x).total_cmp(&near(y))) {
+        let key = kenshi_game::buy_building::key_of(&sim.placed[sim.furn[bed].placement]);
+        sim.bought.insert(key);
+        println!("the player's house: bed {bed}'s, its price {}", sim.bed_price(bed, hurt));
+    }
     // (testing) no squads spawned about: none to fight the squad
     sim.population = None;
     sim.order_stop(&squad);

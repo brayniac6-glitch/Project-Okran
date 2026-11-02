@@ -218,6 +218,15 @@ pub struct ImageGroup {
     pub frames: Vec<(String, [f32; 2])>,
 }
 
+/// A mouse pointer (ResourceImageSetPointer, data/gui/pointer/kenshi_pointers.xml): its hot
+/// spot ("Point") in its drawn size ("Size") and the image set it shows ("Resource").
+#[derive(Debug, Clone)]
+pub struct PointerDef {
+    pub point: [f32; 2],
+    pub size: [f32; 2],
+    pub resource: String,
+}
+
 /// Every resource a layout may name.
 #[derive(Debug, Default)]
 pub struct Gui {
@@ -226,6 +235,8 @@ pub struct Gui {
     pub fonts: HashMap<String, FontDef>,
     pub images: HashMap<String, Vec<(String, ImageGroup)>>,
     pub colours: HashMap<String, [f32; 3]>,
+    /// The mouse pointers by name ("arrow", "attk", "talk", ...).
+    pub pointers: HashMap<String, PointerDef>,
     /// The `data/gui` files by lower-case name (paths under the install).
     files: HashMap<String, String>,
     pub root: PathBuf,
@@ -281,7 +292,7 @@ impl Gui {
                 }
             }
         }
-        for dir in ["core", "skins", "colours", "images", "templates", "fonts"] {
+        for dir in ["core", "skins", "colours", "images", "templates", "fonts", "pointer"] {
             let Ok(rd) = std::fs::read_dir(base.join(dir)) else { continue };
             let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "xml")).collect();
             files.sort();
@@ -384,6 +395,16 @@ impl Gui {
                         })
                         .collect();
                     self.images.insert(name.to_string(), groups);
+                }
+                ("Resource", Some("ResourceImageSetPointer")) => {
+                    let Some(name) = e.attr("name") else { continue };
+                    let prop = |k: &str| e.kids("Property").find(|p| p.attr("key") == Some(k)).and_then(|p| p.attr("value"));
+                    let two = |k: &str| {
+                        let v = floats(prop(k).unwrap_or("0 0"));
+                        [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)]
+                    };
+                    let Some(resource) = prop("Resource") else { continue };
+                    self.pointers.insert(name.to_string(), PointerDef { point: two("Point"), size: two("Size"), resource: resource.to_string() });
                 }
                 ("Property", _) if e.attr("key").is_some_and(|k| k.starts_with("Kenshi") || k.contains("Colour")) => {}
                 _ => {}

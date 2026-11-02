@@ -19,6 +19,103 @@ pub struct GuiWidget {
     pub user: Vec<(String, String)>,
 }
 
+/// How MyGUI picks the widget under the mouse (Widget::getLayerItemByPoint): `need_mouse` its
+/// "NeedMouse" (true unless the layout says false: with it false the widget itself does not
+/// take the mouse, what it holds still may: the main panel's full-screen root, the squad
+/// portraits' roots; (assumption) as with "InheritsPick", which Kenshi's layouts set beside
+/// it, the portraits' roots taking clicks on their buttons in Kenshi); `bare`, its skin draws nothing (no main sub-widget: PanelEmpty, a layout's
+/// invisible root).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct Pick {
+    pub need_mouse: bool,
+    pub bare: bool,
+}
+
+/// The widget with MyGUI's mouse focus (InputManager::injectMouseMove: the top widget under the
+/// cursor that takes the mouse), worked out each frame before the game reads the mouse.
+/// Kenshi (F046179, F046180) gives the world none of the mouse while a widget has it (the
+/// flag at 0x1421337b8: no selecting, no orders, no mouse turning), and the wheel none of it
+/// unless the widget is a parentless root whose skin draws nothing (the conversation's
+/// full-screen PanelEmpty: the wheel still zooms behind it).
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct GuiMouse {
+    pub focus: Option<Entity>,
+    /// A widget has the mouse (Kenshi's 0x1421337b8).
+    pub over: bool,
+    /// The wheel is the GUI's (F046179 zeroes the camera's wheel).
+    pub wheel: bool,
+}
+
+/// PreUpdate: the mouse focus (`GuiMouse`). From the top of the UI's stack down, the first widget
+/// under the cursor that is shown, enabled and takes the mouse, and whose holders (each up to
+/// the layout's root) all hold the cursor and are shown and enabled.
+#[allow(clippy::type_complexity)]
+pub fn mouse_focus(
+    mut out: ResMut<GuiMouse>,
+    stack: Res<bevy::ui::UiStack>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q: Query<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility, &Pick, Has<Disabled>, Option<&ChildOf>), With<GuiWidget>>,
+    parents: Query<&ChildOf>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    names: Query<&GuiWidget>,
+) {
+    *out = GuiMouse::default();
+    let Some(at) = windows.single().ok().and_then(|w| w.physical_cursor_position()) else { return };
+    let holds = |e: Entity| q.get(e).is_ok_and(|(n, t, v, _, off, _)| v.get() && !off && n.size().x > 0.0 && n.size().y > 0.0 && n.contains_point(*t, at));
+    let ok = |e: Entity| holds(e) && q.get(e).is_ok_and(|(_, _, _, p, _, _)| p.need_mouse);
+    for &e in stack.uinodes.iter().rev() {
+        if !ok(e) {
+            continue;
+        }
+        // its holders, up to the root (skin parts and text holders between are not widgets)
+        let mut root = true;
+        let mut good = true;
+        let mut up = parents.get(e).ok().map(|c| c.parent());
+        while let Some(p) = up {
+            if q.contains(p) {
+                root = false;
+                if !holds(p) {
+                    good = false;
+                    break;
+                }
+            }
+            up = parents.get(p).ok().map(|c| c.parent());
+        }
+        if !good {
+            continue;
+        }
+        let bare = q.get(e).is_ok_and(|(_, _, _, p, _, _)| p.bare);
+        if std::env::var("KENSHI_INPUT").is_ok() && mouse.just_pressed(MouseButton::Left) {
+            let path: Vec<String> = std::iter::successors(Some(e), |&x| parents.get(x).ok().map(|c| c.parent()))
+                .filter_map(|x| names.get(x).ok().map(|w| format!("{}:{}", w.name, w.kind)))
+                .collect();
+            eprintln!("gui: mouse focus at {at} {e} {}", path.join(" < "));
+        }
+        *out = GuiMouse { focus: Some(e), over: true, wheel: !(root && bare) };
+        return;
+    }
+}
+
+/// Whether the GUI has the mouse: a button or box under it (bevy's Interaction), or the MyGUI
+/// mouse focus (`GuiMouse`, a backdrop or panel under it).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct OnGui<'w, 's> {
+    ui: Query<'w, 's, &'static Interaction>,
+    mouse: Res<'w, GuiMouse>,
+}
+
+impl OnGui<'_, '_> {
+    /// The world gets none of the mouse's clicks.
+    pub fn over(&self) -> bool {
+        self.mouse.over || self.ui.iter().any(|i| *i != Interaction::None)
+    }
+
+    /// The camera gets none of the wheel.
+    pub fn wheel(&self) -> bool {
+        self.mouse.wheel
+    }
+}
+
 /// A widget's caption text entity.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct Caption(pub Entity);
@@ -142,6 +239,32 @@ pub struct GuiClick {
     pub name: String,
 }
 
+/// A window's header buttons (MyGUI Window's eventWindowButtonPressed): the "Event" user string
+/// of a clicked button ("close", "pin", "minimize": the window templates' X, pin and minimise,
+/// all named "Button") and whether one of `roots` holds it. Kenshi's windows take "close" (or
+/// no name) as closing that window, "pin" as pinning it (F047288, the inventories' F042719).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct WindowButtons<'w, 's> {
+    widgets: Query<'w, 's, &'static GuiWidget>,
+    parents: Query<'w, 's, &'static ChildOf>,
+}
+
+impl WindowButtons<'_, '_> {
+    /// The header event of `click` when it is a header button of the window `roots` holds.
+    pub fn event(&self, click: &GuiClick, roots: &[Entity]) -> Option<String> {
+        let w = self.widgets.get(click.widget).ok()?;
+        let ev = w.user.iter().find(|(k, _)| k == "Event").map(|(_, v)| v.clone())?;
+        let held = std::iter::successors(Some(click.widget), |&x| self.parents.get(x).ok().map(|c| c.parent())).any(|x| roots.contains(&x));
+        held.then_some(ev)
+    }
+
+    /// Whether `click` is the close button ("close", F047288 / F042719) of the window `roots`
+    /// holds.
+    pub fn closes(&self, click: &GuiClick, roots: &[Entity]) -> bool {
+        self.event(click, roots).is_some_and(|e| e == "close" || e.is_empty())
+    }
+}
+
 /// What spawning a layout made: its root and the named widgets.
 #[derive(Debug, Default, Clone)]
 pub struct Built {
@@ -164,6 +287,12 @@ const LAYERS: [&str; 14] = [
     "Wallpaper", "Back", "Overlapped", "Dialog", "Middle", "MiddleFront", "Modal", "Main", "Window", "Popup",
     "FadeMiddle", "Info", "ToolTip", "Pointer",
 ];
+
+/// A widget's place with anything not a number (a share of a 0 size) 0: MyGUI's coordinates are
+/// ints, never NaN (bevy_ui panics on a NaN size).
+fn finite(r: [f32; 4]) -> [f32; 4] {
+    r.map(|v| if v.is_finite() { v } else { 0.0 })
+}
 
 fn rect(r: [f32; 4]) -> Rect {
     Rect::new(r[0], r[1], r[0] + r[2], r[1] + r[3])
@@ -289,6 +418,7 @@ fn widget(
         Pos::Real(p) => [p[0] * actual[0], p[1] * actual[1], p[2] * actual[0], p[3] * actual[1]],
         Pos::Px(p) => def.align.fit(p, design, actual),
     };
+    let r = finite(r);
     let size = [r[2], r[3]];
     let tpl = ctx.gui.templates.get(&def.skin);
     let skin_name = tpl.map_or(def.skin.as_str(), |t| t.skin.as_str());
@@ -309,6 +439,7 @@ fn widget(
         .spawn((
             n,
             GuiWidget { name: def.name.clone(), kind: target.clone(), user: def.user.clone() },
+            Place { pos: def.pos.clone(), align: def.align, design, at: r },
         ))
         .id();
     if let Some(p) = parent {
@@ -319,6 +450,10 @@ fn widget(
         ctx.built.named.push((def.name.clone(), e));
     }
     ctx.built.sizes.insert(e, size);
+    ctx.commands.entity(e).insert(Pick {
+        need_mouse: prop("NeedMouse").as_deref() != Some("false"),
+        bare: ctx.gui.skins.get(skin_name).is_none_or(|sk| sk.parts.is_empty()),
+    });
     let button = target == "Button" || def.kind == "Button";
     if button {
         ctx.commands.entity(e).insert((Button, Interaction::default()));
@@ -329,6 +464,7 @@ fn widget(
     // the skin's parts
     let mut looks = Looks::default();
     let mut text_rect = [0.0, 0.0, size[0], size[1]];
+    let mut text_part_align = Align { h: Span::Stretch, v: Span::Stretch };
     let mut text_colours: Vec<(String, [f32; 3])> = Vec::new();
     let mut main_rect = None;
     // MyGUI's alpha (Widget::_updateAlpha): the widget's "Alpha" times its parent's real alpha
@@ -367,6 +503,7 @@ fn widget(
                 }
                 PartKind::Text => {
                     text_rect = pr;
+                    text_part_align = part.align;
                     text_colours = part.states.iter().filter_map(|(n, s)| Some((n.clone(), s.colour?))).collect();
                 }
                 // the widget's own picture fills it
@@ -394,7 +531,7 @@ fn widget(
             let img = ctx
                 .commands
                 .spawn((
-                    node(mr),
+                    part_node(Align { h: Span::Stretch, v: Span::Stretch }, mr, size),
                     ImageNode { image: ctx.assets.load(tex), rect: sub.map(rect), image_mode: NodeImageMode::Stretch, color: Color::srgba(1.0, 1.0, 1.0, alpha), ..default() },
                 ))
                 .id();
@@ -444,7 +581,7 @@ fn widget(
         let wrap = if prop("WordWrap").as_deref() == Some("true") { LineBreak::WordBoundary } else { LineBreak::NoWrap };
         let holder = ctx
             .commands
-            .spawn(Node { justify_content: jc, align_items: ai, ..node(text_rect) })
+            .spawn(Node { justify_content: jc, align_items: ai, ..part_node(text_part_align, text_rect, size) })
             .id();
         let t = ctx
             .commands
@@ -517,7 +654,12 @@ fn widget(
                 }
             }
             let _ = ce;
-            if let Some(w) = found {
+            // MyGUI's plain Widget takes no client (only the classes that look for one:
+            // Window, ScrollView, ItemBox, EditBox...): its children are its own, over its skin
+            // (the main menu's CreditsPanel, a Widget in Kenshi_EditBox's skin)
+            if let Some(w) = found
+                && def.kind != "Widget"
+            {
                 client = (w, ctx.built.sizes.get(&w).copied().unwrap_or(size));
             }
         }
@@ -783,6 +925,9 @@ fn looks(
 fn clicks(q: Query<(Entity, &Interaction, &GuiWidget), (Changed<Interaction>, Without<Disabled>)>, mut out: MessageWriter<GuiClick>) {
     for (e, i, w) in &q {
         if *i == Interaction::Pressed {
+            if std::env::var("KENSHI_INPUT").is_ok() {
+                eprintln!("gui: click {e} {:?} ({})", w.name, w.kind);
+            }
             out.write(GuiClick { widget: e, name: w.name.clone() });
         }
     }
@@ -950,6 +1095,115 @@ impl Plugin for GuiPlugin {
             .add_message::<GuiScroll>()
             .add_message::<GuiEdit>()
             .add_message::<GuiEditDone>()
+            .add_systems(First, (follow_window_scale, relayout).chain())
+            .init_resource::<GuiMouse>()
+            .add_systems(PreUpdate, mouse_focus.after(bevy::input::InputSystems))
             .add_systems(Update, (looks, clicks, scrolls.after(clicks), typing));
+    }
+}
+
+/// Where a layout put a widget: its position (pixels or fractions of its parent), its align, the
+/// parent size its pixel position was made for, and the rect it was last given (pixels in its
+/// parent), so it can be laid out again when the screen's shape changes.
+#[derive(Component, Debug, Clone)]
+pub struct Place {
+    pub pos: Pos,
+    pub align: Align,
+    pub design: [f32; 2],
+    pub at: [f32; 4],
+}
+
+/// The UI scale a window of `physical` pixels gets (GUI::setScale, F042088): the smaller of its
+/// width / 1920 and height / 1080, Kenshi_UI.png's size, the layouts' design size.
+pub fn scale_for(physical: [f32; 2]) -> f32 {
+    (physical[0] / 1920.0).min(physical[1] / 1080.0).max(0.1)
+}
+
+/// F042088 as the window changes size: Kenshi gives MyGUI's ScaleManager the screen's size over
+/// 1920 x 1080 (the smaller), so the whole interface (layouts, skins, fonts) grows and shrinks
+/// with the screen. Here the window's scale factor is that scale: the UI is laid out in the
+/// layouts' own units (the logical window is 1920 wide or 1080 high) and drawn at the screen's
+/// size. Kenshi applies it as the GUI starts (F042142) and when the options change the
+/// resolution (F042130, which builds the GUI again); (assumption) a window resized by its border
+/// or maximized is taken as that same change of resolution.
+fn follow_window_scale(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
+    let Ok(mut w) = windows.single_mut() else { return };
+    let (pw, ph) = (w.resolution.physical_width() as f32, w.resolution.physical_height() as f32);
+    if pw < 1.0 || ph < 1.0 {
+        return;
+    }
+    let k = scale_for([pw, ph]);
+    if w.resolution.scale_factor_override().is_none_or(|o| (o - k).abs() > 1e-4) {
+        w.resolution.set_scale_factor_override(Some(k));
+    }
+}
+
+/// The screen the GUI is laid out on: the window's (logical) size, or, while the window has none
+/// (minimized, as alt-tabbing out of the full screen does), the last it had. Ogre's render
+/// window keeps its size while minimized, so MyGUI's layouts never see a 0 screen; laid out on
+/// one, a window would stay 0 wide after (and a share of a 0 size is NaN: bevy_ui panics).
+pub fn screen(w: &Window) -> [f32; 2] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(((1600f32.to_bits() as u64) << 32) | 900f32.to_bits() as u64);
+    let size = [w.width(), w.height()];
+    if size[0] >= 1.0 && size[1] >= 1.0 {
+        LAST.store(((size[0].to_bits() as u64) << 32) | size[1].to_bits() as u64, Ordering::Relaxed);
+        return size;
+    }
+    let v = LAST.load(Ordering::Relaxed);
+    [f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)]
+}
+
+/// The layouts laid out again when the logical screen changes shape (MyGUI's LayerManager
+/// resizing its root widgets, each widget following its parent by its align): a widget placed
+/// in fractions of its parent keeps them, one placed in pixels follows its align. A widget the
+/// game has moved or resized since (a dragged window, a tooltip at the mouse) stays where it is.
+fn relayout(
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut last: Local<Option<[f32; 2]>>,
+    roots: Query<Entity, (With<Place>, Without<ChildOf>)>,
+    mut places: Query<(&mut Place, &mut Node)>,
+    children: Query<&Children>,
+) {
+    let Ok(w) = windows.single() else { return };
+    let size = screen(w);
+    if size[0] < 1.0 || size[1] < 1.0 {
+        return;
+    }
+    // the first frame too: a window not the size asked for (full screen) after the first layouts
+    if let Some(before) = last.replace(size)
+        && (before[0] - size[0]).abs() < 0.5
+        && (before[1] - size[1]).abs() < 0.5
+    {
+        return;
+    }
+    let mut stack: Vec<(Entity, [f32; 2])> = roots.iter().map(|e| (e, size)).collect();
+    while let Some((e, actual)) = stack.pop() {
+        let Ok((mut p, mut n)) = places.get_mut(e) else { continue };
+        let px = |v: Val| if let Val::Px(x) = v { Some(x) } else { None };
+        let now = [px(n.left), px(n.top), px(n.width), px(n.height)];
+        // (a size is shown no less than 0)
+        let given = [p.at[0], p.at[1], p.at[2].max(0.0), p.at[3].max(0.0)];
+        let moved = now.iter().zip(given).any(|(v, a)| v.is_none_or(|v| (v - a).abs() > 0.01));
+        let r = if moved {
+            [now[0].unwrap_or(p.at[0]), now[1].unwrap_or(p.at[1]), now[2].unwrap_or(p.at[2]), now[3].unwrap_or(p.at[3])]
+        } else {
+            let r = match p.pos {
+                Pos::Real(q) => [q[0] * actual[0], q[1] * actual[1], q[2] * actual[0], q[3] * actual[1]],
+                Pos::Px(q) => p.align.fit(q, p.design, actual),
+            };
+            let r = finite(r);
+            if !p.at.iter().zip(r).all(|(a, b)| (a - b).abs() < 0.01) {
+                n.left = Val::Px(r[0]);
+                n.top = Val::Px(r[1]);
+                n.width = Val::Px(r[2].max(0.0));
+                n.height = Val::Px(r[3].max(0.0));
+                p.at = r;
+            }
+            r
+        };
+        if let Ok(c) = children.get(e) {
+            stack.extend(c.iter().map(|c| (c, [r[2], r[3]])));
+        }
     }
 }

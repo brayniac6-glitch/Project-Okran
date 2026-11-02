@@ -5,11 +5,14 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import kenshi::lighting::{sky_scale, SKY_INNER, SKY_OUTER, SKY_HEIGHT, SKY_KR, SKY_KM, SKY_ESUN,
-    SKY_EXPOSURE, PI}
+    SKY_EXPOSURE, PI, far_plane_fog}
 
 struct MoonParams {
-    // xyz: sunDirectionReal
+    // xyz: sunDirectionReal; w: sunColour.w
     sun_real: vec4<f32>,
+    // the far plane's fog: pFogParams (w: the global fog's density), the global fog's colour
+    fog: vec4<f32>,
+    fog_colour: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: MoonParams;
@@ -64,7 +67,8 @@ fn fragment(in: VertexOutput) -> MoonOut {
     var result = textureSample(tex, tex_sampler, in.uv);
     result = vec4<f32>(result.rgb * clamp(dot(normalize(in.world_normal), light_dir), 0.0, 1.0) + air, 1.0);
     var out: MoonOut;
-    out.colour = result;
+    // the moons sit at the far plane, under the AtmosphereFog quad (main.compositor)
+    out.colour = vec4<f32>(far_plane_fog(result.rgb, p.fog, p.fog_colour, p.sun_real.w), 1.0);
     out.depth = 0.0;
     return out;
 }

@@ -33,11 +33,13 @@ pub struct Slider {
     pub group: i32,
 }
 
-/// A race's sliders for one sex: its Face and Body categories.
+/// A race's sliders for one sex: its Face and Body categories, and the Body's ColourRanges
+/// (F021088: "Skin Tone").
 #[derive(Debug, Clone, Default)]
 pub struct Limits {
     pub face: Vec<Slider>,
     pub body: Vec<Slider>,
+    pub body_colours: Vec<kenshi_game::body_file::ColourRange>,
 }
 
 static CACHE: Mutex<Option<HashMap<(String, bool), Option<Arc<Limits>>>>> = Mutex::new(None);
@@ -79,9 +81,19 @@ pub fn parse(text: &str, female: bool) -> Limits {
                     })
                 })
                 .collect();
+            let colours: Vec<kenshi_game::body_file::ColourRange> = cat
+                .kids("ColourRange")
+                .filter_map(|r| {
+                    let cs = r.kids("Colour").map(|c| [num(c, "r").unwrap_or(0.0) / 255.0, num(c, "g").unwrap_or(0.0) / 255.0, num(c, "b").unwrap_or(0.0) / 255.0]).collect();
+                    Some(kenshi_game::body_file::ColourRange::new(r.attr("name")?, cs, num(r, "mid").map(|m| m as i32)))
+                })
+                .collect();
             match cat.attr("name") {
                 Some("Face") => out.face.extend(sliders),
-                Some("Body") => out.body.extend(sliders),
+                Some("Body") => {
+                    out.body.extend(sliders);
+                    out.body_colours.extend(colours);
+                }
                 _ => {}
             }
         }

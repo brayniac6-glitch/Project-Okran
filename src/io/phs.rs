@@ -67,6 +67,10 @@ pub struct Actor {
     /// Model offsets: meshes shown on the body (an attachment point's example weapon), each its
     /// frame on the body, mesh file and scale.
     pub offsets: Vec<(Frame, String, [f32; 3])>,
+    /// The body's lights (its 0x7c-byte records: a position, the three rows of a turn, then a
+    /// colour and a range Kenshi leaves to the LIGHT record it lights them with, F026170's third
+    /// list, F044975): each a frame in bind space.
+    pub lights: Vec<Frame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,7 +300,13 @@ pub fn parse(b: &[u8]) -> io::Result<Phs> {
         for _ in 0..offsets {
             models.push(offset(&mut r)?);
         }
-        r.skip(extra * 0x7c)?;
+        let mut lights = Vec::with_capacity(extra);
+        for _ in 0..extra {
+            let raw = r.bytes(0x7c)?;
+            let mut q = R { b: raw, o: 0 };
+            let pos = q.v3()?;
+            lights.push(Frame { pos, rows: [q.v3()?, q.v3()?, q.v3()?] });
+        }
         actors.push(Actor {
             name,
             pos,
@@ -312,6 +322,7 @@ pub fn parse(b: &[u8]) -> io::Result<Phs> {
             bone_frame,
             shapes: list,
             offsets: models,
+            lights,
         });
     }
     if version >= f(1.4) {

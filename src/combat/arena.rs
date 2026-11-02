@@ -75,6 +75,12 @@ pub fn wall_hit(obs: &Option<(std::sync::Arc<kenshi_physics::world::StaticWorld>
     w.raycast_groups_at([from[0] - o[0], from[1] - o[1], from[2] - o[2]], dir, len, groups)
 }
 
+/// As [`wall_hit`], with the hit solid's collision group.
+pub fn wall_hit_group(obs: &Option<(std::sync::Arc<kenshi_physics::world::StaticWorld>, [f32; 3])>, from: [f32; 3], dir: [f32; 3], len: f32, groups: u32) -> Option<(f32, u8)> {
+    let (w, o) = obs.as_ref()?;
+    w.raycast_groups_hit_at([from[0] - o[0], from[1] - o[1], from[2] - o[2]], dir, len, groups)
+}
+
 /// @fn F033821
 ///
 /// The line of fire's trace's PhysX collision groups (F033852 asks F033821 with its flag set):
@@ -478,6 +484,16 @@ impl Fighter {
         self.gear.defence + self.weapon_mods.1
     }
 
+    /// @fn F047030
+    ///
+    /// The unarmed attack bonus as F047032 (the main panel's "Martial Arts:") reads it: the
+    /// armour's unarmed bonus (+0x2c), the bonus `martial` builds on. F047030's flag asks for it
+    /// buffed: with it set, inside a building the indoors mod (+0x28) added, then less the
+    /// dust's toll (F040399 through F008495, `buffed`; F047032 and F047041 pass their own flag on).
+    pub fn unarmed_bonus(&self) -> i32 {
+        self.buffed(self.gear.unarmed)
+    }
+
     /// @fn F047043
     ///
     /// The attack skill: unarmed, martial arts (F047041); else (the attack bonus, buffed
@@ -662,6 +678,11 @@ pub struct Shared {
     pub hits: Vec<(usize, usize, usize, crate::hit::Floater)>,
     /// What the fights did since the game last took them, for their sounds.
     pub cues: Vec<Cue>,
+    /// Blood sprays since the game last took them (F044504 bloodSpray, called at the end of
+    /// every resolveHit F040476 and by loseLimb F040471): the attacker (none for a lost
+    /// limb), the one bleeding and the damage's cut + blunt + pierce (resolveHit's damage
+    /// array, after toughness and the global damage factor). At most 256 kept.
+    pub sprays: Vec<(Option<usize>, usize, f32)>,
 }
 
 /// A fight's moment with a sound (the game's "Attack", "Impact" and voice events).
@@ -680,8 +701,9 @@ pub enum Cue {
     /// A bolt hits someone (shooter, victim, the hit material: -1 flesh "Impact", else
     /// "Deflection" with Armor_Worn).
     Bolt(usize, usize, i32),
-    /// A bolt strikes the ground there ("Impact", Impacts "Stone").
-    BoltGround([f32; 3]),
+    /// A bolt strikes the ground there ("Impact"): the terrain (true: Impacts its ground type
+    /// there, F051636) or a building (Impacts "Stone"), F033856.
+    BoltGround([f32; 3], bool),
     /// A turret's head starts or stops turning there ("Turret_Mvt_Start" / "_Stop").
     TurretMove([f32; 3], bool),
 }
@@ -1216,6 +1238,9 @@ impl Ctx<'_> {
         let r = resolve_hit(&mut other.medical, hit, &other.armour, &other.stats, &ctx, &self.sh.hc, &self.sh.mc, |a, b| rng.range(a, b));
         if self.sh.hits.len() < 256 {
             self.sh.hits.push((self.me, o, r.part, r.floater));
+        }
+        if self.sh.sprays.len() < 256 {
+            self.sh.sprays.push((Some(self.me), o, r.damage.cut + r.damage.blunt + r.damage.pierce));
         }
         if self.sh.cues.len() < 256 {
             let f = &r.floater;
@@ -2583,6 +2608,7 @@ impl Shared {
             strain: StrainConstants::from_record(gc),
             hits: Vec::new(),
             cues: Vec::new(),
+            sprays: Vec::new(),
             rng: Rng(seed),
             t: 0.0,
         }
@@ -3145,6 +3171,9 @@ impl Arena {
                     if sh.hits.len() < 256 {
                         sh.hits.push((shooter, v, r.part, r.floater));
                     }
+                    if sh.sprays.len() < 256 {
+                        sh.sprays.push((Some(shooter), v, r.damage.cut + r.damage.blunt + r.damage.pierce));
+                    }
                     if sh.cues.len() < 256 {
                         sh.cues.push(Cue::Bolt(shooter, v, r.material));
                     }
@@ -3168,7 +3197,12 @@ impl Arena {
                 }
                 Some(BoltHit::Ground(at)) => {
                     if sh.cues.len() < 256 {
-                        sh.cues.push(Cue::BoltGround(at));
+                        sh.cues.push(Cue::BoltGround(at, true));
+                    }
+                }
+                Some(BoltHit::Solid(at)) => {
+                    if sh.cues.len() < 256 {
+                        sh.cues.push(Cue::BoltGround(at, false));
                     }
                 }
                 None => {}
@@ -3187,6 +3221,51 @@ impl Arena {
 }
 
 impl Arena {
+    /// A blow outside the fight (Task_KillPrisoner's, F031310): `me`'s attackDamage (F047066)
+    /// against `o` as it stands (no technique frame scales it), given to `o` through Character
+    /// vtable 0x1f0 (resolveHit F040476 on its body and armour, direction 1). The struck one
+    /// hears of it. Returns the part hit and the damage done (cut + blunt + pierce).
+    /// (assumption) Vtable 0x1f0's first argument (1) is the hit's direction.
+    pub fn blow(&mut self, me: usize, o: usize) -> (usize, f32) {
+        let Arena { f, sh, .. } = self;
+        let (a, other) = pair_mut(f, me, o);
+        let att = a.wielded.attacker(
+            a.weapon_skill(),
+            (a.level(StatsEnumerated::StatDexterity), a.fitness(kenshi_char::fitness::DEXTERITY)),
+            (a.strength_level(), a.fitness(kenshi_char::fitness::STRENGTH)),
+            a.body.maturity,
+        );
+        let un = Unarmed {
+            level: a.martial(),
+            toughness: a.level(StatsEnumerated::StatToughness),
+            toughness_scale: a.body.maturity,
+            unarmed_damage_mult: sh.unarmed_mult,
+            limbs: a.fitness(kenshi_char::fitness::STRENGTH),
+            char_factor: a.strength_level(),
+        };
+        let kind = if other.body.robot {
+            TargetKind::Robot
+        } else if other.body.animal {
+            TargetKind::Animal
+        } else {
+            TargetKind::Human
+        };
+        let hit = attack_damage(&a.wielded, &att, &sh.cc, &un, Some(Target { kind, race: &other.body.race }), a.gear.damage_output);
+        let ctx = HitContext { low_strike: false, direction: 1, robot: other.body.robot, animal: other.body.animal, damage_mult: sh.damage_mult, race_bleed: other.body.bleed };
+        let rng = &mut sh.rng;
+        let r = resolve_hit(&mut other.medical, hit, &other.armour, &other.stats, &ctx, &sh.hc, &sh.mc, |x, y| rng.range(x, y));
+        if !other.down {
+            other.active = true;
+        }
+        if sh.hits.len() < 256 {
+            sh.hits.push((me, o, r.part, r.floater));
+        }
+        if sh.sprays.len() < 256 {
+            sh.sprays.push((Some(me), o, r.damage.cut + r.damage.blunt + r.damage.pierce));
+        }
+        (r.part, r.damage.cut + r.damage.blunt + r.damage.pierce)
+    }
+
     /// The manned turrets (TurretBuilding with its GunClassTurret, worked by Task_UseTurret's
     /// gunner through the ranged update F033858): each picks an enemy of its gunner standing in
     /// range and in its fire arc, turns its head toward them (F033784), reloads at the gunner's

@@ -22,11 +22,16 @@
 
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
+use bevy::audio::AddAudioSource;
 use kenshi_anim::select::{idle as idle_anim, movement};
 #[path = "birds.rs"]
 mod birds;
+#[path = "distant_towns.rs"]
+mod distant_towns;
 #[path = "build_ui.rs"]
 mod build_ui;
+#[path = "cursor.rs"]
+mod cursor;
 #[path = "building_ui.rs"]
 mod building_ui;
 #[path = "camera.rs"]
@@ -60,6 +65,9 @@ mod move_marker;
 mod options_ui;
 #[path = "bindings.rs"]
 mod bindings;
+// (testing) scripted mouse input, the real mouse left out (KENSHI_INPUT, KENSHI_NO_MOUSE)
+#[path = "input_script.rs"]
+mod input_script;
 #[path = "looks.rs"]
 mod looks;
 #[path = "blood.rs"]
@@ -72,6 +80,10 @@ mod pickbar;
 mod ranged_view;
 #[path = "sound.rs"]
 mod sound;
+#[path = "worn_physics.rs"]
+mod worn_physics;
+#[path = "mouth_view.rs"]
+mod mouth_view;
 #[path = "speech_ui.rs"]
 mod speech_ui;
 #[path = "portraits.rs"]
@@ -91,6 +103,8 @@ mod span_prof;
 mod order_test;
 #[path = "stats_ui.rs"]
 mod stats_ui;
+#[path = "stat_tips.rs"]
+mod stat_tips;
 #[path = "saves_ui.rs"]
 mod saves_ui;
 #[path = "popup_ui.rs"]
@@ -130,7 +144,8 @@ fn video_window(root: &std::path::Path, testing: bool) -> Window {
         && std::env::var("KENSHI_WINDOWED").is_err();
     Window {
         title: "Kenshi rewrite".into(),
-        resolution: bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0),
+        // the UI's scale (F042088, kenshi_gui::ui::scale_for) as the window's scale factor
+        resolution: bevy::window::WindowResolution::new(w, h).with_scale_factor_override(kenshi_gui::ui::scale_for([w as f32, h as f32])),
         // kenshi.cfg "VSync" (Yes / No)
         present_mode: if get("VSync").is_some_and(|v| v.eq_ignore_ascii_case("yes")) {
             bevy::window::PresentMode::AutoVsync
@@ -227,6 +242,8 @@ struct Game {
     root: PathBuf,
     res: Arc<Resources>,
     outfits: Vec<CharacterAsset>,
+    /// Each outfit's race (its CharacterSpec's), by `outfits` index.
+    outfit_races: Vec<String>,
     /// The loaded zones' building collision, for ragdolls.
     statics: std::sync::Arc<kenshi_physics::world::StaticWorld>,
     /// Severed limbs lying as physics bodies (F040471 / F043917), and each one's turn (ground
@@ -254,6 +271,8 @@ struct Game {
     look_base: HashMap<(String, bool), usize>,
     /// What each person wore when last dressed (their equipped clothing's records).
     worn: HashMap<usize, Vec<String>>,
+    /// People whose look `limb_looks` keeps in `looks` (made again with their limbs).
+    limb_looks: std::collections::HashSet<usize>,
     /// The looks given (race, hair, clothes), by person.
     looks: HashMap<usize, CharacterSpec>,
     /// The character editor's Body and Face values (raw, every range) by person, with its face
@@ -359,8 +378,52 @@ fn log(log: &mut Vec<String>, line: String) {
     }
 }
 
+/// The command line's numbers checked before the game is built: the zone `X.Y`, `--player N`,
+/// `--cam d,p,y`, `--pan dx,dz`, `--shot-at frames` and `--shots count`. A bad one is told and the
+/// program ends, where its parse further on (in the world's loading thread for some) would panic.
+fn check_args(args: &[String]) -> Result<(), String> {
+    fn floats(s: &str, n: usize) -> bool {
+        let v: Vec<Option<f32>> = s.split(',').map(|x| x.parse().ok()).collect();
+        v.len() >= n && v.iter().all(Option::is_some)
+    }
+    if let Some(s) = args.get(1).filter(|s| !s.starts_with("--") && s.contains('.') && !s.contains(':'))
+        && s.split('.').any(|x| x.parse::<i32>().is_err())
+    {
+        return Err(format!("zone X.Y: {s}"));
+    }
+    if let Some(n) = arg(args, "--player")
+        && n.parse::<usize>().is_err()
+    {
+        return Err(format!("--player N: {n}"));
+    }
+    if let Some(c) = arg(args, "--cam")
+        && !floats(c, 3)
+    {
+        return Err(format!("--cam dist,pitch,yaw: {c}"));
+    }
+    if let Some(p) = arg(args, "--pan")
+        && !floats(p, 2)
+    {
+        return Err(format!("--pan dx,dz: {p}"));
+    }
+    if arg(args, "--shot").is_some() {
+        for (flag, what) in [("--shot-at", "frames"), ("--shots", "count")] {
+            if let Some(f) = arg(args, flag)
+                && f.parse::<u32>().is_err()
+            {
+                return Err(format!("{flag} {what}: {f}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> AppExit {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = check_args(&args) {
+        eprintln!("kenshi: bad argument ({e})");
+        return AppExit::error();
+    }
     // the install: the first argument, else found where Steam (or this folder) has it
     let Some(root) = args.first().map(PathBuf::from).or_else(menu::find_install) else {
         eprintln!("usage: kenshi <Kenshi install dir> [X.Y (zone)] [--player N] [squad:<template>@1 ...]");
@@ -384,10 +447,11 @@ fn main() -> AppExit {
             (v[0], v[1])
         });
     let players: usize = arg(&args, "--player").map_or(3, |n| n.parse().expect("--player N"));
+    // (harness) money:N the player's money to start with
     let mut extras = vec![format!("player:{players}")];
     extras.extend(
         args.iter()
-            .filter(|a| a.starts_with("squad:") || a.starts_with("demo:") || a.starts_with("spawn:") || a.starts_with("kit:"))
+            .filter(|a| a.starts_with("squad:") || a.starts_with("demo:") || a.starts_with("spawn:") || a.starts_with("kit:") || a.starts_with("money:"))
             .cloned(),
     );
     let mut app = App::new();
@@ -432,6 +496,8 @@ fn main() -> AppExit {
         .init_resource::<move_marker::MoveMarker>()
         .init_resource::<move_marker::RotationMarker>()
         .init_resource::<ranged_view::RangedMeshes>()
+        .init_resource::<worn_physics::WornPhysics>()
+        .init_resource::<mouth_view::Mouths>()
         .init_resource::<options_ui::Menus>()
         // the options as the game holds them (F032944), and the fonts sized by "font size2"
         .insert_resource({
@@ -446,9 +512,14 @@ fn main() -> AppExit {
         .insert_resource(bindings::Bindings::load(&root))
         .init_resource::<bindings::UiPresses>()
         .add_systems(PreUpdate, bindings::turn_presses)
+        .add_plugins(input_script::InputScriptPlugin)
         .init_resource::<kenshi_render::zone::TurretAims>()
         .init_resource::<kenshi_render::zone::PartMotion>()
         .insert_resource(sound::Sound::new(&root))
+        // the voices: the banks' sounds through their filters (sound::source)
+        .add_audio_source::<sound::WwiseSound>()
+        // the reverbs: the auxiliary buses' sends through their RoomVerbs (sound::source)
+        .add_audio_source::<sound::AuxSound>()
         .init_resource::<kenshi_render::zone::FoliageCentre>()
         .add_plugins(kenshi_gui::GuiPlugin)
         .init_resource::<inventory_ui::InventoryWindow>()
@@ -480,9 +551,9 @@ fn main() -> AppExit {
             Update,
             (dialogue_ui::script, dialogue_ui::update).chain().before(inventory_ui::toggle).distributive_run_if(resource_exists::<WorldReady>),
         )
-        .add_systems(Update, (key_script, save_keys).chain().run_if(resource_exists::<WorldReady>))
+        .add_systems(Update, (key_script, save_keys, screenshot_key).chain().run_if(resource_exists::<WorldReady>))
         .add_systems(Update, light_visibility.after(hide_roofs).run_if(resource_exists::<WorldReady>))
-        .add_systems(Update, (door_show.before(move_doors), move_doors, move_player_doors, sound::doors, sound::machines, sound::door_locks, sound::dismantled, sound::ground_pickups, cut_player_buildings, player_masks).run_if(resource_exists::<WorldReady>))
+        .add_systems(Update, (door_show.before(move_doors), ruin_show.before(move_doors), gate_test.before(move_doors), move_doors, move_player_doors, sound::doors, sound::machines, sound::door_locks, sound::dismantled, sound::research, sound::ground_pickups, cut_player_buildings, player_masks).run_if(resource_exists::<WorldReady>))
         .init_resource::<kenshi_render::local_lights::LightClock>()
         .add_systems(Update, kenshi_render::local_lights::animate.run_if(resource_exists::<WorldReady>))
         .init_resource::<saves_ui::SavesPanel>()
@@ -504,12 +575,17 @@ fn main() -> AppExit {
         .add_systems(Update, nav_debug.run_if(resource_exists::<WorldReady>))
         .init_resource::<speech_ui::Speech>()
         .init_resource::<ground_items::GroundItems>()
-        .add_systems(Update, (ground_items::update, ground_items::follow_bodies.after(ragdolls), ground_items::highlight).chain().run_if(resource_exists::<WorldReady>))
+        .add_systems(Update, (ground_items::timeouts, ground_items::update, ground_items::follow_bodies.after(ragdolls), ground_items::highlight).chain().run_if(resource_exists::<WorldReady>))
         .init_resource::<birds::Birds>()
         .add_systems(Update, birds::update.after(camera).run_if(resource_exists::<WorldReady>))
+        .init_resource::<distant_towns::DistantTowns>()
+        .add_systems(Update, distant_towns::update.after(camera).after(stream_zones).run_if(resource_exists::<WorldReady>))
         .add_systems(Update, move_marker::update.after(command).run_if(resource_exists::<WorldReady>))
         .add_systems(Update, menu::ui_script.before(saves_ui::update).run_if(resource_exists::<WorldReady>))
+        // (testing) KENSHI_UI_SCRIPT over the title screen too, its frames counted from the menu's first
+        .add_systems(Update, menu::ui_script.before(saves_ui::update).run_if(not(resource_exists::<WorldReady>).and_then(resource_exists::<menu::Menu>)))
         .add_systems(Update, move_marker::rotation.after(camera).run_if(resource_exists::<WorldReady>))
+        .add_systems(Update, camera::camera_grid.after(camera).run_if(resource_exists::<WorldReady>))
         .add_systems(Update, context_ui::rclick_script.before(command).run_if(resource_exists::<WorldReady>.and_then(resource_exists::<Game>)))
         // (over the title screen too: its OPTIONS)
         .add_systems(Update, options_ui::update.run_if(resource_exists::<WorldReady>.or_else(resource_exists::<menu::Menu>)))
@@ -517,13 +593,14 @@ fn main() -> AppExit {
         .add_systems(PreUpdate, options_ui::swap_mouse.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
         .add_systems(Update, (slave_ui::test_hook, slave_ui::update).chain().run_if(resource_exists::<WorldReady>))
         .add_systems(Update, pickbar::update.run_if(resource_exists::<WorldReady>))
-        .add_systems(Update, (ranged_view::bolts, ranged_view::bows, ranged_view::test_hook, ranged_view::turret_test, ranged_view::nest_test, ranged_view::weapon_row, ranged_view::wound_test, ranged_view::ko_me_test, ranged_view::arm_test, ranged_view::turret_aims, part_motion, kenshi_render::zone::pose_swivels.after(ranged_view::turret_aims).after(part_motion)).run_if(resource_exists::<WorldReady>))
-        .add_systems(Update, (sound::listener, sound::menu_music, sound::interface, sound::play, sound::music).chain())
+        .add_systems(Update, (ranged_view::bolts, ranged_view::bows, ranged_view::test_hook, ranged_view::turret_test, ranged_view::nest_test, ranged_view::weapon_row, ranged_view::wound_test, ranged_view::ko_me_test, ranged_view::arm_test, ranged_view::turret_aims, worn_physics::worn_physics, mouth_view::mouths, mouth_view::mouth_test, part_motion, kenshi_render::zone::pose_swivels.after(ranged_view::turret_aims).after(part_motion)).run_if(resource_exists::<WorldReady>))
+        .add_systems(Update, (sound::listener, sound::menu_music, sound::interface, sound::play, sound::music, sound::audio_log).chain())
         .add_systems(
             Update,
             (
                 sound::regions,
                 sound::weather,
+                sound::game_params,
                 blood::paint.before(sound::fights),
                 sound::fights,
                 sound::items,
@@ -538,7 +615,7 @@ fn main() -> AppExit {
         .add_systems(Update, speech_ui::update.run_if(resource_exists::<WorldReady>))
         .add_systems(
             Update,
-            (stats_ui::script.before(stats_ui::toggle), stats_ui::toggle, stats_ui::update.after(stats_ui::toggle))
+            (stats_ui::script.before(stats_ui::toggle), stats_ui::toggle, stats_ui::update.after(stats_ui::toggle), stats_ui::hover.after(stats_ui::toggle))
                 .distributive_run_if(resource_exists::<WorldReady>),
         )
         .add_systems(
@@ -551,6 +628,7 @@ fn main() -> AppExit {
                         .and_then(not(resource_exists::<editor::Pending>)),
                 ),
                 hud_ui::update.run_if(resource_exists::<hud_ui::Hud>.and_then(resource_exists::<WorldReady>)),
+                hud_ui::portrait_double_click.after(hud_ui::update).run_if(resource_exists::<hud_ui::Hud>.and_then(resource_exists::<WorldReady>)),
                 hud_ui::cycle_squads.run_if(resource_exists::<hud_ui::Hud>.and_then(resource_exists::<WorldReady>)),
                 hud_ui::banner.run_if(resource_exists::<hud_ui::Hud>.and_then(resource_exists::<WorldReady>)),
                 hud_ui::extending_panel.run_if(resource_exists::<hud_ui::Hud>.and_then(resource_exists::<WorldReady>)),
@@ -577,11 +655,14 @@ fn main() -> AppExit {
                 inventory_ui::machine_window.after(inventory_ui::toggle),
                 inventory_ui::mark_open.after(inventory_ui::toggle),
                 inventory_ui::drag.after(inventory_ui::toggle),
+                inventory_ui::item_right_click.after(inventory_ui::toggle).before(inventory_ui::draw),
                 inventory_ui::draw.after(inventory_ui::drag),
             )
                 .distributive_run_if(resource_exists::<WorldReady>),
         )
         .insert_resource(kenshi_gui::GuiRes(Arc::new(kenshi_gui::Gui::load(&root))))
+        .init_resource::<cursor::Pointer>()
+        .add_systems(Update, cursor::apply)
         .add_systems(PreUpdate, setup.run_if(resource_added::<Game>))
         .add_systems(
             Update,
@@ -591,6 +672,8 @@ fn main() -> AppExit {
             Update,
             (
                 (controls, camera, select, command, run_jobs, run_sim, place_people).chain(),
+                hover.after(command).after(research_ui::update).before(cursor::apply),
+                pointer_test_focus.before(hover).run_if(|| std::env::var("KENSHI_POINTER_ON").is_ok()),
                 ragdolls.after(place_people),
                 body_scales.after(place_people).before(animate_characters),
                 postures.after(place_people).before(animate_characters),
@@ -598,6 +681,7 @@ fn main() -> AppExit {
                 dress,
                 animate_characters.after(ragdolls),
                 roll_looks.before(body_shapes),
+                limb_looks.before(rebody).after(dress),
                 face_morphs.after(roll_looks),
                 body_shapes.after(animate_characters),
                 (
@@ -644,7 +728,7 @@ fn main() -> AppExit {
         )
         .add_systems(
             Update,
-            (menu::buttons, menu::advanced.after(options_ui::update), menu::arrive).distributive_run_if(resource_exists::<menu::Menu>),
+            (menu::buttons, menu::credits_scroll, menu::advanced.after(options_ui::update), menu::arrive).distributive_run_if(resource_exists::<menu::Menu>),
         );
     if menu {
         app.insert_resource(menu::Menu::new(root.clone()))
@@ -661,6 +745,7 @@ fn main() -> AppExit {
             bevy::render::diagnostic::RenderDiagnosticsPlugin,
             bevy::diagnostic::LogDiagnosticsPlugin::default(),
         ));
+        app.add_systems(Update, count_terrain_patches);
     }
     app.add_systems(First, close_now);
     app.add_systems(Last, (quit_now, vram_debug));
@@ -674,6 +759,33 @@ fn main() -> AppExit {
     // crashed it
     join_workers();
     exit
+}
+
+/// controls.cfg's screenshot (SYSRQ, F8; F031456 id 16): F046198 saves the window as
+/// "_screens/screenshot_<n>.<format>", n one more than screens.cfg's "count" (written back),
+/// "format" png unless screens.cfg says jpg or bmp. Kenshi's folder is in its install; the
+/// rewrite's is %APPDATA%\kenshi-rewrite\_screens (the install is never written), its
+/// screens.cfg beside it. (stand-in) screens.cfg's "multiplier" (a larger, tiled shot) is
+/// read but the shot is the window's size.
+fn screenshot_key(act: bindings::Actions, mut commands: Commands) {
+    use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+    if act.is_typing() || !act.just("screenshot") {
+        return;
+    }
+    let dir = kenshi_io::cfg::user_dir();
+    let mut cfg = kenshi_io::cfg::Cfg::parse(&std::fs::read_to_string(dir.join("screens.cfg")).unwrap_or_default());
+    let n = cfg.get("count").and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(0) + 1;
+    let format = match cfg.get("format").map(str::trim) {
+        Some("jpg") => "jpg",
+        Some("bmp") => "bmp",
+        _ => "png",
+    };
+    cfg.set("count", &n.to_string());
+    let _ = kenshi_io::cfg::save("screens.cfg", &cfg);
+    let _ = std::fs::create_dir_all(dir.join("_screens"));
+    let path = dir.join("_screens").join(format!("screenshot_{n}.{format}"));
+    eprintln!("screenshot: {}", path.display());
+    commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
 }
 
 /// (testing) KENSHI_KEYS="F5@100,F9@200,...": those keys pressed at those frames (F1..F12,
@@ -773,6 +885,7 @@ fn unload_world(world: &mut World) {
     fresh::<speech_ui::Speech>(world);
     fresh::<ground_items::GroundItems>(world);
     fresh::<birds::Birds>(world);
+    fresh::<distant_towns::DistantTowns>(world);
     // the save panels (the save the next game comes from is kept)
     let current = world.resource::<saves_ui::SavesPanel>().current.clone();
     world.insert_resource(saves_ui::SavesPanel::with_current(current));
@@ -1088,6 +1201,7 @@ fn build_world(root: PathBuf, args: Vec<String>, zone_xy: (i32, i32), extras: Ve
         zone.add_foliage(&root, f, zone_xy);
     }
     let mut outfits = vec![];
+    let mut outfit_races = vec![];
     for (race, hairs, wear) in OUTFITS {
         let mut spec = CharacterSpec::new(race);
         spec.hairs = hairs.iter().map(|s| s.to_string()).collect();
@@ -1095,7 +1209,8 @@ fn build_world(root: PathBuf, args: Vec<String>, zone_xy: (i32, i32), extras: Ve
         match load_character(&root, &sim.data, &res, &spec) {
             Ok(mut c) => {
                 strip_tracks(&mut c, &sim.data);
-                outfits.push(c)
+                outfits.push(c);
+                outfit_races.push(race.to_string());
             }
             Err(e) => eprintln!("outfit skipped: {e}"),
         }
@@ -1135,6 +1250,17 @@ fn build_world(root: PathBuf, args: Vec<String>, zone_xy: (i32, i32), extras: Ve
     let focus = first.map_or(Vec3::ZERO, |i| {
         Vec3::from(sim.folk[i].mover.position_units()) - zone.origin
     }) + pan;
+    // (testing) KENSHI_CAM_AT=x,z: the camera's focus at that world point (units) instead, on the
+    // ground (with KENSHI_SHOT_STILL=0 it stays there; the map_audit sweep's overview shots)
+    let focus = std::env::var("KENSHI_CAM_AT")
+        .ok()
+        .and_then(|v| {
+            let (x, z) = v.split_once(',')?;
+            let (x, z): (f32, f32) = (x.parse().ok()?, z.parse().ok()?);
+            let y = Terrain::open(&root).ok()?.height_at(x, z).ok()?;
+            Some(Vec3::new(x, y, z) - zone.origin)
+        })
+        .unwrap_or(focus);
     let selected: Vec<usize> = sim.folk.iter().filter(|p| p.player).map(|p| p.id).collect();
     let n = sim.folk.len();
     let (loader, loaded) = channel();
@@ -1190,6 +1316,7 @@ fn build_world(root: PathBuf, args: Vec<String>, zone_xy: (i32, i32), extras: Ve
                 .map(|o| o.ragdoll.as_ref().map(|r| Arc::new(RagdollRig::new(r, &o.rig))))
                 .collect(),
             outfits,
+            outfit_races,
             weapon,
             bodies: vec![],
             body_outfit: vec![],
@@ -1199,6 +1326,7 @@ fn build_world(root: PathBuf, args: Vec<String>, zone_xy: (i32, i32), extras: Ve
             looks_made: HashMap::new(),
             look_base: HashMap::new(),
             worn: HashMap::new(),
+            limb_looks: std::collections::HashSet::new(),
             looks: HashMap::new(),
             body_values: HashMap::new(),
             surgery: None,
@@ -1302,7 +1430,10 @@ fn setup(
     // the interior mask (kenshi_render::interior_mask), before the materials that read it
     if std::env::var("KENSHI_NO_INTERIOR_MASK").is_err() {
         let size = windows.iter().next().map_or(UVec2::new(1280, 720), |w| UVec2::new(w.physical_width(), w.physical_height()));
-        let mask = kenshi_render::interior_mask::spawn_interior_mask(&mut commands, &mut images, &mut mask_materials, size, game.zone.origin);
+        let mut mask = kenshi_render::interior_mask::spawn_interior_mask(&mut commands, &mut images, &mut mask_materials, size, game.zone.origin);
+        // a building's mask is drawn only while its interior is open (F037853 / F037736,
+        // `hide_roofs`)
+        mask.open_only = true;
         look.interior_mask = Some(mask.image.clone());
         commands.insert_resource(mask);
     }
@@ -1319,8 +1450,8 @@ fn setup(
     );
     rebuild_statics(game);
     // the home zone's lamps, torches and fires
-    let (lights, inside, tag) = (game.zone.lights.clone(), game.zone.lights_inside.clone(), game.zone.zone);
-    spawn_zone_lights(&mut commands, &game.sim.data, &lights, &inside, tag);
+    let (lights, inside, of, tag) = (game.zone.lights.clone(), game.zone.lights_inside.clone(), game.zone.lights_of.clone(), game.zone.zone);
+    spawn_zone_lights(&mut commands, &game.sim.data, &lights, &inside, &of, tag);
     // the home zone's building effects
     let o = game.zone.origin;
     let z = game.zone.zone;
@@ -1509,10 +1640,7 @@ fn controls(
         let sel = game.selected.clone();
         game.sim.order_stop(&sel);
     }
-    if act.just("toggle_sneak") {
-        let sel = game.selected.clone();
-        game.sim.toggle_sneak(&sel);
-    }
+    // (toggle_sneak: the orders panel's SNEAK, hud_ui::hotkeys)
     // select_0 .. select_9: the squad's first .. tenth member, shift adding them; select_all
     // the squad (the squad panel's order: the player's characters as listed)
     let shift = act.keys().pressed(KeyCode::ShiftLeft) || act.keys().pressed(KeyCode::ShiftRight);
@@ -1608,10 +1736,13 @@ fn select(
     cams: Query<(&Camera, &GlobalTransform), MainCam>,
     mut game: ResMut<Game>,
     mut nodes: Query<&mut Node>,
-    ui: Query<&Interaction>,
+    ui: kenshi_gui::ui::OnGui,
     build: Res<build_ui::BuildMode>,
     (mut ray, pieces, mut frame): (MeshRayCast, Query<PickPiece>, Local<u32>),
+    binds: Res<bindings::Bindings>,
 ) {
+    // controls.cfg's mouse_select (Mouse1; F031456)
+    let pick_button = binds.mouse_button("mouse_select").unwrap_or(MouseButton::Left);
     if build.is_open() {
         return;
     }
@@ -1636,7 +1767,10 @@ fn select(
         });
         eprintln!("click at {x},{y}: {place:?} {:?}", name.and_then(|r| game.sim.data.get(&r)).map(|r| r.name.clone()));
     }
-    if buttons.just_pressed(MouseButton::Left) && on_ui(&ui) {
+    if buttons.just_pressed(pick_button) && ui.over() {
+        if std::env::var("KENSHI_INPUT").is_ok() {
+            eprintln!("world: the left click is the GUI's");
+        }
         return;
     }
     let (Ok(win), Ok((cam, at))) = (windows.single(), cams.single()) else {
@@ -1645,7 +1779,10 @@ fn select(
     let Some(cursor) = win.cursor_position() else {
         return;
     };
-    if buttons.just_pressed(MouseButton::Left) {
+    if buttons.just_pressed(pick_button) {
+        if std::env::var("KENSHI_INPUT").is_ok() {
+            eprintln!("world: the left click is the world's, at {cursor}");
+        }
         game.drag = Some(cursor);
     }
     let marquee = game.marquee;
@@ -1660,7 +1797,7 @@ fn select(
         node.width = Val::Px(hi.x - lo.x);
         node.height = Val::Px(hi.y - lo.y);
     }
-    if buttons.just_released(MouseButton::Left)
+    if buttons.just_released(pick_button)
         && let Some(start) = game.drag.take()
     {
         if let Some(m) = marquee
@@ -1701,6 +1838,9 @@ fn select(
                     chosen.push(i);
                 }
             }
+        }
+        if std::env::var("KENSHI_INPUT").is_ok() {
+            eprintln!("world: left click selects {chosen:?}");
         }
         game.selected = chosen;
     }
@@ -1744,10 +1884,10 @@ fn pick_building(cam: &Camera, at: &GlobalTransform, game: &Game, cursor: Vec2, 
             let p = game.sim.zone_offsets.get(&f.zone)? + f.building;
             let here = t.translation() + game.zone.origin;
             let near = |q: [f32; 3]| Vec3::from(q).distance(here) < 2.0;
-            if let Some(k) = game.sim.boxes.iter().position(|x| x.at.placement == p && near(x.at.position)) {
+            if let Some(k) = game.sim.boxes.iter().position(|x| !x.gone && x.at.placement == p && near(x.at.position)) {
                 return Some(Place::Container(k));
             }
-            if let Some(k) = game.sim.furn.iter().position(|x| x.placement == p && near(x.position)) {
+            if let Some(k) = game.sim.furn.iter().position(|x| !x.gone && x.placement == p && near(x.position)) {
                 return Some(Place::Furniture(k));
             }
             return Some(Place::Town(p));
@@ -1818,7 +1958,7 @@ fn command(
     windows: Query<&Window>,
     cams: Query<(&Camera, &GlobalTransform), MainCam>,
     mut game: ResMut<Game>,
-    ui: Query<&Interaction>,
+    ui: kenshi_gui::ui::OnGui,
     mut inv: ResMut<inventory_ui::InventoryWindow>,
     mut talk: ResMut<dialogue_ui::DialogueWindow>,
     mut menu: ResMut<context_ui::ContextMenu>,
@@ -1826,8 +1966,11 @@ fn command(
     mut held: Local<Option<f32>>,
     mut press: Local<Option<(usize, f32)>>,
     build: Res<build_ui::BuildMode>,
+    binds: Res<bindings::Bindings>,
     (views, open, mut marker, keys): (Query<&BuildingView>, Res<OpenBuildings>, ResMut<move_marker::MoveMarker>, Res<ButtonInput<KeyCode>>),
 ) {
+    // controls.cfg's mouse_command (Mouse2; F031456)
+    let order_button = binds.mouse_button("mouse_command").unwrap_or(MouseButton::Right);
     // a click goes to the floor shown: the storeys of an opened building above it are hidden
     let shown = |p: Vec3| {
         let w = (p + game.zone.origin).to_array();
@@ -1845,7 +1988,7 @@ fn command(
     };
     // held on the ground: the squad's move order follows the cursor, re-aimed every 0.2 s
     if let Some(t) = held.as_mut() {
-        if !buttons.pressed(MouseButton::Right) || game.selected.is_empty() {
+        if !buttons.pressed(order_button) || game.selected.is_empty() {
             *held = None;
         } else {
             // the movement marker on the cursor's ground while held (F045591)
@@ -1867,7 +2010,7 @@ fn command(
     // held on someone: the menu after a quarter second, else the default order on release
     if let Some((target, t)) = press.as_mut() {
         let target = *target;
-        if buttons.pressed(MouseButton::Right) {
+        if buttons.pressed(order_button) {
             *t += time.delta_secs();
             if *t >= context_ui::HOLD {
                 *press = None;
@@ -1879,7 +2022,10 @@ fn command(
         default_order(&mut game, &mut inv, &mut talk, target);
         return;
     }
-    if !buttons.just_pressed(MouseButton::Right) || game.selected.is_empty() || (on_ui(&ui) && menu.test_cursor.is_none()) {
+    if buttons.just_pressed(order_button) && ui.over() && std::env::var("KENSHI_INPUT").is_ok() {
+        eprintln!("world: the right click is the GUI's");
+    }
+    if !buttons.just_pressed(order_button) || game.selected.is_empty() || (ui.over() && menu.test_cursor.is_none()) {
         return;
     }
     // someone standing, else someone down (anyone's)
@@ -1964,12 +2110,426 @@ fn command(
     *held = Some(0.0);
 }
 
+/// The pointer by what is under the mouse (F042089's mode, set by PlayerInterface's hover
+/// handlers): a character's by F045582 (`cursor::character_mode`, with the player's selected
+/// character nearest it, F045532), an item's by F045583 ("pick_item", "steal" for someone
+/// else's), a building's by F045584: the player's not yet built "build" (11), else its own
+/// pointer (vtable 0x410: `cursor::production_mode` F037649, `useable_mode` F037673,
+/// `door_mode` F037679, "light" 20 for a LightBuilding, none for a wall, gate or plain one).
+/// Town training equipment, beds and cages are UseableStuff (F037673): one with someone in it
+/// not the player's none; a cage the selected one carries someone to "use" (9, F045584 with
+/// the selected one's +0x348). The "arrow" (0) over the interface or with no one selected; the
+/// "invisible" pointer while the camera turns with the mouse (F042089, `Pointer::hidden`).
+/// Ground whose navmesh a ray 500 m up and down misses, no object met first, "invalidmove"
+/// (23, F045591 / F032171); the map dragged "hand" (22, F035054 / F035148, after F045597 in
+/// F044307's frame); a building being placed (F036192) leaves the pointer as it was; a town
+/// container that is also town furniture (one building in Kenshi) its container's pointer.
+/// F044573 (hostile): the player's faction's enemy (F041494), or (assumption) one that fights
+/// the selected one's side (arena teams) or has one of the player's as its combat target.
+/// F040895 (something to say, F040894): an EV_PLAYER_TALK_TO_ME dialogue that would open for the
+/// selected one nearest it (`Sim::would_talk`); F040896 that for a slave (F039148 1); the
+/// dialogue's +0xc8 ("s_talk") taken as a waiting interrupt (assumption); the place (+0x2f8)
+/// from its bed or cage.
+/// (stand-in) the town containers taken as StorageBuilding / UseableStuff (F037673), none
+/// locked; the player's buildings never broken ("spanner" only for doors).
+#[allow(clippy::too_many_arguments)]
+fn hover(
+    windows: Query<&Window>,
+    cams: Query<(&Camera, &GlobalTransform), MainCam>,
+    game: Res<Game>,
+    ui: kenshi_gui::ui::OnGui,
+    build: Res<build_ui::BuildMode>,
+    research: Res<research_ui::ResearchWindow>,
+    views: Query<&BuildingView>,
+    open: Res<OpenBuildings>,
+    mut ptr: ResMut<cursor::Pointer>,
+    mut frames: Local<u32>,
+    mut last_on: Local<u32>,
+) {
+    *frames += 1;
+    let sim = &game.sim;
+    // (testing) KENSHI_POINTER_DUMP=<frame>: the pointer over each character, item, piece of
+    // town furniture, container, door and building of the player's
+    if std::env::var("KENSHI_POINTER_DUMP").ok().and_then(|v| v.parse::<u32>().ok()) == Some(*frames) {
+        let name = |m: u8| cursor::MODES.iter().find(|(k, _)| *k == m).map_or("?", |(_, n)| *n);
+        let sel = game.selected.clone();
+        eprintln!("pointer dump: selected {sel:?} (sneaking {:?})", sel.iter().map(|&i| sim.folk[i].sneaking).collect::<Vec<_>>());
+        for p in &sim.folk {
+            let m = character_pointer(&game, p.id);
+            eprintln!("pointer dump: person {} {:?} ({:?}{}{}{}) -> {m} {}", p.id, sim.display_name(p.id), p.faction, if p.player { ", player" } else { "" }, if p.down { ", down" } else { "" }, if p.dead { ", dead" } else { "" }, name(m));
+        }
+        for g in &sim.ground {
+            let m = item_pointer(&game, g.id);
+            eprintln!("pointer dump: item {} owner {:?} -> {m} {}", g.item.name, g.item.owner, name(m));
+        }
+        for (f, k) in sim.furn.iter().enumerate() {
+            let m = furniture_pointer(&game, f);
+            eprintln!("pointer dump: furniture {f} {} function {} -> {m} {}", k.name, k.function, name(m));
+        }
+        for k in 0..sim.boxes.len() {
+            let m = box_pointer(&game, k);
+            eprintln!("pointer dump: container {k} {} faction {:?} -> {m} {}", sim.boxes[k].at.name, sim.box_faction(k), name(m));
+        }
+        for (d, s) in sim.door_states.iter().enumerate() {
+            let m = cursor::door_mode(s.broken, s.player_building.is_some(), s.locked);
+            eprintln!("pointer dump: door {d} {} locked {} broken {} player's {} -> {m} {}", s.door.building, s.locked, s.broken, s.player_building.is_some(), name(m));
+        }
+        for b in 0..sim.buildings.len() {
+            let m = building_pointer(&game, b);
+            eprintln!("pointer dump: building {b} {} done {} -> {m} {}", sim.buildings[b].record, sim.buildings[b].done, name(m));
+        }
+    }
+    let kept = ptr.mode;
+    let mode = (|| {
+        // F045597: over the interface (0x1421337b8, MyGUI's mouse focus widget) the arrow; a
+        // building being placed (F036192) skips the hover, the pointer left as it was
+        if ui.over() || game.selected.is_empty() {
+            return cursor::ARROW;
+        }
+        if build.placing() {
+            return kept;
+        }
+        let (Ok(win), Ok((cam, at))) = (windows.single(), cams.single()) else { return cursor::ARROW };
+        // (testing) KENSHI_POINTER_AT=x,y[;x,y...]: the mouse taken as there (window pixels),
+        // a place each 5 frames in turn
+        let test = std::env::var("KENSHI_POINTER_AT").ok().and_then(|v| {
+            let at: Vec<&str> = v.split(';').collect();
+            let (x, y) = at[(*frames as usize / 5) % at.len()].split_once(',')?;
+            Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+        // (testing) KENSHI_POINTER_ON=kind:k[;kind:k...]: the mouse taken as on that thing (person,
+        // item, box, door, furn, building: its index; ko:0 the one KENSHI_KO knocked out, sel:0
+        // the first selected), a thing each KENSHI_POINTER_STRIDE frames
+        // (30) in turn
+        let on = std::env::var("KENSHI_POINTER_ON").ok().and_then(|v| {
+            let list: Vec<&str> = v.split(';').collect();
+            let stride = std::env::var("KENSHI_POINTER_STRIDE").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30).max(1);
+            let step = (*frames / stride) as usize % list.len();
+            let (kind, k) = list[step].split_once(':')?;
+            // "mode:<pointer>": the thing in view nearest the window's middle whose pointer
+            // that is (by the dump's reckoning; the pointer shown is then hover's own)
+            if kind == "mode" {
+                let want = cursor::MODES.iter().find(|(_, n)| *n == k.trim())?.0;
+                let size = cam.logical_viewport_size()?;
+                let mid = size * 0.5;
+                let seen = pointer_targets(&game, want).into_iter().filter_map(|(w, who, what)| {
+                    let q = match who {
+                        Some(e) => on_screen(cam, at, &game, e),
+                        None => cam.world_to_viewport(at, w - game.zone.origin).ok(),
+                    }?;
+                    (q.x > 40.0 && q.y > 40.0 && q.x < size.x - 40.0 && q.y < size.y * 0.7).then_some((q, what))
+                });
+                let Some((q, what)) = seen.into_iter().min_by(|a, b| a.0.distance(mid).total_cmp(&b.0.distance(mid))) else {
+                    if *frames % stride == 0 {
+                        eprintln!("pointer: frame {} {}: none in view", *frames, list[step]);
+                    }
+                    return None;
+                };
+                return Some((q, format!("{} ({what})", list[step]), *frames / stride));
+            }
+            let k: usize = k.trim().parse().ok()?;
+            let w: Vec3 = match kind {
+                // the one KENSHI_KO knocked out, the first selected
+                "ko" => return on_screen(cam, at, &game, game.ko_test?).map(|p| (p, list[step].to_string(), *frames / stride)),
+                "sel" => return on_screen(cam, at, &game, *game.selected.first()?).map(|p| (p, list[step].to_string(), *frames / stride)),
+                "person" => return (k < sim.folk.len()).then(|| on_screen(cam, at, &game, k)).flatten().map(|p| (p, list[step].to_string(), *frames / stride)),
+                "item" => Vec3::from(sim.ground.get(k)?.at),
+                "box" => Vec3::from(sim.boxes.get(k)?.at.position) + Vec3::Y * 5.0,
+                "door" => Vec3::from(sim.door_states.get(k)?.door.position) + Vec3::Y * 15.0,
+                "furn" => Vec3::from(sim.furn.get(k)?.position) + Vec3::Y * 5.0,
+                "building" => Vec3::from(sim.buildings.get(k)?.at) + Vec3::Y * 10.0,
+                _ => return None,
+            };
+            let p = cam.world_to_viewport(at, w - game.zone.origin).ok()?;
+            Some((p, list[step].to_string(), *frames / stride))
+        });
+        // logged the first frame of each step it is in view
+        if let Some((p, what, step)) = &on
+            && *step != *last_on
+        {
+            *last_on = *step;
+            eprintln!("pointer: frame {} on {what} at {p:.0}", *frames);
+        }
+        let test = test.or(on.map(|o| o.0));
+        let Some(cursor) = test.or_else(|| win.cursor_position()) else { return cursor::ARROW };
+        let shown = |p: Vec3| {
+            let w = (p + game.zone.origin).to_array();
+            !building_at(&views, w).is_some_and(|(b, f)| open.open.contains(&b) && f > open.floor)
+        };
+        let down = |players| pick(cam, at, &game, cursor, players).filter(|&e| sim.folk[e].down && sim.folk[e].carried_by.is_none());
+        // (the player's own too: F045582's "med" for a hurt one of theirs)
+        let up = |players| pick(cam, at, &game, cursor, players).filter(|&e| !sim.folk[e].down);
+        let someone = up(false).or_else(|| up(true)).or_else(|| down(false)).or_else(|| down(true));
+        if let Some(e) = someone {
+            return character_pointer(&game, e);
+        }
+        if let Some(id) = ground_items::under_cursor(cam, at, &game, cursor) {
+            return item_pointer(&game, id);
+        }
+        if let Some(f) = pick_furniture(cam, at, &game, cursor, true) {
+            return furniture_pointer(&game, f);
+        }
+        let Some(q) = ground_at_shown(cam, at, &game, cursor, &shown) else { return cursor::ARROW };
+        let w = q + game.zone.origin;
+        if let Some(id) = ground_items::under(&game, q) {
+            return item_pointer(&game, id);
+        }
+        if let Some(owner) = sim.box_near([w.x, w.y, w.z], 15.0) {
+            return box_pointer(&game, owner - kenshi_game::loot::BOX_OWNER);
+        }
+        if let Some(d) = sim.door_near([w.x, w.y, w.z], 60.0) {
+            let s = &sim.door_states[d];
+            return cursor::door_mode(s.broken, s.player_building.is_some(), s.locked);
+        }
+        if let Some(b) = sim.building_at([w.x, w.y, w.z]) {
+            return building_pointer(&game, b);
+        }
+        // F045591: ground with no navmesh face a ray 500 m up and down meets (F032171 /
+        // F032169) "invalidmove", unless the mouse's ray met an object first (a building's
+        // parts; not the map features' or foliage's solids, which are no objects)
+        let object = cam.viewport_to_world(at, cursor).ok().is_some_and(|r| {
+            let len = (q - r.origin).length() - 1.0;
+            let groups = !((1u32 << kenshi_render::zone::FEATURE_GROUP) | (1u32 << kenshi_render::zone::FOLIAGE_GROUP));
+            game.statics.raycast_groups(r.origin, *r.direction, len, groups).is_some()
+        });
+        if !object && sim.nav.vertical_face((w * 0.1).to_array(), 500.0).is_none() {
+            return cursor::INVALID_MOVE;
+        }
+        cursor::ARROW
+    })();
+    // F044307: the interface's update (F042134) after the player interface's: the map's drag
+    // (F035148) puts up its "hand" over whatever F045597 set
+    let mode = if research.map_dragging() { cursor::HAND } else { mode };
+    let testing = std::env::var("KENSHI_POINTER_AT").is_ok() || std::env::var("KENSHI_POINTER_ON").is_ok();
+    if ptr.hidden != game.mouse_turning && testing {
+        eprintln!("pointer: frame {} hidden {} (\"invisible\" while the camera turns)", *frames, game.mouse_turning);
+    }
+    ptr.hidden = game.mouse_turning;
+    if ptr.mode != mode {
+        if testing {
+            eprintln!("pointer: frame {} mode {mode} ({})", *frames, cursor::MODES.iter().find(|(m, _)| *m == mode).map_or("?", |(_, n)| *n));
+        }
+        ptr.mode = mode;
+    }
+}
+
+/// The player's selected character nearest `w` (world units; F045532), none with none selected.
+fn nearest_selected(game: &Game, w: [f32; 3]) -> Option<usize> {
+    let d = |i: usize| {
+        let q = game.sim.folk[i].mover.position_units();
+        (q[0] - w[0]).powi(2) + (q[1] - w[1]).powi(2) + (q[2] - w[2]).powi(2)
+    };
+    game.selected.iter().copied().min_by(|&a, &b| d(a).total_cmp(&d(b)))
+}
+
+/// (testing) The things whose pointer is `want` (world place, the person if one, what it is),
+/// as `hover`'s KENSHI_POINTER_ON "mode:" steps look for them.
+fn pointer_targets(game: &Game, want: u8) -> Vec<(Vec3, Option<usize>, String)> {
+    let sim = &game.sim;
+    let mut out = Vec::new();
+    for p in &sim.folk {
+        if character_pointer(game, p.id) == want {
+            out.push((Vec3::from(p.mover.position_units()), Some(p.id), format!("person {} {:?}", p.id, sim.display_name(p.id))));
+        }
+    }
+    for g in &sim.ground {
+        if item_pointer(game, g.id) == want {
+            out.push((Vec3::from(g.at), None, format!("item {}", g.item.name)));
+        }
+    }
+    for (f, t) in sim.furn.iter().enumerate() {
+        if t.function != 16 && furniture_pointer(game, f) == want {
+            out.push((Vec3::from(t.position) + Vec3::Y * 8.0, None, format!("furniture {f} {}", t.name)));
+        }
+    }
+    for b in 0..sim.boxes.len() {
+        if box_pointer(game, b) == want {
+            out.push((Vec3::from(sim.boxes[b].at.position) + Vec3::Y * 5.0, None, format!("container {b} {}", sim.boxes[b].at.name)));
+        }
+    }
+    for (d, st) in sim.door_states.iter().enumerate() {
+        if cursor::door_mode(st.broken, st.player_building.is_some(), st.locked) == want {
+            out.push((Vec3::from(st.door.position) + Vec3::Y * 2.0, None, format!("door {d}")));
+        }
+    }
+    for b in 0..sim.buildings.len() {
+        if building_pointer(game, b) == want {
+            out.push((Vec3::from(sim.buildings[b].at) + Vec3::Y * 10.0, None, format!("building {b} {}", sim.buildings[b].record)));
+        }
+    }
+    out
+}
+
+/// (testing) With KENSHI_POINTER_ON, at the start of each "mode:" step whose pointer nothing in
+/// view has, the camera's focus moves to the nearest thing that has it (no longer following).
+fn pointer_test_focus(mut game: ResMut<Game>, mut rig: ResMut<camera::CameraRig>, cams: Query<(&Camera, &GlobalTransform), MainCam>, mut frames: Local<u32>) {
+    *frames += 1;
+    let Ok(v) = std::env::var("KENSHI_POINTER_ON") else { return };
+    let list: Vec<&str> = v.split(';').collect();
+    let stride = std::env::var("KENSHI_POINTER_STRIDE").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30).max(1);
+    // half a second before hover's step starts, so the view has moved by then
+    let f = *frames + 30;
+    if f % stride != 0 {
+        return;
+    }
+    let Some(("mode", k)) = list[(f / stride) as usize % list.len()].split_once(':') else { return };
+    let Some(want) = cursor::MODES.iter().find(|(_, n)| *n == k.trim()).map(|m| m.0) else { return };
+    let Ok((cam, at)) = cams.single() else { return };
+    let Some(size) = cam.logical_viewport_size() else { return };
+    let targets = pointer_targets(&game, want);
+    if targets.is_empty() {
+        eprintln!("pointer: nothing has {k}");
+    }
+    let in_view = targets.iter().any(|(w, _, _)| {
+        cam.world_to_viewport(at, *w - game.zone.origin).is_ok_and(|q| q.x > 40.0 && q.y > 40.0 && q.x < size.x - 40.0 && q.y < size.y * 0.7)
+    });
+    let focus = game.focus + game.zone.origin;
+    if !in_view && let Some((w, _, what)) = targets.into_iter().min_by(|a, b| a.0.distance(focus).total_cmp(&b.0.distance(focus))) {
+        let me = game.selected.first().map(|&i| Vec3::from(game.sim.folk[i].mover.position_units()));
+        eprintln!("pointer: focus moves to {what}, {:.0} from the selection", me.map_or(-1.0, |m| m.distance(w)));
+        let o = game.zone.origin;
+        game.focus = w - o;
+        rig.follow = None;
+    }
+}
+
+/// The pointer over person `e` (F045582, `cursor::character_mode`), as `hover` reads it.
+fn character_pointer(game: &Game, e: usize) -> u8 {
+    let sim = &game.sim;
+    let p = &sim.folk[e];
+    let Some(sel) = nearest_selected(game, p.mover.position_units()) else { return cursor::ARROW };
+    let (fc, fs) = (&sim.arena.f[e], &sim.arena.f[sel]);
+    let aid = fc.medical.aid_need(false);
+    let in_combat = |i: usize| sim.arena.f[i].active || sim.arena.f[i].combat.target.is_some();
+    let facts = cursor::CharFacts {
+        carried_by_other: p.carried_by.is_some_and(|k| !sim.folk[k].player),
+        hostile: !p.player
+            && (sim.relations.get(kenshi_game::sim::PLAYER_FACTION).is_some_and(|r| r.is_enemy(p.faction.as_deref()))
+                || kenshi_combat::arena::hostile(fc, fs)
+                || fc.combat.target.is_some_and(|t| sim.folk.get(t).is_some_and(|q| q.player))),
+        down: p.down || p.dead,
+        dead: p.dead,
+        player: p.player,
+        carried: p.carried_by.is_some(),
+        is_sel: e == sel,
+        sneaking: sim.folk[sel].sneaking && !in_combat(sel),
+        animal: p.race.is_some(),
+        in_combat: in_combat(e),
+        vip: sim.npc_class(e) == 5,
+        // F040894 for the nearest selected; F040896 that and a slave (F039148 1)
+        can_talk: sim.would_talk(e, sel),
+        talk_ready: p.slave.as_ref().is_some_and(|s| s.state == kenshi_game::slavery::IS_SLAVE) && sim.would_talk(e, sel),
+        special_talk: sim.has_interrupt(e),
+        place: if p.prison.as_ref().is_some_and(|pr| !pr.out) {
+            2
+        } else if p.bed.is_some() {
+            1
+        } else {
+            0
+        },
+        sel_hostile: kenshi_combat::arena::hostile(fs, fc),
+        ally: sim.counts_ally(e, sel),
+        aid: (aid.flesh, aid.robotic),
+        npc_class: sim.npc_class(e),
+    };
+    cursor::character_mode(&facts)
+}
+
+/// The pointer over ground item `id` (F045583): "steal" for one owned by a faction not the
+/// player's.
+fn item_pointer(game: &Game, id: u64) -> u8 {
+    let others = game.sim.ground.iter().find(|g| g.id == id).is_some_and(|g| g.item.owner.as_deref().is_some_and(|f| f != kenshi_game::sim::PLAYER_FACTION));
+    cursor::item_mode(others)
+}
+
+/// The pointer over town furniture `f` (training equipment, a bed, a cage: UseableStuff,
+/// F045584 -> F037673): with someone in it not the player's none; an empty cage the selected
+/// one carries someone to "use".
+fn furniture_pointer(game: &Game, f: usize) -> u8 {
+    let sim = &game.sim;
+    let k = &sim.furn[f];
+    let occupant = sim.folk.iter().find(|p| p.bed == Some(f) || p.prison.as_ref().is_some_and(|pr| pr.cage == f && !pr.out));
+    if occupant.is_some_and(|p| !p.player) {
+        return cursor::ARROW;
+    }
+    if occupant.is_none() && k.function == kenshi_world::furniture::BF_CAGE && nearest_selected(game, k.position).is_some_and(|s| sim.folk[s].carrying.is_some()) {
+        return cursor::USE;
+    }
+    // its own pointer (vtable 0x410) by its class, as the player's buildings'
+    use kenshi_game::base::BuildingClass as C;
+    match sim.data.get(&k.record).map(|r| C::of(&sim.data, r)) {
+        Some(c) if c.is_production() || matches!(c, C::Furnace | C::Crafting) => cursor::production_mode(k.function),
+        Some(C::Function15) => cursor::LIGHT,
+        // a container (the same building with an inventory: the town's barrels, crates) as one
+        _ => match container_of(sim, f) {
+            Some(b) => box_pointer(game, b),
+            None => cursor::useable_mode(k.function, false, false, occupant.is_some()),
+        },
+    }
+}
+
+/// The container that is town furniture `f` (the same building record and placement, within a
+/// unit of it), if it has one: one building in Kenshi, held twice here (`Sim::furn`, `Sim::boxes`).
+fn container_of(sim: &kenshi_game::sim::Sim, f: usize) -> Option<usize> {
+    let k = &sim.furn[f];
+    sim.boxes.iter().position(|b| {
+        b.at.record == k.record && b.at.placement == k.placement && Vec3::from(b.at.position).distance(Vec3::from(k.position)) < 1.0
+    })
+}
+
+/// A BUILDING record's functionality's "function" (BuildingFunction), 0 with none.
+fn building_function(sim: &kenshi_game::sim::Sim, record: &str) -> i32 {
+    sim.data.get(record).and_then(kenshi_game::production::functionality).and_then(|f| sim.data.get(f)).and_then(|f| f.ints.get("function").copied()).unwrap_or(0)
+}
+
+/// The pointer over town container `k` (F037673 with an inventory): the player's "use", else
+/// "scavenge".
+fn box_pointer(game: &Game, k: usize) -> u8 {
+    let sim = &game.sim;
+    let players = sim.box_faction(k).as_deref() == Some(kenshi_game::sim::PLAYER_FACTION);
+    cursor::useable_mode(building_function(sim, &sim.boxes[k].at.record), players, true, false)
+}
+
+/// The pointer over the player's building `b` (F045584): not yet built "build", else its own
+/// (vtable 0x410) by its class.
+fn building_pointer(game: &Game, b: usize) -> u8 {
+    let sim = &game.sim;
+    let pb = &sim.buildings[b];
+    if !pb.done {
+        return cursor::BUILD;
+    }
+    let Some(r) = sim.data.get(&pb.record) else { return cursor::ARROW };
+    let function = building_function(sim, &pb.record);
+    use kenshi_game::base::BuildingClass as C;
+    match C::of(&sim.data, r) {
+        c if c.is_production() || matches!(c, C::Furnace | C::Crafting) => cursor::production_mode(function),
+        C::Function15 => cursor::LIGHT,
+        C::Plain => match function {
+            // a door of the player's (DoorStuff, F037679); a wall or gate none
+            22 => cursor::door_mode(false, true, false),
+            20 | 21 => cursor::ARROW,
+            _ => cursor::useable_mode(function, true, false, false),
+        },
+        _ => cursor::useable_mode(function, true, false, false),
+    }
+}
+
 /// The town furniture with orders under the cursor (training equipment, beds, cages): its middle
 /// (8 units up) within 30 pixels of it on screen, the nearest to the camera of those.
 fn pick_training(cam: &Camera, at: &GlobalTransform, game: &Game, cursor: Vec2) -> Option<usize> {
+    pick_furniture(cam, at, game, cursor, false)
+}
+
+/// As `pick_training`; with `any` every piece of town furniture but tables (BF_TABLE 16: no
+/// pointer of their own), for the pointer (F045584 asks any building under the mouse:
+/// mines, turrets, machines, stools).
+fn pick_furniture(cam: &Camera, at: &GlobalTransform, game: &Game, cursor: Vec2, any: bool) -> Option<usize> {
     let eye = at.translation();
     (0..game.sim.furn.len())
-        .filter(|&k| matches!(game.sim.furn[k].function, kenshi_game::production::FUNCTION_TRAINING | kenshi_game::sim::BF_BED | kenshi_world::furniture::BF_CAGE))
+        .filter(|&k| {
+            let f = game.sim.furn[k].function;
+            if any { f != 16 } else { matches!(f, kenshi_game::production::FUNCTION_TRAINING | kenshi_game::sim::BF_BED | kenshi_world::furniture::BF_CAGE) }
+        })
         .filter_map(|k| {
             let p = Vec3::from(game.sim.furn[k].position) - game.zone.origin + Vec3::Y * 8.0;
             let d = p.distance(eye);
@@ -2223,68 +2783,20 @@ fn rebuild_statics(game: &mut Game) {
         let t = std::time::Instant::now();
         let (n, freed) = kenshi_game::furniture_cut::cut_furniture(&mut game.sim, &res, &root, &mut next, only_cages);
         if std::env::var("KENSHI_NAV_DEBUG").is_ok() {
-            eprintln!("navcut: furniture {n}, {freed} left uncut, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("navcut: furniture {n}, {freed} held by the tiles, {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }
 
-/// The player's buildings cut out of the navmesh (as the zones' are, `rebuild_statics`): each
-/// built wall, gate and obstacle (a building that "links together", or "path mode" 1 / 2) by its
-/// physics silhouette, its parts' collision ("xml collision") footprints turned with it
-/// (`zone::building_footprints`; a part without one by its mesh's bounds); a gate's door is not
-/// among its parts, so its doorway is left for the door (whose barrier shuts it,
-/// kenshi_game::doors). Cut again whenever the buildings change. A building with a navmesh of
-/// its own ("path mode" 3, a house) is not cut: its inside is not walkable without its interior
-/// navmesh, which the game makes and this does not.
-fn cut_player_buildings(mut game: ResMut<Game>, mut was: Local<(Vec<(String, [i32; 3], i32, bool)>, usize)>, mut prints: Local<HashMap<String, Vec<Vec<Vec3>>>>) {
+/// The player's buildings cut out of the navmesh (kenshi_game::player_cut), again whenever
+/// they change.
+fn cut_player_buildings(mut game: ResMut<Game>, mut st: Local<kenshi_game::player_cut::PlayerCut>) {
     // a game loaded in the program: its own buildings
     if game.is_added() {
-        *was = Default::default();
+        *st = Default::default();
     }
-    let now: Vec<(String, [i32; 3], i32, bool)> = game
-        .sim
-        .buildings
-        .iter()
-        .map(|b| (b.record.clone(), b.at.map(|v| v as i32), (b.yaw * 1000.0) as i32, b.done))
-        .collect();
-    if now == was.0 && !game.sim.buildings_changed {
-        return;
-    }
-    game.sim.buildings_changed = false;
-    for k in 0..was.1 {
-        game.sim.nav.remove_cutters((-2, k as i64));
-    }
-    was.0 = now;
-    let m = kenshi_world::navmesh::METRES;
-    let mut n = 0;
-    for b in 0..game.sim.buildings.len() {
-        let pb = game.sim.buildings[b].clone();
-        let Some(rec) = game.sim.data.get(&pb.record).cloned() else { continue };
-        let links = rec.bools.get("links together").copied().unwrap_or(false);
-        let mode = rec.ints.get("path mode").copied().unwrap_or(2);
-        if !pb.done || !(links || mode == 1 || mode == 2) {
-            continue;
-        }
-        let footprints = prints
-            .entry(pb.record.clone())
-            .or_insert_with(|| kenshi_render::zone::building_footprints(&game.sim.data, &game.res, &game.root, &rec))
-            .clone();
-        let rot = Quat::from_rotation_y(pb.yaw);
-        let at = Vec3::from(pb.at);
-        let mut cutters: Vec<kenshi_world::navcut::Cutter> = footprints
-            .iter()
-            .filter_map(|pts| {
-                let w: Vec<[f32; 3]> = pts.iter().map(|p| ((rot * *p + at) * m).to_array()).collect();
-                kenshi_world::navcut::Cutter::from_points(&w, kenshi_world::navcut::PAD)
-            })
-            .collect();
-        for c in cutters.iter_mut() {
-            c.group = 0;
-        }
-        game.sim.nav.add_cutters((-2, n as i64), cutters);
-        n += 1;
-    }
-    was.1 = n;
+    let game = &mut *game;
+    kenshi_game::player_cut::cut_player_buildings(&mut game.sim, &game.res, &game.root, &mut st);
 }
 
 /// A player building's interior mask entity (kenshi_render::interior_mask).
@@ -2339,11 +2851,18 @@ fn player_masks(
             door_saved: Vec::new(),
             destroyed: false,
             power_on: None,
+            gets_battery: None,
+            battery_charge: None,
             handle: None,
+            mounted: None,
+            parent: None,
         })
         .collect();
+    // the placements' buildings (the finished ones), as `hide_roofs` keys them
+    let index: Vec<usize> = game.sim.buildings.iter().enumerate().filter(|(_, b)| b.done).map(|(k, _)| k).collect();
     for i in kenshi_world::interior::interiors(&game.sim.data, &game.res, &places) {
-        kenshi_render::interior_mask::spawn_mask(&mut commands, &mut meshes, &mask, &i.triangles, PlayerMask);
+        let of = kenshi_render::interior_mask::MaskOf(build_ui::PLAYER_ZONE, index[i.placement]);
+        kenshi_render::interior_mask::spawn_mask(&mut commands, &mut meshes, &mask, &i.triangles, (PlayerMask, of));
     }
 }
 
@@ -2536,7 +3055,7 @@ fn ragdolls(
                     let rig = l.rig.clone();
                     for i in 0..rig.body_count() {
                         let freed = l.bones.iter().any(|&k| rig.body_of_bone(k) == Some(i));
-                        if !freed && let Some((x, q)) = rig.body_pose(i, &world_bones) {
+                        if !freed && let Some((x, q)) = rig.body_pose(i, &world_bones, &locals) {
                             l.doll.pin(i, x, q);
                         }
                     }
@@ -2545,7 +3064,7 @@ fn ragdolls(
                 _ => {
                     let Some(rig) = game.body_outfit.get(p.id).and_then(|&k| game.ragdoll_rigs.get(k)?.clone()) else { continue };
                     let bones = subtrees(&anim.rig.names, &anim.rig.parents, &CARRIED_FREE, &[]);
-                    let doll = rig.start(&world_bones, Vec3::ZERO);
+                    let doll = rig.start(&world_bones, &locals, Vec3::ZERO);
                     commands.entity(e).insert(LimpLimbs { doll, rig, mask: CARRIED_RAGDOLL, bones });
                 }
             }
@@ -2594,7 +3113,7 @@ fn ragdolls(
                 } else {
                     Vec3::ZERO
                 };
-                let doll = rig.start(&world, push);
+                let doll = rig.start(&world, &locals, push);
                 commands.entity(e).insert(Limp { doll, rig, locals, up: None, hand_over: None });
             }
             (true, Some(mut l)) => {
@@ -2712,7 +3231,7 @@ fn ragdolls(
                         let rig = l.rig.clone();
                         for i in 0..rig.body_count() {
                             let freed = l.bones.iter().any(|&k| rig.body_of_bone(k) == Some(i));
-                            if !freed && let Some((x, q)) = rig.body_pose(i, &world_bones) {
+                            if !freed && let Some((x, q)) = rig.body_pose(i, &world_bones, &locals) {
                                 l.doll.pin(i, x, q);
                             }
                         }
@@ -2741,7 +3260,7 @@ fn ragdolls(
                         if std::env::var("KENSHI_LIMP_DEBUG").is_ok() {
                             eprintln!("limp limbs: {} mask {mask:#x}, {} bones: {:?}", p.id, bones.len(), bones.iter().map(|&k| anim.rig.names[k].as_str()).collect::<Vec<_>>());
                         }
-                        let doll = rig.start(&world_bones, Vec3::ZERO);
+                        let doll = rig.start(&world_bones, &locals, Vec3::ZERO);
                         commands.entity(e).insert(LimpLimbs { doll, rig, mask, bones });
                     }
                 }
@@ -2753,6 +3272,14 @@ fn ragdolls(
     for (gid, id, part) in std::mem::take(&mut game.sim.limb_drops) {
         let Some(g) = game.sim.ground.iter().find(|g| g.id == gid) else { continue };
         let record = g.item.record.clone();
+        // F022545: the limb's skin one minus their appearance's "Skin Tone" (the look the game
+        // keeps; the sim has none)
+        let tone = game.looks.get(&id).map(|l| l.skin_tone);
+        if let Some(tone) = tone
+            && let Some(look) = game.sim.ground.iter_mut().find(|g| g.id == gid).and_then(|g| g.item.limb.as_mut())
+        {
+            look.skin = tone.map(|t| 1.0 - t);
+        }
         let template = {
             let file = game.sim.data.get(&record).and_then(|r| r.files.get("physics file").cloned()).filter(|f| !f.is_empty());
             let Some(file) = file else { continue };
@@ -2778,6 +3305,17 @@ fn ragdolls(
         let Some(k) = bone_name.and_then(|n| anim.rig.names.iter().position(|b| *b == n)) else { continue };
         let Some(bone) = anim.joints.get(k).and_then(|&j| globals.get(j).ok()).map(|g| g.affine()) else { continue };
         let (_, turn, at) = bone.to_scale_rotation_translation();
+        // F022545: the limb's scale the size of its slot's bone on them (Bip01 L / R Forearm,
+        // L / R Calf), x and y swapped; their body before the loss (a lost limb's bones are
+        // sized to nothing after it)
+        let slot = (0..4).find(|&s| game.sim.limb_part(id, s) == Some(part));
+        if let Some(s) = slot {
+            let bone = ["Bip01 L Forearm", "Bip01 R Forearm", "Bip01 L Calf", "Bip01 R Calf"][s];
+            let size = body_sizes(&game, id, &anim.rig.names, [false; 4]).and_then(|z| anim.rig.names.iter().position(|n| n == bone).map(|i| z.size[i])).unwrap_or(Vec3::ONE);
+            if let Some(look) = game.sim.ground.iter_mut().find(|g| g.id == gid).and_then(|g| g.item.limb.as_mut()) {
+                look.scale = [size.y, size.x, size.z];
+            }
+        }
         let com = Vec3::from(at) + turn * template.bodies[0].bind;
         let body = kenshi_physics::ragdoll::Ragdoll::new(&[(com, turn)], &[]);
         let inside = game.sim.folk[id].inside.is_some();
@@ -3018,6 +3556,12 @@ fn place_people(
         if let Some(y) = p.float_y {
             pos.y = y - origin.y;
         }
+        // the body lifted by its legs' fit (F038821: the node at y - (+0x2c8 - +0x2cc), the
+        // +0x2cc of F037450: robotic legs' "offset", boots' "boot height"), for one with a
+        // robotic leg or a lost one (else the boots' heights, all 0)
+        if p.race.is_none() && f.medical.parts.iter().any(|q| q.kind == 1 && (q.slot == 1 || q.slot == 2)) {
+            pos.y += looks::leg_fit(sim, p.id).0;
+        }
         let pos = game.stage.filter(|(id, _)| *id == p.id).map_or(pos, |(_, at)| at);
         if std::env::var("KENSHI_GROUND_DEBUG").is_ok() && p.player && p.id == 0 {
             let g = game.ground(pos.x, pos.z);
@@ -3087,8 +3631,6 @@ fn place_people(
             *tr = Transform::from_translation(pos).with_rotation(rot).with_scale(Vec3::splat(size));
             continue;
         }
-        // an animal: its own clips by state ((stand-in) the game's animal animation records,
-        // ANIMATION refs, are not read): asleep when down, attacking while fighting, else by speed
         // an animal's move: its "attack type" technique's clip on its own skeleton, at the
         // arena's clip time
         if p.race.is_some()
@@ -3136,7 +3678,24 @@ fn place_people(
             let v = Vec3::from(p.mover.velocity) * 10.0;
             let side = fwd.x * v.z - fwd.z * v.x;
             let across = f.active && side.abs() > 0.5 && side.abs() > (fwd.x * v.x + fwd.z * v.z).abs();
-            let wanted: Vec<_> = if let Some(t) = alib.turning.as_ref().filter(|_| p.speed < p.mover.radius * 10.0 * half * std::f32::consts::TAU && half > 0.02) {
+            // @fn F031241
+            // @fn F031312
+            //
+            // a task's named animation: Task_EatingCrops (F031241, on its farm) and
+            // Task_EatPrisoner (F031312, an animal's "eating corpses" plans into it) look "eat"
+            // up in the animal's animation class (Character vtable 0x50, its +0x10, by name over
+            // its ANIMAL_ANIMATION records) and play it at 1 x its "speed" (+0x60, F03d771) each
+            // update, over the movement and idle choice
+            let task = p.ai.queue.first().map(|s| s.task);
+            let named = if task == Some(kenshi_game::town_work::EATING_CROPS) {
+                Some("eat")
+            } else {
+                sim.cannibal_task_clip(p.id)
+            };
+            let named = named.and_then(|n| alib.other.iter().chain(&alib.idles).find(|a| a.name == n || a.anim_name == n));
+            let wanted: Vec<_> = if let Some(a) = named {
+                vec![(a, a.play_speed.max(0.01), 1.0)]
+            } else if let Some(t) = alib.turning.as_ref().filter(|_| p.speed < p.mover.radius * 10.0 * half * std::f32::consts::TAU && half > 0.02) {
                 vec![(t, half * t.play_speed, 1.0)]
             } else if let Some(s) = alib.strafes.first().filter(|_| across) {
                 vec![(s, s.play_speed * side, 1.0)]
@@ -3148,7 +3707,7 @@ fn place_people(
             };
             if std::env::var("KENSHI_ANIMAL_DEBUG").is_ok() && game.sim.arena.sh.t as i32 % 3 == 0 {
                 let w: Vec<_> = wanted.iter().map(|(a, r, k)| format!("{} x{r:.2} w{k:.2}", a.anim_name)).collect();
-                eprintln!("animal {} speed {:.1} wanted {w:?}", p.id, p.speed);
+                eprintln!("animal {} speed {:.1} task {task:?} started {} wanted {w:?}", p.id, p.speed, p.started);
             }
             let layers = &mut game.walk_layers[p.id];
             kenshi_combat::arena::set_base(lengths, layers, &wanted);
@@ -3166,25 +3725,10 @@ fn place_people(
             }
         }
         if p.race.is_some() {
-            commands.entity(e).remove::<Blend>();
+            // an animal whose ANIMAL_ANIMATION records give no clip for the moment (an
+            // ANIMAL_CHARACTER with no "animations": none in the base game): F037154 / F037155
+            // find nothing and Kenshi plays nothing new, the body held as last posed
             *tr = Transform::from_translation(pos).with_rotation(rot).with_scale(Vec3::splat(size));
-            let want = if p.down {
-                "sleep"
-            } else if p.speed > 40.0 {
-                "run"
-            } else if p.speed > 3.0 {
-                "walk"
-            } else {
-                "idle1"
-            };
-            if game.playing[p.id] != want {
-                if std::env::var("KENSHI_ANIMAL_DEBUG").is_ok() {
-                    let names: Vec<&str> = anim.library.iter().map(|a| a.name.as_str()).collect();
-                    eprintln!("animal {} wants {want} (found {:?}) of {names:?}", p.id, anim.find(want));
-                }
-                anim.play(want);
-                game.playing[p.id] = want.to_string();
-            }
             continue;
         }
         if f.active {
@@ -3293,6 +3837,13 @@ fn place_people(
             // the weapon in the right hand only while drawn (Character +0x6d8, F039274): a
             // sheathed one walks and idles empty-handed ("walk upper", the idle stances)
             sit.weapon_r = p.weapon_out && f.wielded.category != kenshi_combat::WeaponCategory::SkillUnarmed;
+            // F037133 (the animation class's hands, set by drawWeapon F039274 and cleared by the
+            // sheathe F039232 / F039233 / F039276): the weapon category is the drawn weapon's
+            // (+0x238), else 5 (unarmed). So a sheathed katana runs with "run upper" / "jog
+            // upper" (unarmed-only records), not with no upper clip at all (stiff arms)
+            if !sit.weapon_r {
+                sit.weapon_category = kenshi_combat::WeaponCategory::SkillUnarmed as u32;
+            }
             // the animation class's base layers (F037184): moving (any speed: its test is
             // |+0x180| > 0, 0x141681b38), the movement clips blended by speed, each at its
             // matched rate; standing, the best idle; crossfaded at the blend rate. (Under 5
@@ -3300,7 +3851,13 @@ fn place_people(
             let mut wanted: Vec<_> = if let Some((a, rate)) = activity {
                 vec![(a, rate.unwrap_or(a.play_speed.max(0.01)), 1.0)]
             } else if p.speed > 0.0 {
-                movement(lib, &sit, 1.0, 1.0)
+                // the rate's speed scale (F037372) is the body's +0x188 over its size, which
+                // F037414 sets from the appearance: 3 - size x "Height" x 0.01 - "Leg length" x
+                // 0.01 (1 for a 100/100 body), so long legs stride slower
+                let body = game.body_values.get(&p.id);
+                let v = |k: &str, d: f32| body.and_then(|v| v.get(k)).copied().unwrap_or(d);
+                let scale = 3.0 - v("Height", 100.0) * 0.01 - v("Leg length", 100.0) * 0.01;
+                movement(lib, &sit, 1.0, 1.0).into_iter().map(|(a, r, w)| (a, r * scale, w)).collect()
             } else {
                 // (assumption) sneaking, the stealth-only idle ("crouch idle") wins its tie with
                 // the any-stealth idles: Kenshi's record order, which breaks ties (F037213), is
@@ -3319,19 +3876,9 @@ fn place_people(
                 // F021063: one with no body file of its own (the world's people) has its idle
                 // stance by its personality: brave (PersonalityTags 9) "idle_stand_guard",
                 // fearful (10) "idle_stand_timid", else "idle_stand_normal" (F021090's default;
-                // the random pick F021063 makes first is overwritten)
-                let stance = p
-                    .character
-                    .as_deref()
-                    .and_then(|c| kenshi_game::body_file::body_of(&game.root, &sim.data, c))
-                    .and_then(|b| b.idle_stance.clone())
-                    .or_else(|| {
-                        Some(match p.personality {
-                            9 => "idle_stand_guard",
-                            10 => "idle_stand_timid",
-                            _ => "idle_stand_normal",
-                        }.to_string())
-                    })
+                // the random pick F021063 makes first is overwritten); one made in the
+                // character editor has the stance chosen there (F039450, its look's "idle stance")
+                let stance = Some(idle_stance(&game, p))
                     .and_then(|n| lib.idles.iter().chain(&lib.other).find(|a| a.anim_name == n || a.name == n))
                     .filter(|a| (a.combat_mode == 2 || a.combat_mode == sit.combat_mode) && (a.stealth_mode == 2 || a.stealth_mode == sit.stealth_mode))
                     .filter(|a| !kenshi_anim::select::candidates(std::slice::from_ref(*a), &sit, 1.0, true).is_empty());
@@ -3656,7 +4203,11 @@ fn cage_clip(game: &Game, p: &kenshi_game::sim::Person) -> (&'static str, f32) {
 /// - bashing a door or a gate, dismantling: "stonemine" (Task_BashDoor F031240,
 ///   Task_Dismantle F031298);
 /// - picking an item up: "pickup" (Task_Pickup, F031214);
-/// - stripping weapons, restraining, processing a new slave: "medic" (`Sim::law_task_clip`).
+/// - stripping weapons, restraining, processing a new slave: "medic" (`Sim::law_task_clip`);
+/// - killing a prisoner: "chop down static" (Task_KillPrisoner F031310); eating one: "eat"
+///   (Task_EatPrisoner F031312); worshipping: "bowing" (Task_WorshipTarget F031242)
+///   (`Sim::cannibal_task_clip`); eating crops: "eat" (Task_EatingCrops F031241).
+///   (assumption) At the record's "play speed".
 /// (assumption) First aid's clip is the crouched work pose of the building and looting tasks.
 ///
 /// With it the rate to play it at when Kenshi gives one, else the record's "play speed": the
@@ -3681,6 +4232,9 @@ fn activity_anim(game: &Game, p: &kenshi_game::sim::Person) -> Option<(String, O
     }
     if let Some(cage) = p.prison.as_ref().filter(|c| !c.out).map(|c| c.cage) {
         let (key, rate) = cage_clip(game, p);
+        // the cage's building (F029399) keeps each key's first reference only
+        // (F021902(record, key, 0)): the "Cage" functionality lists "stand 1" then "sitting
+        // idle", so a caged one stands; the second is never played
         let named = |key: &str| -> Option<String> {
             let rec = data.get(&game.sim.furn.get(cage)?.record)?;
             let func = data.get(kenshi_game::production::functionality(rec)?)?;
@@ -3695,6 +4249,14 @@ fn activity_anim(game: &Game, p: &kenshi_game::sim::Person) -> Option<(String, O
     // stripping weapons, restraining, processing a new slave: "medic" (kenshi_game::law)
     if let Some(c) = game.sim.law_task_clip(p.id) {
         return Some((c.into(), Some(1.0)));
+    }
+    // killing a prisoner, eating one, worshipping: `Sim::cannibal_task_clip`
+    if let Some(c) = game.sim.cannibal_task_clip(p.id) {
+        return Some((c.into(), None));
+    }
+    // eating crops (Task_EatingCrops F031241): "eat", as the animals' branch
+    if p.ai.queue.first().is_some_and(|s| s.task == kenshi_game::town_work::EATING_CROPS) {
+        return Some(("eat".into(), None));
     }
     if let Some(f) = p.operating {
         return Some((furniture(f, false).unwrap_or_else(|| "stonemine".into()), None));
@@ -3747,10 +4309,6 @@ fn activity_overlay(game: &Game, p: &kenshi_game::sim::Person) -> Option<&'stati
 
 /// The overlay: clock, speed and the selection's state.
 /// Whether the cursor is on a UI button (clicks there are the UI's, not the world's).
-fn on_ui(ui: &Query<&Interaction>) -> bool {
-    ui.iter().any(|i| *i != Interaction::None)
-}
-
 /// Ctrl+F3: the debug text (time, speed, people, keys) shown or hidden; hidden at first. (F3 is
 /// controls.cfg's "speed_2".)
 fn debug_text(keys: Res<ButtonInput<KeyCode>>, game: Res<Game>, mut nodes: Query<&mut Node>, mut shown: Local<bool>, mut set: Local<bool>) {
@@ -4267,6 +4825,10 @@ fn testing(
             && let Some(v) = game.ko_test
         {
             game.sim.knock_out(v);
+            // KENSHI_KO=dead: killed (a corpse for the eaters, as cannibal_trip's CANNIBAL_BODY)
+            if std::env::var("KENSHI_KO").is_ok_and(|k| k == "dead") {
+                game.sim.folk[v].dead = true;
+            }
             // KENSHI_KO=pile: the next nearest townsperson dropped onto them from 1.5 m up
             if std::env::var("KENSHI_KO").is_ok_and(|k| k == "pile") {
                 let at = Vec3::from(game.sim.folk[v].mover.position_units());
@@ -4334,6 +4896,124 @@ fn testing(
     {
         game.focus = Vec3::from(c.mover.position_units()) - game.zone.origin;
     }
+    // (testing) KENSHI_WATCH_USE=<bed|seat|machine>,<k>: the camera kept on the k-th person
+    // (by id) lying in a bed, sitting on a chair or working another machine, and that person
+    // selected (so its building's roof comes off); printed every 300 frames
+    if let Ok(v) = std::env::var("KENSHI_WATCH_USE") {
+        let mut a = v.split(',');
+        let kind = a.next().unwrap_or("bed").to_string();
+        let k: usize = a.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        // (testing) KENSHI_SLEEP=<frame>: at that frame the first player character is given the
+        // Sleep order (0x102, `order_sleep`) for the free bed nearest it (one in a building the
+        // player owns, KENSHI_BUY, first: a town's others are rented)
+        if let Ok(w) = std::env::var("KENSHI_SLEEP")
+            && w.parse::<u32>().ok() == Some(*frames)
+            && let Some(me) = game.sim.folk.iter().find(|p| p.player && !p.dead).map(|p| p.id)
+        {
+            let at = game.sim.folk[me].mover.position_units();
+            let d = |f: usize| (game.sim.furn[f].position[0] - at[0]).hypot(game.sim.furn[f].position[2] - at[2]);
+            let owned = |f: usize| game.sim.placed.get(game.sim.furn[f].placement).is_some_and(|p| game.sim.bought.contains(&kenshi_game::buy_building::key_of(p)));
+            let beds: Vec<usize> = (0..game.sim.furn.len()).filter(|&f| game.sim.furn[f].function == kenshi_game::sim::BF_BED && game.sim.bed_free(f)).collect();
+            let mine: Vec<usize> = beds.iter().copied().filter(|&f| owned(f)).collect();
+            if let Some(bed) = (if mine.is_empty() { beds } else { mine }).into_iter().min_by(|&x, &y| d(x).total_cmp(&d(y))) {
+                eprintln!("watch: frame {} {me} ordered to sleep in bed {bed} ({:.0} away, centre {:?})", *frames, d(bed), game.sim.furn[bed].position);
+                // (and the money to rent it, a town's: crate::bed_rental)
+                game.sim.money = game.sim.money.max(1000);
+                game.sim.order_sleep(&[me], bed);
+            }
+        }
+        let users: Vec<(usize, usize)> = game
+            .sim
+            .folk
+            .iter()
+            .filter_map(|p| {
+                let f = p.bed.or(p.operating)?;
+                let chair = matches!(game.sim.furn[f].function, kenshi_world::furniture::BF_CHAIR | kenshi_world::furniture::BF_THRONE);
+                let ok = match kind.as_str() {
+                    "bed" => p.bed.is_some(),
+                    "seat" => p.bed.is_none() && chair,
+                    _ => p.bed.is_none() && !chair && !game.sim.furn[f].name.contains("Mounted"),
+                };
+                ok.then_some((p.id, f))
+            })
+            .collect();
+        // the person kept once picked, after it leaves the bed too
+        static PICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let kept = PICKED.load(std::sync::atomic::Ordering::Relaxed);
+        if kept == usize::MAX
+            && let Some(&(u, _)) = users.get(k)
+        {
+            PICKED.store(u, std::sync::atomic::Ordering::Relaxed);
+        }
+        let kept = PICKED.load(std::sync::atomic::Ordering::Relaxed);
+        // (testing) KENSHI_WAKE_AT=<frame>: at that frame the watched sleeper is given a move
+        // order to where it lies (another order ends a Sleep order's stay, `bed_tick`)
+        if let Ok(w) = std::env::var("KENSHI_WAKE_AT")
+            && w.parse::<u32>().ok() == Some(*frames)
+            && game.sim.folk.get(kept).is_some_and(|p| p.bed.is_some())
+        {
+            let at = game.sim.folk[kept].mover.position_units();
+            game.sim.order_move(&[kept], at);
+            eprintln!("watch: frame {} wakes {kept} at {:?}", *frames, at);
+        }
+        if kept != usize::MAX && game.sim.folk[kept].bed.is_none() {
+            let at = game.sim.folk[kept].mover.position_units();
+            game.focus = Vec3::from(at) - game.zone.origin;
+            game.selected = vec![kept];
+            if (*frames).is_multiple_of(30) {
+                eprintln!("watch: frame {} user {kept} up at {:?}, queue {:?}", *frames, at.map(|x| x.round()), game.sim.folk[kept].ai.queue.iter().map(|s| s.task).collect::<Vec<_>>());
+            }
+        } else if let Some(&(u, f)) = users.iter().find(|x| x.0 == kept) {
+            let at = game.sim.folk[u].mover.position_units();
+            game.focus = Vec3::from(at) - game.zone.origin;
+            game.selected = vec![u];
+            if (*frames).is_multiple_of(300) {
+                let fp = game.sim.furn[f].position;
+                let near = game.sim.use_nodes[f].iter().map(|n| (n[0] - at[0]).hypot(n[2] - at[2])).reduce(f32::min).unwrap_or(f32::NAN);
+                eprintln!("watch: frame {} {kind} user {u} on {f} {} at {:?}: {:.1} from it, {near:.1} from its nearest use node ({} nodes)", *frames, game.sim.furn[f].name, at.map(|x| x.round()), (fp[0] - at[0]).hypot(fp[2] - at[2]), game.sim.use_nodes[f].len());
+            }
+        }
+    }
+    // (testing) KENSHI_WATCH=<x>,<z> (units): the camera kept on the NPC nearest that point (picked
+    // at frame 2, and selected), its place, facing, speed, plan and path printed every 10 frames
+    if let Ok(v) = std::env::var("KENSHI_WATCH") {
+        static WATCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let a: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        if *frames == 2
+            && let [x, z] = a[..]
+            && let Some(w) = game.sim.folk.iter().filter(|p| !p.player && !p.away).min_by(|p, q| {
+                let l = |p: &kenshi_game::sim::Person| (p.mover.position_units()[0] - x).hypot(p.mover.position_units()[2] - z);
+                l(p).total_cmp(&l(q))
+            })
+        {
+            WATCHED.store(w.id, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("watch: person {} ({})", w.id, game.sim.display_name(w.id));
+        }
+        let w = WATCHED.load(std::sync::atomic::Ordering::Relaxed);
+        if w < game.sim.folk.len() {
+            game.focus = Vec3::from(game.sim.folk[w].mover.position_units()) - game.zone.origin;
+            // (selected, so the camera may stay on it: F041474 keeps it within 2250 of the selection)
+            game.selected = vec![w];
+            if (*frames).is_multiple_of(10) {
+                let p = &game.sim.folk[w];
+                eprintln!(
+                    "watch: f{} t {:.2} at {:?} in view {} facing {:?} speed {:.1} vel {:?} queue {:?} face {} pending {} failed {} follow {}",
+                    *frames,
+                    game.sim.t,
+                    p.mover.position_units().map(|v| (v * 10.0).round() / 10.0),
+                    game.sim.screen_view().point_in_view(p.mover.position_units()),
+                    p.facing.map(|v| (v * 1000.0).round() / 1000.0),
+                    p.speed,
+                    p.mover.velocity.map(|v| (v * 100.0).round() / 100.0),
+                    p.ai.queue.iter().map(|s| s.task).collect::<Vec<_>>(),
+                    p.pathing.face.is_some(),
+                    p.pathing.pending,
+                    p.pathing.failed,
+                    p.pathing.follow.is_some()
+                );
+            }
+        }
+    }
     // (testing) KENSHI_SELECT=<person>: that person selected instead of the squad
     if *frames == 30
         && let Some(id) = std::env::var("KENSHI_SELECT").ok().and_then(|v| v.parse::<usize>().ok())
@@ -4376,6 +5056,35 @@ fn testing(
         if (*frames - at).is_multiple_of(60) {
             eprintln!("upstairs: f{} at {here:?}", *frames);
         }
+        // (testing) KENSHI_STAIR_DEBUG: each 5 frames the body's height against the navmesh
+        // face's and the first floor / stair / furniture solid under it (F040642's ray, from 20
+        // units over the feet)
+        // (KENSHI_STAIR_DEBUG=<n>: every n frames instead)
+        let every = std::env::var("KENSHI_STAIR_DEBUG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(5).max(1);
+        if std::env::var("KENSHI_STAIR_DEBUG").is_ok() && (*frames - at).is_multiple_of(every) {
+            let at_u = game.sim.folk[me].mover.position_units();
+            let terrain = game.sim.terrain.height_at(at_u[0], at_u[2]).ok();
+            let p = &game.sim.folk[me];
+            let face = p.pathing.face.map(|f| game.sim.nav.height_on(f, p.mover.position) * 10.0);
+            let groups = if p.inside.is_some() { 0x7f_9e00 } else { 0x7_de04 };
+            let hit = kenshi_combat::arena::wall_hit_group(&game.sim.arena.obstacles, [at_u[0], at_u[1] + 20.0, at_u[2]], [0.0, -1.0, 0.0], 100_000.0, groups);
+            // (and the first solid of any group from 30 m over the feet)
+            let any = kenshi_combat::arena::wall_hit_group(&game.sim.arena.obstacles, [at_u[0], at_u[1] + 300.0, at_u[2]], [0.0, -1.0, 0.0], 100_000.0, u32::MAX);
+            eprintln!(
+                "stair f{} at ({:.1},{:.1},{:.1}) terrain {:?} inside {:?} face {:?} body-face {:?} ray {:?} body-ray {:?} any {:?}",
+                *frames,
+                at_u[0],
+                at_u[1],
+                at_u[2],
+                terrain.map(|v| (v * 10.0).round() / 10.0),
+                p.inside,
+                face.map(|v| (v * 10.0).round() / 10.0),
+                face.map(|v| ((at_u[1] - v) * 10.0).round() / 10.0),
+                hit.map(|(t, g)| (((at_u[1] + 20.0 - t) * 10.0).round() / 10.0, g)),
+                hit.map(|(t, _)| ((t - 20.0) * 10.0).round() / 10.0),
+                any.map(|(t, g)| (((at_u[1] + 300.0 - t) * 10.0).round() / 10.0, g))
+            );
+        }
     }
     // (testing) KENSHI_DROP=<frame>: the selection's first carried (not worn) item put down
     if std::env::var("KENSHI_DROP").ok().and_then(|v| v.parse::<u32>().ok()) == Some(*frames)
@@ -4389,6 +5098,23 @@ fn testing(
             eprintln!("drop: {} put down", item.name);
             game.sim.drop_item(me, item);
             eprintln!("drop: {} items on the ground", game.sim.ground.len());
+        }
+    }
+    // (testing) KENSHI_DROP_DRAWN=<frame>: the selection's first drawn weapon put down from the
+    // hand (as dragged out of its slot onto the ground: bare, F043880)
+    if std::env::var("KENSHI_DROP_DRAWN").ok().and_then(|v| v.parse::<u32>().ok()) == Some(*frames) {
+        let me = game.selected.iter().copied().find(|&i| game.sim.hand_section(i).is_some());
+        let found = me.and_then(|me| {
+            let s = game.sim.hand_section(me)?;
+            Some((me, game.sim.folk[me].inventory.take(s, 0)?))
+        });
+        match found {
+            Some((me, item)) => {
+                let mesh = game.sim.data.get(&item.record).map(|r| ground_items::ground_mesh(r, true, 0.0));
+                eprintln!("drop: {} put down from the hand by {me}, its ground mesh {mesh:?}", item.name);
+                game.sim.put_down(me, item, true);
+            }
+            None => eprintln!("drop: no drawn weapon in the selection {:?}", game.selected.iter().map(|&i| (i, game.sim.folk[i].weapon_out, game.sim.folk[i].drawn.clone())).collect::<Vec<_>>()),
         }
     }
     // (testing) KENSHI_QUALITY_DEBUG: at frame 200, the items people and shops hold, by shown
@@ -4444,6 +5170,41 @@ fn testing(
                     m.blood = m.max_blood * b;
                 }
                 eprintln!("caged {who} in {cage}");
+            }
+        }
+    }
+    // (testing) KENSHI_SEVER=<frame>,<slot>[+<slot>..]: the selected character loses those limbs
+    // then (limb slot: left arm 0, right arm 1, left leg 2, right leg 3), as a hit severing it would
+    if let (Ok(v), Some(&who)) = (std::env::var("KENSHI_SEVER"), game.selected.first())
+        && let Some((f, slots)) = v.split_once(',')
+        && f.parse::<u32>().ok() == Some(*frames)
+    {
+        for part in slots.split('+').filter_map(|s| s.parse::<usize>().ok().and_then(|s| game.sim.limb_part(who, s))).collect::<Vec<_>>() {
+            // its slot state 1 (lost) as a severing hit sets it (F040472)
+            game.sim.arena.f[who].medical.parts[part].slot = 1;
+            game.sim.arena.f[who].medical.severed.push(part);
+            eprintln!("sever {who}: part {part}");
+        }
+    }
+    // (testing) KENSHI_ATTACH=<frame>: the selected character's robotic limbs in its inventory
+    // are put on then (each to its lost slot, as the limbs window does, F022723)
+    if let (Ok(v), Some(&who)) = (std::env::var("KENSHI_ATTACH"), game.selected.first())
+        && v.parse::<u32>().ok() == Some(*frames)
+    {
+        let inv = &game.sim.folk[who].inventory;
+        let at: Vec<(usize, usize)> = (0..inv.sections.len())
+            .flat_map(|s| (0..inv.sections[s].items.len()).rev().map(move |i| (s, i)))
+            .filter(|&(s, i)| inv.sections[s].items[i].item.kind == Some(kenshi_data::ItemType::LimbReplacement))
+            .collect();
+        for (s, i) in at {
+            if let Some(item) = game.sim.folk[who].inventory.take(s, i) {
+                let name = item.name.clone();
+                match game.sim.attach_limb(who, item) {
+                    Ok(()) => eprintln!("attach {who}: {name}"),
+                    Err(item) => {
+                        let _ = game.sim.folk[who].inventory.add(item, false);
+                    }
+                }
             }
         }
     }
@@ -4518,6 +5279,24 @@ fn testing(
             game.sim.order_move_squad(&squad, [me[0] + dx, me[1], me[2] + dz]);
         }
     }
+    // (testing) KENSHI_BUY=<frame>: the player buys the building for sale nearest the first
+    // selected person then, given its price
+    if let Some(at) = std::env::var("KENSHI_BUY").ok().and_then(|f| f.parse::<u32>().ok())
+        && *frames == at
+        && let Some(&me) = game.selected.first()
+    {
+        let here = Vec3::from(game.sim.folk[me].mover.position_units());
+        let sim = &game.sim;
+        let near = (0..sim.placed.len()).filter(|&p| sim.building_for_sale(p)).min_by(|&a, &b| {
+            let d = |p: usize| Vec3::from(sim.placed[p].position).distance(here);
+            d(a).total_cmp(&d(b))
+        });
+        if let Some(p) = near {
+            game.sim.money = game.sim.building_price(p);
+            let r = game.sim.buy_building(p);
+            eprintln!("KENSHI_BUY: placement {p} {} at {:?}: {r:?}", game.sim.placed[p].building, game.sim.placed[p].position);
+        }
+    }
     // (testing) KENSHI_REFLECTION_SHOT=out.png: the water reflection's target at frame 300
     if *frames == 300
         && let (Ok(path), Some(r)) = (std::env::var("KENSHI_REFLECTION_SHOT"), &reflection)
@@ -4552,7 +5331,11 @@ fn testing(
         }
     };
     // (testing) KENSHI_SHOT_STILL=<frame>: from that frame the shots stay where they look
-    let still = std::env::var("KENSHI_SHOT_STILL").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| *frames >= f);
+    let still = std::env::var("KENSHI_SHOT_STILL").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| *frames >= f)
+        // (and a KENSHI_POINTER_ON run with "mode:" steps: `pointer_test_focus` moves the centre)
+        || std::env::var("KENSHI_POINTER_ON").is_ok_and(|v| v.contains("mode:"))
+        // (or a KENSHI_RUIN_SHOW run: `ruin_show` moves it)
+        || std::env::var("KENSHI_RUIN_SHOW").is_ok();
     // (the camera's centre moved over the ground there; its height is the camera's own,
     // `camera::height`)
     let target = if still {
@@ -4590,9 +5373,152 @@ fn testing(
     }
 }
 
+/// (testing) KENSHI_RUIN_SHOW=<k>[,<from frame>[,<stride>]]: the camera's centre on the k-th
+/// destroyed building nearest the first selected from that frame (default 300), then on the
+/// next one every `stride` frames (default: stays); each one's name and place printed. The
+/// camera's distance and pitch from KENSHI_DOOR_CAM (distance,pitch[,yaw]).
+fn ruin_show(mut game: ResMut<Game>, mut rig: ResMut<camera::CameraRig>, mut frames: Local<u32>, mut order: Local<Vec<usize>>) {
+    *frames += 1;
+    let Ok(v) = std::env::var("KENSHI_RUIN_SHOW") else { return };
+    let a: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+    let from = a.get(1).copied().unwrap_or(300);
+    if *frames < from {
+        return;
+    }
+    if order.is_empty() {
+        let Some(&me) = game.selected.first() else { return };
+        let at = game.sim.folk[me].mover.position_units();
+        let mut rs: Vec<(usize, f32)> = game.sim.placed.iter().enumerate().filter(|(_, p)| p.destroyed).map(|(k, p)| (k, (p.position[0] - at[0]).hypot(p.position[2] - at[2]))).collect();
+        rs.sort_by(|x, y| x.1.total_cmp(&y.1));
+        *order = rs.into_iter().map(|(k, _)| k).collect();
+        if order.is_empty() {
+            return;
+        }
+        let c: Vec<f32> = std::env::var("KENSHI_DOOR_CAM").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+        game.dist = c.first().copied().unwrap_or(160.0);
+        game.pitch = c.get(1).copied().unwrap_or(0.45);
+        if let Some(&y) = c.get(2) {
+            game.yaw = y;
+        }
+    }
+    let stride = a.get(2).copied().unwrap_or(u32::MAX).max(1);
+    let k = (a.first().copied().unwrap_or(0) + (*frames - from) / stride) as usize;
+    let b = order[k.min(order.len() - 1)];
+    let pl = &game.sim.placed[b];
+    if (*frames - from).is_multiple_of(stride) {
+        let name = game.sim.data.get(&pl.building).map_or(String::new(), |r| r.name.clone());
+        eprintln!("ruin show: {k} placement {b} {name:?} at {:?} (frame {})", pl.position.map(|x| x as i32), *frames);
+    }
+    let p = Vec3::from(pl.position) - game.zone.origin;
+    game.focus.x = p.x;
+    game.focus.z = p.z;
+    rig.follow = None;
+}
+
+/// (testing) KENSHI_GATE_TEST=<frame>[,<k>]: the k-th gate nearest the first selected shut and
+/// locked at that frame, the selection put 3 - 5 m outside it along its line and ordered 40 m
+/// in; 300 frames later the gate unlocked and opened, 600 later shut again. The camera's centre
+/// on the gate (KENSHI_DOOR_CAM distance,pitch[,yaw]); every frame each one's distance past
+/// the gate's line (units, + inside) and the opening printed ("gate f..").
+/// (KENSHI_GATE_UNLOCKED: shut but not locked; a gate of the player's: its inside the middle
+/// of the player's buildings.)
+fn gate_test(mut game: ResMut<Game>, mut frames: Local<u32>, mut pick: Local<Option<(usize, [f32; 2], [f32; 2], [f32; 2])>>) {
+    *frames += 1;
+    // (testing) KENSHI_PLAYER_SQUARE=<frame>: at that frame a built square of the player's walls
+    // with a gate (kenshi_game::player_cut::test_square) 60 m east of the first selected
+    if std::env::var("KENSHI_PLAYER_SQUARE").ok().and_then(|v| v.parse::<u32>().ok()) == Some(*frames)
+        && let Some(&me) = game.selected.first()
+    {
+        let at = game.sim.folk[me].mover.position_units();
+        let side = kenshi_game::player_cut::test_square(&mut game.sim, [at[0] + 600.0, at[2]]);
+        eprintln!("player square round {:?}, side {side:.0}", [at[0] + 600.0, at[2]].map(|v| v as i32));
+    }
+    let Ok(v) = std::env::var("KENSHI_GATE_TEST") else { return };
+    let a: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+    let from = a.first().copied().unwrap_or(300);
+    if *frames < from {
+        return;
+    }
+    let game = &mut *game;
+    if pick.is_none() {
+        let Some(&me) = game.selected.first() else { return };
+        let at = game.sim.folk[me].mover.position_units();
+        let mut ds: Vec<(usize, f32)> = (0..game.sim.door_states.len())
+            .filter(|&d| game.sim.is_gate(d) && !game.sim.door_states[d].gone)
+            .map(|d| (d, (game.sim.door_states[d].door.position[0] - at[0]).hypot(game.sim.door_states[d].door.position[2] - at[2])))
+            .collect();
+        ds.sort_by(|x, y| x.1.total_cmp(&y.1));
+        let Some(&(g, _)) = ds.get(a.get(1).copied().unwrap_or(0) as usize) else { return };
+        let door = game.sim.door_states[g].door.clone();
+        let [e0, e1] = door.ends;
+        let along = [e1[0] - e0[0], e1[1] - e0[1]];
+        let w = along[0].hypot(along[1]).max(1.0);
+        let mut n = [-along[1] / w, along[0] / w];
+        let mid = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5];
+        let mut town = kenshi_world::town::current_town(&game.sim.towns, door.position, None).map(|t| game.sim.towns[t].position).unwrap_or(door.position);
+        // a gate of the player's: the middle of the player's buildings is inside
+        if game.sim.door_states[g].player_building.is_some() && !game.sim.buildings.is_empty() {
+            let k = game.sim.buildings.len() as f32;
+            town = [0, 1, 2].map(|i| game.sim.buildings.iter().map(|b| b.at[i]).sum::<f32>() / k);
+        }
+        if (town[0] - mid[0]) * n[0] + (town[2] - mid[1]) * n[1] < 0.0 {
+            n = [-n[0], -n[1]];
+        }
+        let s = &mut game.sim.door_states[g];
+        // (KENSHI_GATE_UNLOCKED: shut but not locked)
+        (s.phase, s.open, s.locked) = (kenshi_game::sim::DOOR_CLOSED, 0.0, std::env::var("KENSHI_GATE_UNLOCKED").is_err());
+        let squad = game.selected.clone();
+        for (i, &id) in squad.iter().enumerate() {
+            let t = 0.3 + 0.4 * (i as f32 / squad.len().max(1) as f32);
+            let back = -30.0 - 10.0 * (i % 3) as f32;
+            let (x, z) = (e0[0] + along[0] * t + n[0] * back, e0[1] + along[1] * t + n[1] * back);
+            let y = game.sim.terrain.height_at(x, z).unwrap_or(door.position[1]);
+            let p = [x * 0.1, y * 0.1, z * 0.1];
+            game.sim.folk[id].mover.position = p;
+            game.sim.folk[id].pathing = Default::default();
+            game.sim.arena.f[id].mover.position = p;
+        }
+        let goal = [mid[0] + n[0] * 400.0, door.position[1], mid[1] + n[1] * 400.0];
+        game.sim.order_move(&squad, goal);
+        let c: Vec<f32> = std::env::var("KENSHI_DOOR_CAM").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+        game.dist = c.first().copied().unwrap_or(160.0);
+        game.pitch = c.get(1).copied().unwrap_or(0.45);
+        game.yaw = c.get(2).copied().unwrap_or((-n[0]).atan2(-n[1]));
+        eprintln!("gate test: gate {g} at {:?}, squad {squad:?} to {:?}", door.position.map(|x| x as i32), goal.map(|x| x as i32));
+        *pick = Some((g, e0, along, n));
+    }
+    let Some((g, e0, along, n)) = *pick else { return };
+    let k = *frames - from;
+    if k == 300 {
+        game.sim.door_states[g].locked = false;
+        game.sim.door_states[g].start_open();
+    }
+    if k == 600 {
+        game.sim.door_states[g].start_close();
+    }
+    let w2 = along[0] * along[0] + along[1] * along[1];
+    let mid = [e0[0] + along[0] * 0.5, e0[1] + along[1] * 0.5];
+    let p = Vec3::from([mid[0], game.sim.door_states[g].door.position[1], mid[1]]) - game.zone.origin;
+    game.focus.x = p.x;
+    game.focus.z = p.z;
+    let open = game.sim.door_states[g].open;
+    let line: Vec<String> = game
+        .selected
+        .iter()
+        .map(|&id| {
+            let q = game.sim.folk[id].mover.position_units();
+            let d = (q[0] - mid[0]) * n[0] + (q[2] - mid[1]) * n[1];
+            let t = ((q[0] - e0[0]) * along[0] + (q[2] - e0[1]) * along[1]) / w2;
+            format!("{id}:{d:.0}@{t:.2}")
+        })
+        .collect();
+    eprintln!("gate f{} open {open:.2} {}", *frames, line.join(" "));
+}
+
 /// (testing) KENSHI_DOOR_SHOW=<k>[,<from frame>]: the k-th door nearest the first selected
 /// shown: the camera's centre on it from that frame (default 300), its opening held at 0, 0.5
-/// and 1 for 60 frames each, then cycled; its record and data printed.
+/// and 1 for 60 frames each, then cycled; its record and data printed. KENSHI_DOOR_GATES:
+/// gates only; KENSHI_DOOR_LEVELS=a,b,..: the openings held instead.
 fn door_show(mut game: ResMut<Game>, mut frames: Local<u32>, mut pick: Local<Option<usize>>) {
     *frames += 1;
     let Ok(v) = std::env::var("KENSHI_DOOR_SHOW") else { return };
@@ -4604,7 +5530,9 @@ fn door_show(mut game: ResMut<Game>, mut frames: Local<u32>, mut pick: Local<Opt
     if pick.is_none() {
         let Some(&me) = game.selected.first() else { return };
         let at = game.sim.folk[me].mover.position_units();
-        let mut ds: Vec<(usize, f32)> = game.sim.door_states.iter().enumerate().map(|(k, d)| (k, (d.door.position[0] - at[0]).hypot(d.door.position[2] - at[2]))).collect();
+        // (KENSHI_DOOR_GATES: gates only)
+        let gates = std::env::var("KENSHI_DOOR_GATES").is_ok();
+        let mut ds: Vec<(usize, f32)> = game.sim.door_states.iter().enumerate().filter(|&(k, _)| !gates || game.sim.is_gate(k)).map(|(k, d)| (k, (d.door.position[0] - at[0]).hypot(d.door.position[2] - at[2]))).collect();
         ds.sort_by(|x, y| x.1.total_cmp(&y.1));
         let Some(&(d, _)) = ds.get(a.first().copied().unwrap_or(0) as usize) else { return };
         let s = &game.sim.door_states[d];
@@ -4646,8 +5574,13 @@ fn door_show(mut game: ResMut<Game>, mut frames: Local<u32>, mut pick: Local<Opt
     }
     let Some(d) = *pick else { return };
     let k = (*frames - from) / 60;
-    let open = [0.0, 0.5, 1.0, 0.5][k as usize % 4];
+    // (KENSHI_DOOR_LEVELS=a,b,..: those openings in turn instead)
+    let levels: Vec<f32> = std::env::var("KENSHI_DOOR_LEVELS").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|l: &Vec<f32>| !l.is_empty()).unwrap_or_else(|| vec![0.0, 0.5, 1.0, 0.5]);
+    let open = levels[k as usize % levels.len()];
     game.sim.door_states[d].open = open;
+    if (*frames - from) % 60 == 0 {
+        eprintln!("door show: {d} open {open} (navmesh open from {}: {})", kenshi_game::sim::DOOR_NAV_OPEN, open >= kenshi_game::sim::DOOR_NAV_OPEN);
+    }
     let p = Vec3::from(game.sim.door_states[d].door.position) - game.zone.origin;
     game.focus.x = p.x;
     game.focus.z = p.z;
@@ -4768,8 +5701,7 @@ fn building_at(views: &Query<&BuildingView>, p: [f32; 3]) -> Option<(BuildingKey
 
 /// The building whose interior a world position stands inside, if any.
 fn view_at<'a>(views: &'a Query<&BuildingView>, p: [f32; 3]) -> Option<&'a BuildingView> {
-    let test = [p[0], p[1] + kenshi_world::interior::TEST_HEIGHT, p[2]];
-    views.iter().find(|v| v.interior.contains(test))
+    views.iter().find(|v| v.interior.meets(p, kenshi_world::interior::TEST_HEIGHT))
 }
 
 /// Building parts (F045556, F045539, F045512, F048854 / F048853, F037858, F037853, F037727,
@@ -4785,14 +5717,20 @@ fn view_at<'a>(views: &'a Query<&BuildingView>, p: [f32; 3]) -> Option<&'a Build
 ///   is shown from its opening until 10 s of game time after it left the set (F037858's timer,
 ///   run down by F037727 while unpaused); a closed one is hidden (F037736), so it is not seen
 ///   until a selected character goes in again.
-/// - Every part farther from the camera than the "objects view range" is not drawn (Ogre
-///   rendering distance, F037849) unless its bounds' radius is over 100 (F037815).
+/// - Every part farther from the camera than its rendering distance is not drawn (Ogre
+///   rendering distance, F037849: the "objects view range", half of it for a turret, none for a
+///   building with an interior, a wall or a generator, `zone::draw_range`) unless it has the
+///   full range and its bounds' radius is over 100 (F037815).
 ///
-/// (assumption: a part's distance is the camera's to its bounds' centre less their radius, as
-/// Ogre's culling measures; the character's floor is the highest floor of interior parts under its
-/// feet, standing in for the physics floor groups; the halved range of type-12 buildings is not
-/// ported; a building's interior opened by a character who is not selected (F044071) is not
+/// Ogre (OgreMain MovableObject::cullFrustum) draws a part while the camera is within its
+/// rendering distance plus its world radius of its world Aabb's centre.
+/// (assumption: the character's floor is the highest floor of interior parts under its
+/// feet, standing in for the physics floor groups; a building's interior opened by a character who is not selected (F044071) is not
 /// ported: it changes nothing seen, the building's walls and roof being up)
+/// - A building's interior mask (kenshi_render::interior_mask) is drawn only while its interior
+///   is open: F037853 makes the entity as it opens, F037736 destroys it as it closes.
+///   (assumption: F037853's other conditions, the global flag 0x1421334d0 and the building being
+///   loaded (+0x160), always hold)
 #[allow(clippy::too_many_arguments)]
 fn hide_roofs(
     game: Res<Game>,
@@ -4801,8 +5739,9 @@ fn hide_roofs(
     views: Query<&BuildingView>,
     cams: Query<&GlobalTransform, MainCam>,
     mut open_res: ResMut<OpenBuildings>,
-    mut pieces: Query<(&BuildingPiece, Option<&BuildingFloor>, Has<kenshi_render::zone::InteriorContent>, &mut Visibility)>,
+    mut pieces: Query<(&BuildingPiece, Option<&BuildingFloor>, Has<kenshi_render::zone::InteriorContent>, Has<kenshi_render::zone::InteriorFurniture>, &mut Visibility)>,
     rig: Res<camera::CameraRig>,
+    mut masks: Query<(&kenshi_render::interior_mask::MaskOf, &mut Visibility), Without<BuildingPiece>>,
 ) {
     // the floor a character stands on (Character slot 0x60; outdoors 0), clamped to 0 - 3 as
     // F045539 / F045512 take it
@@ -4822,6 +5761,12 @@ fn hide_roofs(
     }
     // F045512: the camera moved to the selected character shows their floor
     if std::mem::take(&mut open_res.focused)
+        && let Some(i) = main
+    {
+        open_res.floor = floor_of(i);
+    }
+    // (testing) KENSHI_WATCH_USE: the floor shown is the watched (selected) one's
+    if std::env::var("KENSHI_WATCH_USE").is_ok()
         && let Some(i) = main
     {
         open_res.floor = floor_of(i);
@@ -4860,6 +5805,13 @@ fn hide_roofs(
         open_res.interiors.insert(b, 10.0);
     }
     open_res.interiors.retain(|_, t| *t > 0.0);
+    // F037853 / F037736: the masks of the open interiors
+    for (of, mut vis) in &mut masks {
+        let want = if open_res.interiors.contains_key(&(of.0, of.1)) { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != want {
+            *vis = want;
+        }
+    }
     let floor = open_res.floor;
     let cam = cams.iter().next().map(|c| c.translation());
     let range = sky.0.objects_view_range;
@@ -4868,7 +5820,10 @@ fn hide_roofs(
     let sel_at = game.selected.first().map(|&i| Vec3::from(game.sim.folk[i].mover.position_units()) - game.zone.origin);
     let mut over_k = 0;
     open_res.in_view.clear();
-    for (piece, b, content, mut vis) in &mut pieces {
+    // (testing) KENSHI_FAR_DEBUG: building parts drawn / beyond their distance, by draw range
+    let far_debug = std::env::var("KENSHI_FAR_DEBUG").is_ok() && game.sim.tick.is_multiple_of(120);
+    let mut far_count = [[0usize; 4]; 3];
+    for (piece, b, content, furniture, mut vis) in &mut pieces {
         // F048854: an opened building's parts above the floor shown are hidden (any other shows
         // all its floors)
         let mut shut = b.is_some_and(|b| open.contains(&(b.zone, b.building)) && b.floor > floor);
@@ -4878,6 +5833,10 @@ fn hide_roofs(
         if inner && !b.is_some_and(|b| open_res.interiors.contains_key(&(b.zone, b.building))) {
             shut = true;
         }
+        // F037770: a bought building's furniture is destroyed
+        if furniture && b.is_some_and(|b| game.sim.zone_offsets.get(&b.zone).is_some_and(|&off| game.sim.bought(off + b.building))) {
+            shut = true;
+        }
         if !hide_over.is_empty()
             && let Some(at) = sel_at
             && piece.lo.x <= at.x && at.x <= piece.hi.x && piece.lo.z <= at.z && at.z <= piece.hi.z && piece.hi.y > at.y + 15.0
@@ -4885,8 +5844,16 @@ fn hide_roofs(
             shut |= hide_over.contains(&over_k);
             over_k += 1;
         }
-        let radius = (piece.hi - piece.lo).length() * 0.5;
-        let far = cam.is_some_and(|c| radius <= 100.0 && c.distance((piece.lo + piece.hi) * 0.5) - radius > range);
+        // Ogre's world radius (its local Aabb's x the node's scale), the culling's
+        let radius = piece.radius;
+        // F037849 / F037815: its rendering distance (none: 0; the local Aabb's radius over 100 at
+        // the full range: FLT_MAX)
+        let limit = if piece.range <= 0.0 || (piece.range == 1.0 && piece.local_radius > 100.0) { None } else { Some(range * piece.range) };
+        let far = cam.is_some_and(|c| limit.is_some_and(|l| c.distance((piece.lo + piece.hi) * 0.5) - radius > l));
+        if far_debug {
+            let past = cam.is_some_and(|c| c.distance((piece.lo + piece.hi) * 0.5) - radius > range);
+            far_count[if piece.range <= 0.0 { 0 } else if piece.range < 1.0 { 1 } else { 2 }][past as usize * 2 + far as usize] += 1;
+        }
         if !far && let Some(b) = b {
             open_res.in_view.insert((b.zone, b.building));
         }
@@ -4894,6 +5861,9 @@ fn hide_roofs(
         if *vis != want {
             *vis = want;
         }
+    }
+    if far_debug {
+        eprintln!("far: range {range} cam {cam:?} none {:?} half {:?} full {:?} (within the range shown / hidden, past it shown / hidden)", far_count[0], far_count[1], far_count[2]);
     }
     if std::env::var("KENSHI_ROOF_DEBUG").is_ok() && game.sim.tick.is_multiple_of(120) {
         let inside: Vec<_> = game.selected.iter().map(|&i| (i, building_at(&views, game.sim.folk[i].mover.position_units()))).collect();
@@ -4907,7 +5877,7 @@ fn hide_roofs(
                 }
             }
             let at = Vec3::from(game.sim.folk[i].mover.position_units()) - game.zone.origin; eprintln!("   selection local {at:.0}");
-            for (piece, b, content, vis) in pieces.iter() {
+            for (piece, b, content, _, vis) in pieces.iter() {
                 if piece.lo.x <= at.x && at.x <= piece.hi.x && piece.lo.z <= at.z && at.z <= piece.hi.z && piece.hi.y > at.y + 15.0 {
                     eprintln!("   over {i}: {:?} content {content} {:?} {:.0}..{:.0}", b.map(|b| (b.zone, b.building, b.floor, b.interior)), *vis, piece.lo, piece.hi);
                 }
@@ -4967,45 +5937,112 @@ fn inside_hook(mut game: ResMut<Game>, views: Query<&BuildingView>, mut frames: 
 ///
 /// The local lights shown (the deferred light pass's test, F030155, and F037794's visibility):
 /// one out of doors only while the daylight (F040781) is 0.1 or less, an indoor one
-/// (`IndoorLight`) while its building's interior is open (`OpenBuildings`).
+/// (`IndoorLight`) while its building's interior is open (`OpenBuildings`). A building's light
+/// (`BuildingLight`) is lit by its building's power factor and hidden at 0 (F037859,
+/// `Sim::furniture_light_power` of the furniture that is the building or holds the light,
+/// `Sim::placement_furniture` / `Sim::placed_furniture_at`, looked up once per light).
+#[allow(clippy::type_complexity)]
 fn light_visibility(
     game: Res<Game>,
     open: Res<OpenBuildings>,
-    mut lights: Query<(Option<&kenshi_render::local_lights::IndoorLight>, &mut Visibility), With<kenshi_render::local_lights::LocalLight>>,
+    mut lights: Query<(Entity, Option<&kenshi_render::local_lights::IndoorLight>, Option<&kenshi_render::local_lights::BuildingLight>, &mut kenshi_render::local_lights::LocalLight, &mut Visibility)>,
+    mut owners: Local<HashMap<Entity, Option<usize>>>,
+    places: Query<&GlobalTransform>,
 ) {
     let hour = game.sim.hour() as f32;
     let day = kenshi_ai::perception::daylight(hour, game.sim.sunrise, game.sim.sunset) > 0.1;
-    for (inside, mut vis) in &mut lights {
-        let shown = match inside {
-            Some(l) => open.interiors.contains_key(&(l.zone, l.building)),
-            None => !day,
+    // the lights of zones gone forgotten
+    if owners.len() > 2 * lights.iter().len() + 64 {
+        let live: std::collections::HashSet<Entity> = lights.iter().map(|q| q.0).collect();
+        owners.retain(|e, _| live.contains(e));
+    }
+    for (e, inside, of, mut light, mut vis) in &mut lights {
+        let factor = match of {
+            // F037770: a bought building's furniture is gone, with its lamps
+            Some(b) if b.held.is_some() && game.sim.zone_offsets.get(&b.zone).is_some_and(|&off| game.sim.bought(off + b.building)) => 0.0,
+            Some(b) => {
+                // (the zone's buildings join the simulation after its lights are made)
+                let f = match owners.get(&e) {
+                    Some(&f) => f,
+                    None => match game.sim.zone_offsets.get(&b.zone) {
+                        Some(&off) => *owners.entry(e).or_insert(match b.held {
+                            None => game.sim.placement_furniture(off + b.building),
+                            Some(h) => game.sim.placed_furniture_at(off + b.building, h.to_array()),
+                        }),
+                        None => None,
+                    },
+                };
+                f.map_or(1.0, |f| game.sim.furniture_light_power(f))
+            }
+            None => 1.0,
         };
+        if light.factor != factor {
+            light.factor = factor;
+        }
+        let shown = factor > 0.0
+            && match inside {
+                Some(l) => open.interiors.contains_key(&(l.zone, l.building)),
+                None => !day,
+            };
         let want = if shown { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
         }
     }
+    // (testing) KENSHI_LIGHT_DEBUG=<tick>: each building light then: its building, power factor,
+    // shown or not, indoor or not, and place (zone-local)
+    if std::env::var("KENSHI_LIGHT_DEBUG").ok().and_then(|v| v.parse::<u64>().ok()) == Some(game.sim.tick as u64) {
+        let me = game.selected.first().map(|&i| Vec3::from(game.sim.folk[i].mover.position_units()) - game.zone.origin);
+        eprintln!("lights at hour {hour:.2} (day {day}), selection at {me:?}");
+        for (e, inside, of, light, vis) in &lights {
+            let Some(b) = of else { continue };
+            let name = owners.get(&e).copied().flatten().map_or(String::new(), |f| game.sim.furn.get(f).and_then(|k| game.sim.data.get(&k.record)).map_or(String::new(), |r| r.name.clone()));
+            let at = places.get(e).map_or(Vec3::ZERO, |t| t.translation());
+            eprintln!("  light {:?} {} '{name}' factor {:.2} {:?} indoor {} at {at:.0}", b.zone, b.building, light.factor, *vis, inside.is_some());
+        }
+    }
 }
 
-/// People (F039194, F037443 / F037452): a character farther from the camera than the "npc range"
-/// is not drawn (player characters always are; the 7x range of F037452's flagged bodies is not
-/// ported), nor one inside an opened building on a floor above the one shown.
+/// People (F037452 / F037443): a character's body entity has the "npc range" as its Ogre
+/// rendering distance (7 x it for a "gigantic" race, RaceData +0x78), its local Aabb its body
+/// mesh's centre with the largest half size on every axis (+0xec), and Ogre (OgreMain
+/// MovableObject::cullFrustum) draws it while the camera is within the rendering distance plus
+/// its world radius (that Aabb's half size length, setLocalAabb, x the node's scale) of its world
+/// Aabb's centre; the player's people too. Nor one inside an opened building on a floor above
+/// the one shown.
 fn people_ranges(
     game: Res<Game>,
     sky: Res<Sky>,
     views: Query<&BuildingView>,
     cams: Query<&GlobalTransform, MainCam>,
     open: Res<OpenBuildings>,
-    mut vis: Query<&mut Visibility>,
+    mut vis: Query<(&mut Visibility, &GlobalTransform)>,
 ) {
     let Some(cam) = cams.iter().next().map(|c| c.translation()) else { return };
-    let origin = game.zone.origin;
     let range = sky.0.npc_range;
-    for p in &game.sim.folk {
+    let data = &game.sim.data;
+    for (i, p) in game.sim.folk.iter().enumerate() {
         let Some(&e) = game.bodies.get(p.id) else { continue };
-        let Ok(mut v) = vis.get_mut(e) else { continue };
+        let Ok((mut v, gt)) = vis.get_mut(e) else { continue };
         let w = p.mover.position_units();
-        let far = !p.player && cam.distance(Vec3::from(w) - origin) > range;
+        let gigantic = game.sim
+            .race_of(i)
+            .and_then(|r| data.get(&r).or_else(|| data.of_type(kenshi_data::ItemType::Race).find(|x| x.name == r)))
+            .is_some_and(|r| r.bools.get("gigantic").copied().unwrap_or(false));
+        let upper = if gigantic { range * 7.0 } else { range };
+        let (centre, half) = match game.body_outfit.get(p.id).and_then(|&k| game.outfits.get(k)).and_then(|o| o.body_bounds) {
+            Some((lo, hi)) => {
+                let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+                ((lo + hi) * 0.5, ((hi - lo) * 0.5).max_element())
+            }
+            None => (Vec3::ZERO, 0.0),
+        };
+        let (scale, _, _) = gt.to_scale_rotation_translation();
+        let radius = (Vec3::splat(half)).length() * scale.max_element();
+        let far = cam.distance(gt.transform_point(centre)) > upper + radius;
+        if std::env::var("KENSHI_RANGE_DEBUG").is_ok() && game.sim.tick.is_multiple_of(600) && p.player {
+            eprintln!("range {} {}: centre {centre:.1} half {half:.1} radius {radius:.1} distance {:.0} (to the feet {:.0}) limit {:.0} far {far}", p.id, p.name, cam.distance(gt.transform_point(centre)), cam.distance(gt.translation()), upper + radius);
+        }
         let upstairs = !open.open.is_empty()
             && building_at(&views, w).is_some_and(|(b, f)| open.open.contains(&b) && f > open.floor);
         let want = if far || upstairs { Visibility::Hidden } else { Visibility::Inherited };
@@ -5127,7 +6164,7 @@ fn stream_zones(
                     &mut look,
                 );
                 eprintln!("zone {}.{} streamed in", key.0, key.1);
-                spawn_zone_lights(&mut commands, &game.sim.data, &zs.lights, &zs.lights_inside, zs.zone);
+                spawn_zone_lights(&mut commands, &game.sim.data, &zs.lights, &zs.lights_inside, &zs.lights_of, zs.zone);
                 let o = zs.origin;
                 game.new_effects.extend(zs.effects.iter().zip(&zs.effects_of).map(|((e, at, r), &b)| (e.clone(), *at + o, *r, Some((zs.zone, b)))));
                 spawn_zone_water(&mut commands, &assets, &mut meshes, &mut waters, &mut look, &zs, key);
@@ -5143,7 +6180,7 @@ fn stream_zones(
 }
 
 /// A zone's lights (kenshi_render::local_lights), gone with the zone.
-fn spawn_zone_lights(commands: &mut Commands, data: &kenshi_data::GameDataContainer, lights: &[(String, Vec3, Quat)], inside: &[Option<usize>], zone: (i32, i32)) {
+fn spawn_zone_lights(commands: &mut Commands, data: &kenshi_data::GameDataContainer, lights: &[(String, Vec3, Quat)], inside: &[Option<usize>], of: &[(usize, Option<Vec3>)], zone: (i32, i32)) {
     let mut n = 0;
     for (k, (light, at, rot)) in lights.iter().enumerate() {
         if let Some(e) = kenshi_render::local_lights::spawn_light(commands, data, light, *at, *rot) {
@@ -5151,6 +6188,10 @@ fn spawn_zone_lights(commands: &mut Commands, data: &kenshi_data::GameDataContai
             // an indoor light (F037795 / F037794): hidden till its building's interior opens
             if let Some(&Some(building)) = inside.get(k) {
                 commands.entity(e).insert((kenshi_render::local_lights::IndoorLight { zone, building }, Visibility::Hidden));
+            }
+            // lit by its building's power (F037859)
+            if let Some(&(building, held)) = of.get(k) {
+                commands.entity(e).insert(kenshi_render::local_lights::BuildingLight { zone, building, held });
             }
             n += 1;
         }
@@ -5175,9 +6216,12 @@ fn spawn_body(commands: &mut Commands, game: &Game, id: usize, k: usize) -> Enti
         p.id as f32 * 0.37,
         None,
     );
-    // the joints sheathed weapons hang from (ranged_view::AttachPoints)
+    // the joints sheathed weapons hang from (ranged_view::AttachPoints) and the worn physics
+    // attachments' bones (worn_physics: "lantern hip" Bip01 Pelvis, "Packbeast lantern" Bip01)
+    // and an animal's every joint (its race's mouth point names its bone: mouth_view)
+    let animal = p.race.is_some();
     for (j, name) in game.outfits[k].rig.names.iter().enumerate() {
-        if (name == "Bip01 Pelvis" || name == "Bip01 Spine2") && j < joints.len() {
+        if (animal || name == "Bip01 Pelvis" || name == "Bip01 Spine2" || name == "Bip01") && j < joints.len() {
             commands.entity(joints[j]).insert(ranged_view::AttachBone(id, name.clone()));
         }
     }
@@ -5233,7 +6277,7 @@ fn rebody(
     let game = &mut *game;
     let origin = game.zone.origin;
     for (id, spec) in std::mem::take(&mut game.rebody) {
-        let plain = spec.head.is_none() && spec.hairs.is_empty() && spec.wear.is_empty();
+        let plain = spec.head.is_none() && spec.hairs.is_empty() && spec.wear.is_empty() && spec.limbs.is_empty();
         if plain && let Some(&k) = game.race_outfits.get(&spec.race) {
             if let Some(&old) = game.bodies.get(id) {
                 commands.entity(old).despawn();
@@ -5259,6 +6303,7 @@ fn rebody(
         asset.parts.clear();
         game.ragdoll_rigs.push(asset.ragdoll.as_ref().map(|r| Arc::new(RagdollRig::new(r, &asset.rig))));
         game.outfits.push(asset);
+        game.outfit_races.push(spec.race.clone());
         game.uploads.push(handles);
         let k = game.outfits.len() - 1;
         if plain && game.sim.folk.get(id).is_some_and(|p| p.race.is_some()) {
@@ -5308,7 +6353,7 @@ fn dress(
         if game.looks.contains_key(&id) || id >= game.bodies.len() {
             continue;
         }
-        let Some(spec) = looks::look_of(&game.sim.data, &game.root, &game.sim.folk[id], "Greenlander") else { continue };
+        let Some(spec) = looks::look_of(&game.sim.data, &game.root, &game.sim.folk[id], game.sim.squad_template_of(id), "Greenlander") else { continue };
         // a named character's body sliders (its body file), as the editor's are applied
         if !game.body_values.contains_key(&id)
             && let Some(c) = game.sim.folk[id].character.clone()
@@ -5350,6 +6395,7 @@ fn dress(
                     }
                 }
                 game.outfits.push(asset);
+                game.outfit_races.push(spec.race.clone());
                 game.uploads.push(handles);
                 let k = game.outfits.len() - 1;
                 if base.is_none() {
@@ -5367,6 +6413,41 @@ fn dress(
         game.bodies[id] = root;
         game.body_outfit[id] = k;
         game.playing[id].clear();
+    }
+}
+
+/// Each person's limb attachments (`looks::limbs_of`: robotic limbs and stumps, F022550) on their
+/// body: when they change, the look is made again with them (and, for one whose look this keeps,
+/// with the clothes worn now).
+fn limb_looks(mut game: ResMut<Game>) {
+    let game = &mut *game;
+    for id in 0..game.sim.folk.len().min(game.bodies.len()) {
+        let p = &game.sim.folk[id];
+        if p.away || p.race.is_some() {
+            continue;
+        }
+        let have = game.looks.get(&id).map(|s| s.limbs.clone()).unwrap_or_default();
+        // (most have every limb whole and none drawn: nothing to look up)
+        if have.is_empty() && !game.sim.arena.f[id].medical.parts.iter().any(|q| q.slot == 1 || q.slot == 2) {
+            continue;
+        }
+        let want = looks::limbs_of(&game.sim, id);
+        // the clothes worn now, by record (`looks::worn`) or by name (the inventory's `rewear`)
+        let worn = game.limb_looks.contains(&id) && game.looks.get(&id).is_some_and(|s| {
+            let names: Vec<String> = game.sim.folk[id].inventory.equipped().filter(|i| i.kind == Some(kenshi_data::ItemType::Armour)).map(|i| i.name.clone()).collect();
+            s.wear != looks::worn(&game.sim.folk[id]) && s.wear != names
+        });
+        if want == have && !worn {
+            continue;
+        }
+        let Some(mut spec) = game.looks.get(&id).cloned().or_else(|| looks::look_of(&game.sim.data, &game.root, &game.sim.folk[id], game.sim.squad_template_of(id), "Greenlander")) else { continue };
+        spec.limbs = want;
+        if game.limb_looks.contains(&id) || !game.looks.contains_key(&id) {
+            spec.wear = looks::worn(&game.sim.folk[id]);
+        }
+        game.limb_looks.insert(id);
+        game.looks.insert(id, spec.clone());
+        game.rebody.push((id, spec));
     }
 }
 
@@ -5775,9 +6856,48 @@ struct FootEvents {
     by_clip: HashMap<String, Vec<AnimEvent>>,
     /// Per person and clip: the phase last frame.
     last: HashMap<(usize, usize), f32>,
-    /// The overlay map tiles (new_overlay.X.Y.png), as Ogre has them in memory (BGRA).
-    overlays: HashMap<(i32, i32), Option<Rgba>>,
+    overlays: Overlays,
     terrain: Option<kenshi_world::Terrain>,
+}
+
+/// The overlay map tiles (new_overlay.X.Y.png), as Ogre has them in memory (BGRA): the
+/// terrain's layers (F051634).
+#[derive(Default)]
+pub struct Overlays(HashMap<(i32, i32), Option<Rgba>>);
+
+impl Overlays {
+    /// @fn F051634
+    ///
+    /// The terrain layer under a point: the overlay map's pixel there, alpha over 0xa0 4, red
+    /// 3, green 2, blue 2 (as Kenshi has it), else 0; None off the map or where no zone is
+    /// loaded.
+    pub fn layer(&mut self, root: &std::path::Path, x: f32, z: f32) -> Option<usize> {
+        const TILE: f32 = kenshi_world::WORLD_SIZE / 8.0;
+        let (fx, fz) = ((x + kenshi_world::WORLD_SIZE / 2.0) / TILE, (z + kenshi_world::WORLD_SIZE / 2.0) / TILE);
+        let (tx, tz) = (fx.floor() as i32, fz.floor() as i32);
+        if !(0..8).contains(&tx) || !(0..8).contains(&tz) {
+            return None;
+        }
+        let tile = self.0.entry((tx, tz)).or_insert_with(|| {
+            let p = root.join(format!("data/newland/land/overlaymaps/new_overlay.{tx}.{tz}.png"));
+            kenshi_render::particles::kenshi::load_rgba(&p)
+        });
+        let (w, data) = tile.as_ref()?;
+        let h = data.len() as u32 / 4 / w;
+        let col = (((fx - tx as f32) * *w as f32) as u32).min(w - 1);
+        let row = (((fz - tz as f32) * h as f32) as u32).min(h - 1);
+        let i = ((row * w + col) * 4) as usize;
+        let (r, g, b, a) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
+        Some(if a > 0xa0 {
+            4
+        } else if r > 0xa0 {
+            3
+        } else if g > 0xa0 || b > 0xa0 {
+            2
+        } else {
+            0
+        })
+    }
 }
 
 impl FootEvents {
@@ -5810,37 +6930,9 @@ impl FootEvents {
         FootEvents { by_clip, ..Default::default() }
     }
 
-    /// @fn F051634
-    ///
-    /// The terrain layer under a point: the overlay map's pixel there, alpha over 0xa0 4, red
-    /// 3, green 2, blue 2 (as Kenshi has it), else 0; None off the map or where no zone is
-    /// loaded.
+    /// The terrain layer under a point ([`Overlays::layer`], F051634).
     fn layer(&mut self, root: &std::path::Path, x: f32, z: f32) -> Option<usize> {
-        const TILE: f32 = kenshi_world::WORLD_SIZE / 8.0;
-        let (fx, fz) = ((x + kenshi_world::WORLD_SIZE / 2.0) / TILE, (z + kenshi_world::WORLD_SIZE / 2.0) / TILE);
-        let (tx, tz) = (fx.floor() as i32, fz.floor() as i32);
-        if !(0..8).contains(&tx) || !(0..8).contains(&tz) {
-            return None;
-        }
-        let tile = self.overlays.entry((tx, tz)).or_insert_with(|| {
-            let p = root.join(format!("data/newland/land/overlaymaps/new_overlay.{tx}.{tz}.png"));
-            kenshi_render::particles::kenshi::load_rgba(&p)
-        });
-        let (w, data) = tile.as_ref()?;
-        let h = data.len() as u32 / 4 / w;
-        let col = (((fx - tx as f32) * *w as f32) as u32).min(w - 1);
-        let row = (((fz - tz as f32) * h as f32) as u32).min(h - 1);
-        let i = ((row * w + col) * 4) as usize;
-        let (r, g, b, a) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
-        Some(if a > 0xa0 {
-            4
-        } else if r > 0xa0 {
-            3
-        } else if g > 0xa0 || b > 0xa0 {
-            2
-        } else {
-            0
-        })
+        self.overlays.layer(root, x, z)
     }
 }
 
@@ -5919,6 +7011,12 @@ fn footsteps(
                     if std::env::var("KENSHI_FOOT_DEBUG").is_ok() {
                         eprintln!("foot sound {event} {over:?} for {} ({})", p.id, anim.name);
                     }
+                    // the character's sound object (its sounds' game object): CharMovement::update
+                    // (F040650) sets its Movement_Speed to the mover's speed (+0x30, m/s) when
+                    // within 1000 units of the camera (F039185); (stand-in) set as a step sounds
+                    let tag = sound::char_tag(p.id);
+                    let v = p.mover.velocity;
+                    s.set_rtpc_tagged(tag, "Movement_Speed", (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                     if event == "Footsteps" {
                         // the terrain's ground type under the foot (F051635: the biome's type
                         // for the layer, F051634)
@@ -5933,10 +7031,10 @@ fn footsteps(
                         if std::env::var("KENSHI_FOOT_DEBUG").is_ok() {
                             eprintln!("footstep {} surface {surface} (terrain {terrain}, layer {layer:?}) armour {armour}", p.id);
                         }
-                        s.post_with(event, Some(at), &[("Surface_Material", surface), ("Armor_Worn", armour)], sound::Channel::Footstep);
+                        s.post_tagged(event, Some(at), &[("Surface_Material", surface), ("Armor_Worn", armour)], sound::Channel::Footstep, tag);
                     } else {
                         let sw: Vec<(&str, &str)> = over.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-                        s.post_with(event, Some(at), &sw, sound::Channel::Sfx);
+                        s.post_tagged(event, Some(at), &sw, sound::Channel::Sfx, tag);
                     }
                 }
                 if !ground {
@@ -6104,6 +7202,28 @@ fn lod_terrain(
     }
 }
 
+/// (testing) KENSHI_PROFILE: the terrain patch meshes the main camera drew last frame after its
+/// frustum culling, and those its shadow cascades drew.
+fn count_terrain_patches(
+    cams: Query<&bevy::camera::visibility::VisibleEntities, MainCam>,
+    lights: Query<&bevy::camera::visibility::CascadesVisibleEntities>,
+    patches: Query<(), With<kenshi_render::terrain_lod::TerrainPatch>>,
+) {
+    if !kenshi_render::prof::on() {
+        return;
+    }
+    let mesh = std::any::TypeId::of::<Mesh3d>();
+    let drawn = cams.iter().map(|v| v.iter(mesh).filter(|e| patches.contains(**e)).count()).sum::<usize>();
+    let shadow: usize = lights
+        .iter()
+        .flat_map(|l| l.entities.values())
+        .flatten()
+        .map(|c| c.entities.iter().filter(|e| patches.contains(**e)).count())
+        .sum();
+    kenshi_render::prof::add("terrain: patch meshes drawn, main view (count x 1s)", drawn as f64);
+    kenshi_render::prof::add("terrain: patch meshes drawn, shadow cascades (count x 1s)", shadow as f64);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn distant_terrain(
     mut commands: Commands,
@@ -6267,8 +7387,9 @@ fn planets(
     let Some((t, Projection::Perspective(p))) = cams.iter().next() else {
         return;
     };
-    // the game's minute count: (day x 24 + hour) x 60 + minute, from the clock's start
-    let minutes = ((game.sim.hours_gone() + game.sim.start_hour()) * 60.0).floor() as f32;
+    // the game's minute count: (day x 24 + hour) x 60 + minute, the day field (the time
+    // object's [2], the HUD's "Day:", F040800) 1 on the first day (F031560 sets it to 1)
+    let minutes = ((game.sim.hours_gone() + game.sim.start_hour() + 24.0) * 60.0).floor() as f32;
     place_planets(&mut planets, t.translation, p.near, p.far, minutes);
 }
 
@@ -6366,6 +7487,7 @@ fn weather_tick(
     mut skies: ResMut<Assets<KenshiSkyMaterial>>,
     mut hdr: ResMut<kenshi_render::hdr::KenshiHdr>,
     cams: Query<&Projection, MainCam>,
+    frusta: Query<&bevy::camera::primitives::Frustum, MainCam>,
 ) {
     if let Some(Projection::Perspective(pp)) = cams.iter().next() {
         hdr.near = pp.near;
@@ -6373,6 +7495,15 @@ fn weather_tick(
         let up = (pp.fov * 0.5).tan();
         hdr.tan_half_fov = Vec2::new(up * pp.aspect_ratio, up);
     }
+    // the camera's frustum in world units for the sim's on-screen tests (F039194 / F041469 /
+    // F041470): each plane moved from the scene's origin to the world's
+    let origin = game.zone.origin;
+    game.sim.camera_frustum = frusta.iter().next().map(|f| {
+        std::array::from_fn(|k| {
+            let h = f.half_spaces[k].normal_d();
+            [h.x, h.y, h.z, h.w - (h.x * origin.x + h.y * origin.y + h.z * origin.z)]
+        })
+    });
     let w = &mut *weather;
     if w.map.is_none() {
         w.map = kenshi_world::biome::BiomeMap::load(&game.root);
@@ -6627,34 +7758,43 @@ fn body_shapes(mut commands: Commands, game: Res<Game>, bodies: Query<(&kenshi_r
         let Ok((anim, current)) = bodies.get(root) else { continue };
         let lost: [bool; 4] = std::array::from_fn(|s| game.sim.limb_lost(p.id, s));
         let values = game.body_values.get(&p.id);
-        if values.is_none() && !lost.iter().any(|&l| l) {
+        let legs = game.sim.arena.f[p.id].medical.parts.iter().any(|q| q.kind == 1 && (q.slot == 1 || q.slot == 2));
+        if values.is_none() && !lost.iter().any(|&l| l) && !legs {
             if current.is_some() {
                 commands.entity(root).remove::<kenshi_render::body_shape::BoneSizes>();
             }
             continue;
         }
-        let empty = HashMap::new();
-        let female = game.looks.get(&p.id).is_some_and(|l| l.female);
-        use kenshi_char::StatsEnumerated::{StatSmithingArmour, StatSmithingWeapon, StatStrength};
-        let f = &game.sim.arena.f[p.id];
-        let strong = f.level(StatStrength).max(f.level(StatSmithingWeapon)).max(f.level(StatSmithingArmour));
-        let muscle = (strong * 0.01 - 0.2) / (0.99 - 0.2);
-        let level = f.medical.hunger.level;
-        let thin = ((1.0 - (level - 1.0).clamp(0.0, 1.0)) * 1.5).clamp(0.0, 1.0);
-        let Some(sizes) = kenshi_render::body_shape::bone_sizes(&anim.rig.names, values.unwrap_or(&empty), female, muscle, thin, lost) else {
+        let Some(sizes) = body_sizes(&game, p.id, &anim.rig.names, lost) else {
             if std::env::var("KENSHI_EDITOR_DEBUG").is_ok() {
                 eprintln!("body shape: rig of {} bones: {:?}", anim.rig.names.len(), anim.rig.names);
             }
             continue;
         };
         if std::env::var("KENSHI_EDITOR_DEBUG").is_ok() && current != Some(&sizes) {
-            let v = values.unwrap_or(&empty);
-            eprintln!("body shape {} ({root:?}): Height {:?} Arm bulk {:?} Frame {:?}, muscle {muscle}", p.id, v.get("Height"), v.get("Arm bulk"), v.get("Frame"));
+            let v = values.cloned().unwrap_or_default();
+            eprintln!("body shape {} ({root:?}): Height {:?} Arm bulk {:?} Frame {:?}", p.id, v.get("Height"), v.get("Arm bulk"), v.get("Frame"));
         }
         if current != Some(&sizes) {
             commands.entity(root).insert(sizes);
         }
     }
+}
+
+/// The bone sizes of person `id`'s body (rig bones `names`) with limbs `lost` (`body_shapes`).
+fn body_sizes(game: &Game, id: usize, names: &[String], lost: [bool; 4]) -> Option<kenshi_render::body_shape::BoneSizes> {
+    let empty = HashMap::new();
+    let values = game.body_values.get(&id);
+    let female = game.looks.get(&id).is_some_and(|l| l.female);
+    use kenshi_char::StatsEnumerated::{StatSmithingArmour, StatSmithingWeapon, StatStrength};
+    let f = &game.sim.arena.f[id];
+    let strong = f.level(StatStrength).max(f.level(StatSmithingWeapon)).max(f.level(StatSmithingArmour));
+    let muscle = (strong * 0.01 - 0.2) / (0.99 - 0.2);
+    let level = f.medical.hunger.level;
+    let thin = ((1.0 - (level - 1.0).clamp(0.0, 1.0)) * 1.5).clamp(0.0, 1.0);
+    // the legs' ratio (F037450: robotic legs' "offset"s)
+    let ratio = looks::leg_fit(&game.sim, id).1;
+    kenshi_render::body_shape::bone_sizes_legs(names, values.unwrap_or(&empty), female, muscle, thin, lost, ratio)
 }
 
 /// (debugging) The debug lines drawn over everything.
@@ -6769,6 +7909,25 @@ fn ray_test(mut frames: Local<u32>, game: Res<Game>, windows: Query<&Window>, ca
     eprintln!("ray test: terrain {:?} click {:?}", terrain_at(&game, ray.origin, *ray.direction), ground_at(cam, at, &game, c));
 }
 
+/// A person's idle stance (the appearance's "idle stance", an ANIMATION's name): F037172's
+/// (its body file's, F038938), F021063's for one without (brave, PersonalityTags 9,
+/// "idle_stand_guard", fearful, 10, "idle_stand_timid", else "idle_stand_normal", F021090's
+/// default), the character editor's for one made there (F039450, its look's "idle stance").
+pub(crate) fn idle_stance(game: &Game, p: &kenshi_game::sim::Person) -> String {
+    game.looks
+        .get(&p.id)
+        .and_then(|l| l.idle.clone())
+        .or_else(|| p.character.as_deref().and_then(|c| kenshi_game::body_file::body_of(&game.root, &game.sim.data, c)).and_then(|b| b.idle_stance.clone()))
+        .unwrap_or_else(|| {
+            match p.personality {
+                9 => "idle_stand_guard",
+                10 => "idle_stand_timid",
+                _ => "idle_stand_normal",
+            }
+            .to_string()
+        })
+}
+
 /// The character editor's Posture, Shoulder set and Neck position on every person's body
 /// (F037432 -> F037400): the skeleton's "postures", "shoulder set" and "neck set" clips enabled
 /// at full weight, each held at its length x the value x 0.01. A person without editor values
@@ -6809,7 +7968,7 @@ fn postures(
 
 /// A race's Posture, Shoulder set and Neck position middles (its "editor limits" file's Body
 /// ranges for the gender), 50 where it has none.
-fn race_posture_mids(game: &Game, race: &str, female: bool) -> [f32; 3] {
+pub(crate) fn race_posture_mids(game: &Game, race: &str, female: bool) -> [f32; 3] {
     let mut out = [50.0; 3];
     let rec = game.sim.data.get(race).or_else(|| game.sim.data.of_type(kenshi_data::ItemType::Race).find(|r| r.name == race));
     let Some(file) = rec.and_then(|r| r.files.get("editor limits")).and_then(|f| game.res.find(f)) else { return out };

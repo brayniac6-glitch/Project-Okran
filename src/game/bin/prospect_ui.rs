@@ -47,7 +47,7 @@ struct Open {
 }
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 /// The area's half size (units) for a prospector of `skill` (F035164).
@@ -72,6 +72,8 @@ pub fn update(
     mut clicks: MessageReader<GuiClick>,
     windows: Query<&Window>,
     mut frames: Local<u32>,
+    header: kenshi_gui::WindowButtons,
+    mut sound: Option<ResMut<super::sound::Sound>>,
 ) {
     // (testing) KENSHI_PROSPECT_AT=frame: the selection prospects then
     *frames += 1;
@@ -80,6 +82,24 @@ pub fn update(
         game.sim.order_prospect(&sel);
     }
     let clicked: Vec<GuiClick> = clicks.read().cloned().collect();
+    // F042970: PROSPECT (or its key) with the window up closes it (F035087); else the character
+    // shown prospects (task 150, F039263) unless it refuses (F039262), "Prospect_Click" played
+    // as it takes it
+    if clicked.iter().any(|c| c.name == "OrdersProspectButton") {
+        if let Some(o) = win.open.take() {
+            close(&mut commands, o);
+            return;
+        }
+        if let Some(&shown) = game.selected.first() {
+            game.sim.order_prospect(&[shown]);
+            if game.sim.prospect_status(shown) == Some(0.0)
+                && let Some(s) = sound.as_mut()
+            {
+                s.post("Prospect_Click", super::sound::Channel::Ui);
+            }
+        }
+        hud_ui::log_orders(&game, "OrdersProspectButton");
+    }
     // new results: the window (again) on them
     if let Some(r) = game.sim.prospect_result.take() {
         if let Some(o) = win.open.take() {
@@ -90,8 +110,9 @@ pub fn update(
         return;
     }
     let Some(o) = win.open.as_mut() else { return };
-    let header = clicked.iter().any(|c| c.name == "Button" && o.ui.named.iter().any(|(_, e)| *e == c.widget));
-    if header || keys.just_pressed(KeyCode::Escape) {
+    // its X (the header button with the Event "close", F047288)
+    let closed = clicked.iter().any(|c| header.closes(c, &o.ui.roots));
+    if closed || keys.just_pressed(KeyCode::Escape) {
         let o = win.open.take().unwrap();
         close(&mut commands, o);
         return;

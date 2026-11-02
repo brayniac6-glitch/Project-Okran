@@ -31,7 +31,7 @@ pub struct SwordOf(pub usize);
 
 impl RangedMeshes {
     #[allow(clippy::too_many_arguments)]
-    fn get(&mut self, game: &Game, file: &str, material_of: Option<&str>, assets: &AssetServer, meshes: &mut Assets<Mesh>, look: &mut TerrainLook, objects: &mut Assets<KenshiObjectMaterial>) -> Option<(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)> {
+    pub(crate) fn get(&mut self, game: &Game, file: &str, material_of: Option<&str>, assets: &AssetServer, meshes: &mut Assets<Mesh>, look: &mut TerrainLook, objects: &mut Assets<KenshiObjectMaterial>) -> Option<(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)> {
         let key = format!("{file}|{}", material_of.unwrap_or(""));
         if let Some(m) = self.meshes.get(&key) {
             return m.clone();
@@ -62,7 +62,7 @@ impl RangedMeshes {
     }
 }
 
-fn spawn_parts(commands: &mut Commands, parts: &(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)) -> Vec<Entity> {
+pub(crate) fn spawn_parts(commands: &mut Commands, parts: &(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)) -> Vec<Entity> {
     parts.0.iter().map(|h| commands.spawn((Mesh3d(h.clone()), MeshMaterial3d(parts.1.clone()), Transform::default())).id()).collect()
 }
 
@@ -131,11 +131,21 @@ impl AttachPoints {
             .of_type(kenshi_data::ItemType::Race)
             .find_map(|r| r.files.get("attachment points").filter(|p| !p.is_empty()).and_then(|p| res.find(p)));
         let Some(phs) = file.and_then(|f| kenshi_io::phs::read(&root.join(f)).ok()) else { return AttachPoints(out) };
+        out = Self::of(&phs);
+        AttachPoints(out)
+    }
+
+    /// The points of an attachment points file: each actor's bone and, on it, where its first
+    /// offset sits.
+    pub fn of(phs: &kenshi_io::phs::Phs) -> HashMap<String, (String, Transform)> {
+        let mut out = HashMap::new();
         let mat = |f: &kenshi_io::phs::Frame| {
             let [a, b, c] = f.rows.map(Vec3::from);
-            // the frame's three vectors are its matrix rows (as the drawn result shows: a
-            // back sword lies across the back)
-            let q = Quat::from_mat3(&Mat3::from_cols(a, b, c).transpose()).normalize();
+            // the frame's three vectors are its axes (matrix columns): an actor's bone frame
+            // equals that bone's bind frame read so (Bip01 Spine2: x (0, 0.993, -0.120),
+            // y (1, 0, 0)), as the ragdoll reads them. Read as rows, the hip katana's turn was
+            // inverted: its blade pointed forwards and its hilt back
+            let q = Quat::from_mat3(&Mat3::from_cols(a, b, c)).normalize();
             Mat4::from_rotation_translation(q, Vec3::from(f.pos))
         };
         for a in &phs.actors {
@@ -143,7 +153,7 @@ impl AttachPoints {
             let local = mat(&a.bone_frame).inverse() * mat(frame);
             out.insert(a.name.clone(), (a.bone.clone(), Transform::from_matrix(local)));
         }
-        AttachPoints(out)
+        out
     }
 }
 

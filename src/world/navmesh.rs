@@ -468,6 +468,131 @@ pub struct PathRequest<Owner> {
     pub pass: Pass,
     /// The face the asker stood on (+0x38, setGoal F024356 from AICharacter +0x14).
     pub face: Option<FaceRef>,
+    /// The goal is goTo's point at the loaded area's edge (F040653 -> F032180) before its ground
+    /// height and navmesh snap, which `PathManager::update_on` gives it (`edge_snap`).
+    pub edge: bool,
+}
+
+/// The loaded zones as goTo (F040653) sees them: each zone's group (ZoneMap +0x20, F051571)
+/// and the zones whose navmesh is in (NavMeshManager +0x220, F032216).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedArea {
+    /// The loaded zones by group: 1 and up, the zones joined side by side sharing one; a zone
+    /// not loaded has none (0).
+    pub groups: std::collections::BTreeMap<(i32, i32), u32>,
+    /// The zones whose navmesh tile is loaded.
+    pub navmesh: std::collections::BTreeSet<(i32, i32)>,
+}
+
+/// F032180: the edge point is moved this far (units) past the loaded area's edge, into it.
+pub const EDGE_INSIDE: f32 = 1.0;
+/// F032180 -> F032167: the edge point snaps to the navmesh within 300 units (30 m) ...
+pub const EDGE_SNAP: f32 = 30.0;
+/// ... kept 5 units (0.5 m) clear of the mesh's edges.
+pub const EDGE_CLEARANCE: f32 = 0.5;
+
+impl LoadedArea {
+    /// @fn F051571
+    ///
+    /// The zones' groups: each loaded zone numbered 1, 2, .. in turn, then each takes the
+    /// lowest number of its four neighbours (ZoneMap +0x128..+0x140) that is loaded, over and
+    /// over till none changes; the zones joined side by side end on one number.
+    pub fn new(loaded: impl IntoIterator<Item = (i32, i32)>, navmesh: impl IntoIterator<Item = (i32, i32)>) -> Self {
+        let mut groups: std::collections::BTreeMap<(i32, i32), u32> = std::collections::BTreeMap::new();
+        for (i, z) in loaded.into_iter().enumerate() {
+            groups.entry(z).or_insert(i as u32 + 1);
+        }
+        let keys: Vec<(i32, i32)> = groups.keys().copied().collect();
+        loop {
+            let mut changed = false;
+            for &z in &keys {
+                for n in [(z.0 - 1, z.1), (z.0 + 1, z.1), (z.0, z.1 - 1), (z.0, z.1 + 1)] {
+                    if let Some(&g) = groups.get(&n)
+                        && g < groups[&z]
+                    {
+                        groups.insert(z, g);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        LoadedArea { groups, navmesh: navmesh.into_iter().collect() }
+    }
+
+    /// A zone's group (ZoneMap +0x20): 0 when not loaded.
+    pub fn group(&self, zone: (i32, i32)) -> u32 {
+        self.groups.get(&zone).copied().unwrap_or(0)
+    }
+
+    /// @fn F051550
+    ///
+    /// Whether two zones are in one group (two zones not loaded are: both 0).
+    pub fn same_group(&self, a: (i32, i32), b: (i32, i32)) -> bool {
+        self.group(a) == self.group(b)
+    }
+
+    /// @fn F032180
+    ///
+    /// The point (units) goTo sends a character to for a destination `to` beyond its group of
+    /// loaded zones, from `from`: along the line from `to` back to `from`, where it first meets
+    /// a side of one of the zones of `from`'s group (F051577: the loaded zones of its group;
+    /// each side tested where the line crosses it within the side's length, between `to` and
+    /// `from`), moved 1 unit on toward `from`, then `offset` along the side it crossed (z for a
+    /// side of constant x, x for one of constant z). No side crossed: `to` itself. Its ground
+    /// height and the navmesh snap that follow (F050534, F032167) are `NavWorld::edge_snap`'s.
+    pub fn edge_point(&self, from: [f32; 3], to: [f32; 3], offset: f32) -> [f32; 3] {
+        let g = self.group(crate::zone_of(from[0], from[2]));
+        let d = [from[0] - to[0], from[1] - to[1], from[2] - to[2]];
+        let (mut best, mut side) = (1.0f32, 0);
+        let lo = |i: i32| i as f32 * ZONE_SIZE - WORLD_SIZE / 2.0;
+        for (&(zx, zy), _) in self.groups.iter().filter(|&(_, &k)| k == g) {
+            let (mx, mz) = (lo(zx), lo(zy));
+            let mut tx = if 0.0 < d[0] {
+                (mx - to[0]) / d[0]
+            } else if d[0] < 0.0 {
+                (mx + ZONE_SIZE - to[0]) / d[0]
+            } else {
+                1.0
+            };
+            let z = d[2] * tx + to[2];
+            if z < mz || mz + ZONE_SIZE < z {
+                tx = 1.0;
+            }
+            let mut tz = if 0.0 < d[2] {
+                (mz - to[2]) / d[2]
+            } else if d[2] < 0.0 {
+                (mz + ZONE_SIZE - to[2]) / d[2]
+            } else {
+                1.0
+            };
+            let x = tz * d[0] + to[0];
+            if x < mx || mx + ZONE_SIZE < x {
+                tz = 1.0;
+            }
+            if 0.0 < tx && tx < best {
+                side = 1;
+                best = tx;
+            }
+            if 0.0 < tz && tz < best {
+                side = 2;
+                best = tz;
+            }
+        }
+        let mut p = to;
+        if best < 1.0 {
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            p = std::array::from_fn(|k| to[k] + d[k] * best + d[k] / l * EDGE_INSIDE);
+            match side {
+                1 => p[2] += offset,
+                2 => p[0] += offset,
+                _ => {}
+            }
+        }
+        p
+    }
 }
 
 /// A shut door across the navmesh (DoorStuff marks its door along the navmesh while it is under
@@ -533,6 +658,8 @@ pub struct PathManager<Owner> {
     pub queue: Vec<PathRequest<Owner>>,
     /// The request answered last.
     pub last: Option<PathRequest<Owner>>,
+    /// The loaded zones goTo reads (F040653); none: every zone as one, every navmesh in.
+    pub area: Option<LoadedArea>,
 }
 
 impl<Owner> Default for PathManager<Owner> {
@@ -541,6 +668,7 @@ impl<Owner> Default for PathManager<Owner> {
             incoming: vec![],
             queue: vec![],
             last: None,
+            area: None,
         }
     }
 }
@@ -581,7 +709,18 @@ impl<Owner: PartialEq + Clone> PathManager<Owner> {
                 PRIORITY_NORMAL
             },
             pass,
+            edge: false,
         });
+    }
+
+    /// A request to goTo's point at the loaded area's edge (`LoadedArea::edge_point`): the
+    /// manager gives it its ground and navmesh snap first (`NavWorld::edge_snap`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_edge(&mut self, owner: Owner, start: [f32; 3], face: Option<FaceRef>, goal: [f32; 3], radius: f32, water_cost: f32, urgent: bool, pass: Pass) {
+        self.submit_from(owner, start, face, goal, radius, water_cost, urgent, pass);
+        if let Some(r) = self.incoming.last_mut() {
+            r.edge = true;
+        }
     }
 
     /// @fn F032211
@@ -595,6 +734,7 @@ impl<Owner: PartialEq + Clone> PathManager<Owner> {
             priority: -1,
             pass: Pass::ANYONE,
             face: None,
+            edge: false,
         });
     }
 
@@ -603,6 +743,12 @@ impl<Owner: PartialEq + Clone> PathManager<Owner> {
     /// Merge the incoming requests, then answer the first queued one. A cancel that replaced a
     /// queued request removes it (its answer would go to no one).
     pub fn update(&mut self, nav: &NavWorld) -> Option<(Owner, PathResult)> {
+        self.update_on(nav, &mut |_, _| 0.0)
+    }
+
+    /// `update`, with the ground's height (units) at x, z for the edge points
+    /// (`NavWorld::edge_snap`).
+    pub fn update_on(&mut self, nav: &NavWorld, ground: &mut dyn FnMut(f32, f32) -> f32) -> Option<(Owner, PathResult)> {
         for r in std::mem::take(&mut self.incoming) {
             if let Some(i) = self.queue.iter().position(|q| q.owner == r.owner) {
                 if r.priority < 1 {
@@ -622,7 +768,10 @@ impl<Owner: PartialEq + Clone> PathManager<Owner> {
         if self.queue.is_empty() {
             return None;
         }
-        let r = self.queue.remove(0);
+        let mut r = self.queue.remove(0);
+        if r.edge {
+            r.goal = nav.edge_snap(r.goal, ground);
+        }
         let result = nav.find_path_from(r.face, r.start, r.goal, r.radius, r.water_cost, r.pass);
         let owner = r.owner.clone();
         self.last = Some(r);
@@ -671,6 +820,9 @@ pub enum PathResult {
 
 /// Search radius for the start face (F032235 passes 500 m to F032163).
 pub const START_SEARCH: f32 = 500.0;
+/// How near the start the coherent ray must meet the face a mover stood on for it to be kept
+/// (F032166: 0.1 at 0x1403a2208, the input's +0x40 that F064708 compares the hit against).
+pub const HINT_REACH: f32 = 0.1;
 /// Search radius for the goal face before falling back to `START_SEARCH` (F032185, 30 m).
 pub const GOAL_SEARCH: f32 = 30.0;
 /// Margin added to the agent radius for the goal (F032235: radius + 0.05).
@@ -684,7 +836,9 @@ pub const MAX_ITERATIONS: usize = 100_000;
 /// The loaded navmesh tiles.
 #[derive(Debug, Clone, Default)]
 pub struct NavWorld {
-    pub sections: HashMap<i64, Section>,
+    /// By uid (FxHash: looked up many times a search step; the default hasher's order was
+    /// random each run already, so nothing hangs on the order).
+    pub sections: FxMap<i64, Section>,
     /// The tiles loaded.
     pub tiles: std::collections::HashSet<(i32, i32)>,
     /// The faces by GRID-metre cell (x, z) they overlap, with their bounds: what the query
@@ -738,9 +892,11 @@ impl<'a> IntoIterator for &'a GridCell {
 }
 
 /// The grid's hasher (FxHash's mix): its keys are small cell numbers, looked up thousands of
-/// times a search; the map is only ever read by key.
+/// times a search; the map is only ever read by key. Also the hasher of the searches' maps and
+/// sets and the clearance caches, which are only ever read by key too (so their order, which
+/// the hasher sets, is never seen).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CellHash(u64);
+pub struct CellHash(u64);
 
 impl std::hash::Hasher for CellHash {
     fn finish(&self) -> u64 {
@@ -754,7 +910,23 @@ impl std::hash::Hasher for CellHash {
     fn write_i32(&mut self, v: i32) {
         self.0 = (self.0.rotate_left(5) ^ v as u32 as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
 }
+
+/// A map or set read only by key (`CellHash`).
+pub type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<CellHash>>;
+pub(crate) type FxSet<K> = HashSet<K, std::hash::BuildHasherDefault<CellHash>>;
 
 /// The face grid's cell side (metres).
 /// (testing) Wall sweeps taken, and those that ended stuck (F024365's logged case).
@@ -777,12 +949,32 @@ pub struct Clearance {
 /// The clearances worked out so far, by (section, edge, face across, radius bits, the stretch's
 /// ends' bits: one edge can meet a face along more than one stretch); emptied whenever the faces
 /// change.
+/// The second map: the clearances between a face's pairs of edges, by (face, the two edges,
+/// radius bits) (`edge_pair_clearance`). The third: the walls `edge_pair_clearance` gathers
+/// round a face, by (face, radius bits): the same for each of its pairs, so gathered once.
+/// The fourth: the path searches known to fail whatever their start and goal points
+/// (`DeadEnd`, `search`).
 #[derive(Debug, Default)]
-pub(crate) struct ClearanceCache(std::sync::Mutex<HashMap<(i64, u32, FaceRef, u32, [u32; 4]), Clearance>>);
+pub(crate) struct ClearanceCache(
+    std::sync::Mutex<FxMap<(i64, u32, FaceRef, u32, [u32; 4]), Clearance>>,
+    std::sync::Mutex<FxMap<(FaceRef, u32, u32, u32), f32>>,
+    std::sync::Mutex<FxMap<(FaceRef, u32), std::sync::Arc<Vec<([f32; 3], [f32; 3])>>>>,
+    std::sync::Mutex<FxSet<DeadEnd>>,
+);
+
+/// A path search's dead end: its start face, goal face and radius bits, and what the gates make
+/// of its first steps: none in play (`[0]`), else 1, the pass (faction, player), every barrier
+/// (ends, heights, owner, shut, locked) and whether each of the start's steps is barred.
+pub(crate) type DeadEnd = (FaceRef, FaceRef, u32, Vec<u32>);
 
 impl Clone for ClearanceCache {
     fn clone(&self) -> Self {
-        ClearanceCache(std::sync::Mutex::new(self.0.lock().map(|m| m.clone()).unwrap_or_default()))
+        ClearanceCache(
+            std::sync::Mutex::new(self.0.lock().map(|m| m.clone()).unwrap_or_default()),
+            std::sync::Mutex::new(self.1.lock().map(|m| m.clone()).unwrap_or_default()),
+            std::sync::Mutex::new(self.2.lock().map(|m| m.clone()).unwrap_or_default()),
+            std::sync::Mutex::new(self.3.lock().map(|m| m.clone()).unwrap_or_default()),
+        )
     }
 }
 
@@ -796,18 +988,81 @@ pub(crate) fn grid_cell(v: f32) -> i32 {
 struct Open {
     f: f32,
     g: f32,
-    face: FaceRef,
+    node: usize,
 }
 impl Eq for Open {}
 impl Ord for Open {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.f.total_cmp(&self.f).then_with(|| o.face.cmp(&self.face))
+        o.f.total_cmp(&self.f).then_with(|| o.node.cmp(&self.node))
     }
 }
 impl PartialOrd for Open {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
+}
+
+/// The closest points of segments `la`-`lb` and `ra`-`rb`, as parameters along each (Havok's
+/// segment-segment closest points, F065095: the first's worked out, the second's from it, the
+/// first's again from that, each held to the segment).
+fn segments_closest(la: [f32; 3], lb: [f32; 3], ra: [f32; 3], rb: [f32; 3]) -> (f32, f32) {
+    let (d1, d2, r) = (sub(lb, la), sub(rb, ra), sub(ra, la));
+    let (a, e, b, c, g) = (dot(d1, d1), dot(d2, d2), dot(d1, d2), dot(d1, r), dot(d2, r));
+    let denom = (a * e - b * b).max(f32::EPSILON * f32::EPSILON);
+    let s0 = ((e * c - g * b) / denom).clamp(0.0, 1.0);
+    let t = if e > 0.0 { ((s0 * b - g) / e).clamp(0.0, 1.0) } else { 0.0 };
+    let s1 = if a > 0.0 { ((t * b + c) / a).clamp(0.0, 1.0) } else { 0.0 };
+    (s1, t)
+}
+
+/// A node of the path search (F065907): the crossing of edge `edge` of face `from` into face
+/// `face` across `portal`, at `at` (the edge's midpoint; the start's and the goal's own points),
+/// with its cost so far and the node it was reached from.
+#[derive(Debug, Clone)]
+struct SearchNode {
+    from: FaceRef,
+    edge: u32,
+    face: FaceRef,
+    portal: Portal,
+    at: [f32; 3],
+    g: f32,
+    parent: Option<usize>,
+    goal: bool,
+}
+
+/// @fn F065907
+///
+/// The cost at `next` (an edge's midpoint, or the goal) of a step from a node at `at` (cost `g`,
+/// crossed at `portal`) as Havok's search works it out with its grandparent distance (the
+/// search input's +0x85, on by default, F064318; Kenshi's request F032208 keeps it): the way
+/// from the node's parent (`grand`: its point and cost), through the point X of this node's
+/// edge nearest the line from the parent's point to `next` (the segments' closest points, the
+/// line's parameter worked out first and both held to the segments), costs the parent's cost,
+/// plus its distance to X times the cost per metre of the step that reached this node (at
+/// least 1), plus X to `next`; taken when cheaper than this node's cost plus its point to
+/// `next`. The step part (X or the node's point to `next`) goes through the cost modifier
+/// `modify`; never below `g`.
+fn step_cost(at: [f32; 3], g: f32, portal: Portal, grand: Option<([f32; 3], f32)>, next: [f32; 3], modify: impl Fn(f32) -> f32) -> f32 {
+    let direct = distance(at, next);
+    let (base, step) = match grand {
+        Some((s, gs)) => {
+            let (a, b) = portal;
+            let (w, d, r) = (sub(next, s), sub(b, a), sub(s, a));
+            let (ww, dd, wd, rw, rd) = (dot(w, w), dot(d, d), dot(w, d), dot(r, w), dot(r, d));
+            // Havok's epsilon (its vector constants' HK_QUADREAL_EPS)
+            let denom = (ww * dd - wd * wd).max(f32::EPSILON);
+            let t = if denom <= f32::EPSILON { 1.0 } else { (ww * rd - rw * wd).clamp(0.0, denom) / denom };
+            let sp = if ww > 0.0 { ((t * wd - rw) / ww).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if dd > 0.0 { ((sp * wd + rd) / dd).clamp(0.0, 1.0) } else { 0.0 };
+            let x = add(a, scale(d, t));
+            let back = distance(at, s);
+            let per = if back > 0.0 { ((g - gs) / back).max(1.0) } else { 1.0 };
+            let (via, rest) = (gs + distance(s, x) * per, distance(x, next));
+            if via + rest < direct + g { (via, rest) } else { (g, direct) }
+        }
+        None => (g, direct),
+    };
+    (base + modify(step)).max(g)
 }
 
 impl NavWorld {
@@ -817,10 +1072,35 @@ impl NavWorld {
         self.generation
     }
 
+    /// The clearances worked out so far dropped (a face's data changed).
+    pub(crate) fn drop_clearances(&mut self) {
+        if let Ok(m) = self.clearances.0.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.1.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.2.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.3.get_mut() {
+            m.clear();
+        }
+    }
+
     /// The faces or the grid are about to change: a new generation.
     pub(crate) fn touch(&mut self) {
         self.generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(m) = self.clearances.0.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.1.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.2.get_mut() {
+            m.clear();
+        }
+        if let Ok(m) = self.clearances.3.get_mut() {
             m.clear();
         }
     }
@@ -949,8 +1229,13 @@ impl NavWorld {
     /// @fn F032166
     ///
     /// The face a mover at `p` stands on, as AICharacter keeps it (+0x14): the coherent
-    /// bidirectional ray of `vertical_face` over `range`, the face it stood on (`hint`) taken
-    /// first when the ray meets it; with its height there (the mover is set onto it).
+    /// bidirectional ray (F064709) from `range` below `p` to `range` above it. The face it
+    /// stood on (`hint`) is taken first, but only when the ray meets it within `HINT_REACH` of
+    /// `p` (F064708: the hit's distance from the start under the input's +0x40, which F032166
+    /// sets to 0.1 at 0x1403a2208); else the mediator's castBidirectionalRay (vtable +0x40,
+    /// F066534), whose collector (NavMeshMediatorBidirectionalRayCastCollector, F066556) keeps
+    /// the hit with the least |t - 0.5|: the face nearest in height, above or below
+    /// (`vertical_face`). With its height there (the mover is set onto it).
     pub fn track_face(&self, p: [f32; 3], hint: Option<FaceRef>, range: f32) -> Option<(FaceRef, f32)> {
         if let Some(h) = hint
             && self.face_valid(h)
@@ -958,7 +1243,7 @@ impl NavWorld {
             && self.over(h, p)
         {
             let y = self.height_on(h, p);
-            if (y - p[1]).abs() <= range {
+            if (y - p[1]).abs() < HINT_REACH {
                 return Some((h, y));
             }
         }
@@ -1035,7 +1320,7 @@ impl NavWorld {
 
     /// Faces across an edge of `f`, with the shared stretch of the edge (the portal): the
     /// section's own pairing, or its streaming links into loaded sections.
-    pub fn across(&self, f: FaceRef, edge: u32) -> Vec<(FaceRef, Portal)> {
+    pub fn across(&self, f: FaceRef, edge: u32) -> smallvec::SmallVec<[(FaceRef, Portal); 2]> {
         let t = &self.sections[&f.section];
         let e = t.edges[edge as usize];
         let (a, b) = self.edge_ends(f, edge);
@@ -1044,9 +1329,9 @@ impl NavWorld {
                 section: f.section,
                 face: e.opposite_face as u32,
             };
-            return vec![(g, (a, b))];
+            return smallvec::smallvec![(g, (a, b))];
         }
-        let mut out = Vec::new();
+        let mut out = smallvec::SmallVec::new();
         for &(other, face, oe) in t.links.get(&edge).into_iter().flatten() {
             // links into unloaded sections, or stale ones past the far section's end, lead nowhere
             let Some(o) = self.sections.get(&other) else {
@@ -1081,13 +1366,6 @@ impl NavWorld {
         (t.vertices[e.a as usize], t.vertices[e.b as usize])
     }
 
-    /// An edge nothing passes through (no link into a face the edge filter lets in).
-    fn wall(&self, f: FaceRef, edge: u32) -> bool {
-        self.across(f, edge)
-            .iter()
-            .all(|(n, _)| !edge_enabled(self.face(*n).kind))
-    }
-
     /// @fn F032202
     ///
     /// The clearances Havok's cache gives for the stretch `a` - `b` of edge `edge` of face `f`
@@ -1105,13 +1383,13 @@ impl NavWorld {
         let mut walls = Vec::new();
         self.walls_along(f, a, b, radius, &mut walls);
         let flat = |v: [f32; 3]| [v[0], 0.0, v[2]];
+        let walls: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = walls.iter().map(|&(wa, wb, _)| (wa, wb, flat(wa), flat(wb))).collect();
         // walls more than 1 m above or below (another floor, a ramp's far end) do not count
         let at = |q: [f32; 3]| {
             let qf = flat(q);
             walls
                 .iter()
-                .filter_map(|&(wa, wb, _)| {
-                    let (fa, fb) = (flat(wa), flat(wb));
+                .filter_map(|&(wa, wb, fa, fb)| {
                     let t = segment_t(qf, fa, fb);
                     ((wa[1] + (wb[1] - wa[1]) * t - q[1]).abs() <= 1.0).then(|| distance(qf, lerp(fa, fb, t)))
                 })
@@ -1152,6 +1430,152 @@ impl NavWorld {
             m.insert(key, c);
         }
         c
+    }
+
+    /// @fn F065934
+    ///
+    /// Whether a mover of `radius` may cross face `f` from its edge `i` (the one crossed in) to
+    /// its edge `j`. Havok's step (F065907, through F065934 for a node reached across an edge)
+    /// asks the clearance cache for the face's table of clearances between each pair of its
+    /// edges (worked out once per face, F065100 / F065095: `edge_pair_clearance`) and lets an
+    /// edge out only when its pair with the edge crossed in holds the agent's size; the edge
+    /// crossed in itself always passes, and with no size every edge does.
+    /// (assumption) The table's bytes (quantized by the cache's scale, the size ceil'd by it,
+    /// 0x140d10240) are compared here as the floats they hold.
+    pub fn edge_pair_open(&self, f: FaceRef, i: u32, j: u32, radius: f32) -> bool {
+        i == j || radius <= 0.0 || self.edge_pair_clearance(f, i, j, radius) >= radius
+    }
+
+    /// @fn F065095
+    ///
+    /// The clearance between edges `i` and `j` of face `f` (Havok's clearance cache, per face,
+    /// F065100), worked out up to `radius`: from each edge's point of most clearance (its MCP,
+    /// the point and value `clearance` gives, F065094) to the other's. Points that coincide
+    /// (within 6 float epsilons of their size) give the first's value. Otherwise the lesser of
+    /// the two values, unless a wall on one side of the line between them comes nearer a wall on
+    /// the other side (their segments' closest points, the midpoint of those within the line's
+    /// span) than twice that: then half that gap. The walls are those near the face; each is
+    /// sided by the vertical plane through the line (by its part within the line's span: the
+    /// side of its far end, its distance that of its near end), one on the line taking the side
+    /// away from the face's centre, and each side is gone through nearest first.
+    /// (stand-in) The walls gathered (F065099, not ported): `walls_along` each edge, within twice
+    /// `radius`; the near-the-line epsilon (the cache's own) is taken as 1e-4.
+    pub fn edge_pair_clearance(&self, f: FaceRef, i: u32, j: u32, radius: f32) -> f32 {
+        let (i, j) = (i.max(j), i.min(j));
+        let key = (f, i, j, radius.to_bits());
+        if let Some(c) = self.clearances.1.lock().ok().and_then(|m| m.get(&key).copied()) {
+            return c;
+        }
+        let mcp = |e: u32| {
+            let (a, b) = self.edge_ends(f, e);
+            let c = self.clearance(f, e, f, a, b, radius);
+            (lerp(a, b, c.interp), c.most, a, b)
+        };
+        let (pk, ck, ak, bk) = mcp(i);
+        let (pm, cm, am, bm) = mcp(j);
+        let size = [ak, bk, am, bm].iter().flat_map(|v| v.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+        let tol = size * f32::EPSILON * 6.0;
+        let c = if (0..3).all(|k| (pk[k] - pm[k]).abs() <= tol) {
+            ck
+        } else {
+            let mut limit = 2.0 * ck.min(cm);
+            let d = sub(pm, pk);
+            // the vertical plane through the line (up x d)
+            let mut nrm = cross([0.0, 1.0, 0.0], d);
+            let l = dot(nrm, nrm);
+            nrm = if l > 0.0 { scale(nrm, 1.0 / l.sqrt()) } else { [0.0; 3] };
+            let w = -dot(nrm, pk);
+            let dd = dot(d, d);
+            let sd = if dd > 0.0 { scale(d, 1.0 / dd) } else { [0.0; 3] };
+            let so = -dot(sd, pk);
+            let corners: Vec<[f32; 3]> = self.sections[&f.section].corners(f.face).collect();
+            let centre = scale(corners.iter().fold([0.0; 3], |m, q| add(m, *q)), 1.0 / corners.len().max(1) as f32);
+            let walls = self.pair_walls(f, radius);
+            let (mut left, mut right): (Vec<([f32; 3], [f32; 3], f32)>, Vec<([f32; 3], [f32; 3], f32)>) = (Vec::new(), Vec::new());
+            for &(a, b) in walls.iter() {
+                // (stand-in, F065099) a wall more than 1 m above or below the line where they
+                // come nearest on the ground plane (another floor, a ramp's far end) left out
+                let flat = |v: [f32; 3]| [v[0], 0.0, v[2]];
+                let (sw, sl) = segments_closest(flat(a), flat(b), flat(pk), flat(pm));
+                if (lerp(a, b, sw)[1] - lerp(pk, pm, sl)[1]).abs() > 1.0 {
+                    continue;
+                }
+                let (ha, hb, ta, tb) = (dot(nrm, a) + w, dot(nrm, b) + w, dot(sd, a) + so, dot(sd, b) + so);
+                let (h0, h1, t0, t1) = if tb < ta { (hb, ha, tb, ta) } else { (ha, hb, ta, tb) };
+                let (side, near) = if t1 < 0.0 {
+                    (h1, h1)
+                } else if t0 > 1.0 {
+                    (h0, h0)
+                } else {
+                    let span = t1 - t0;
+                    let inv = if span == 0.0 { 0.0 } else { 1.0 / span };
+                    let c0 = if t0 < 0.0 { (0.0 - t0) * inv * (h1 - h0) + h0 } else { h0 };
+                    let c1 = if t1 > 1.0 { (1.0 - t0) * inv * (h1 - h0) + h0 } else { h1 };
+                    if c1.abs() < c0.abs() { (c1.abs().copysign(c0), c1.abs()) } else { (c0.abs().copysign(c1), c0.abs()) }
+                };
+                let side = if side.abs() < 1e-4 { side - (dot(nrm, centre) + w) } else { side };
+                if side <= 0.0 {
+                    right.push((a, b, near.abs()));
+                } else {
+                    left.push((a, b, near.abs()));
+                }
+            }
+            left.sort_by(|x, y| x.2.total_cmp(&y.2));
+            right.sort_by(|x, y| x.2.total_cmp(&y.2));
+            if !left.is_empty() && !right.is_empty() {
+                let mut best = limit * limit;
+                let (lo, hi) = (dot(d, pk), dot(d, pm));
+                'l: for &(la, lb, ld) in &left {
+                    if limit < ld {
+                        break;
+                    }
+                    for &(ra, rb, rd) in &right {
+                        if limit < rd + ld {
+                            continue 'l;
+                        }
+                        let (s1, t) = segments_closest(la, lb, ra, rb);
+                        let (ql, qr) = (lerp(la, lb, s1), lerp(ra, rb, t));
+                        let diff = sub(ql, qr);
+                        let d2s = dot(diff, diff);
+                        if d2s < best {
+                            let mid = sub(ql, scale(diff, 0.5));
+                            let along = dot(d, mid);
+                            if lo < along && along < hi {
+                                best = d2s;
+                                limit = d2s.sqrt();
+                            }
+                        }
+                    }
+                }
+            }
+            limit * 0.5
+        };
+        if let Ok(mut m) = self.clearances.1.lock() {
+            m.insert(key, c);
+        }
+        c
+    }
+
+    /// The walls `edge_pair_clearance` takes for face `f`: `walls_along` each of its edges within
+    /// twice `radius`, in the edges' order (kept per face and radius: every pair of the face's
+    /// edges takes the same).
+    fn pair_walls(&self, f: FaceRef, radius: f32) -> std::sync::Arc<Vec<([f32; 3], [f32; 3])>> {
+        let key = (f, radius.to_bits());
+        if let Some(w) = self.clearances.2.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return w;
+        }
+        let mut walls = Vec::new();
+        let mut some = Vec::new();
+        for e in self.face_edges(f) {
+            let (a, b) = self.edge_ends(f, e);
+            self.walls_along(f, a, b, 2.0 * radius, &mut some);
+            walls.extend(some.drain(..).map(|(a, b, _)| (a, b)));
+        }
+        let walls = std::sync::Arc::new(walls);
+        if let Ok(mut m) = self.clearances.2.lock() {
+            m.insert(key, walls.clone());
+        }
+        walls
     }
 
     pub(crate) fn face_edges(&self, f: FaceRef) -> std::ops::Range<u32> {
@@ -1307,15 +1731,15 @@ impl NavWorld {
         let flat = |v: [f32; 3]| [v[0], 0.0, v[2]];
         let (pf, qf) = (flat(p), flat(q));
         let point = pf == qf;
-        let mut seen: HashSet<FaceRef> = HashSet::new();
+        let mut seen: FxSet<FaceRef> = FxSet::default();
         let mut open = vec![face];
         seen.insert(face);
         while let Some(f) = open.pop() {
             if seen.len() > 512 {
                 break;
             }
-            let c: Vec<[f32; 3]> = self.sections[&f.section].corners(f.face).collect();
-            let mid = scale(c.iter().fold([0.0; 3], |m, q| add(m, flat(*q))), 1.0 / c.len().max(1) as f32);
+            let (sum, n) = self.sections[&f.section].corners(f.face).fold(([0.0; 3], 0usize), |(m, n), q| (add(m, flat(q)), n + 1));
+            let mid = scale(sum, 1.0 / n.max(1) as f32);
             for e in self.face_edges(f) {
                 let (a3, b3) = self.edge_ends(f, e);
                 let (a, b) = (flat(a3), flat(b3));
@@ -1327,7 +1751,10 @@ impl NavWorld {
                 if near > reach {
                     continue;
                 }
-                if self.wall(f, e) {
+                // a wall: an edge nothing passes through (no link into a face the edge filter
+                // lets in)
+                let across = self.across(f, e);
+                if across.iter().all(|(n, _)| !edge_enabled(self.face(*n).kind)) {
                     let ab = sub(b, a);
                     let mut n = [ab[2], 0.0, -ab[0]];
                     let l = dot(n, n).sqrt();
@@ -1339,9 +1766,9 @@ impl NavWorld {
                         n = scale(n, -1.0);
                     }
                     out.push((a3, b3, n));
-                    shared |= !self.across(f, e).is_empty();
+                    shared |= !across.is_empty();
                 } else {
-                    for (g, _) in self.across(f, e) {
+                    for (g, _) in across {
                         if edge_enabled(self.face(g).kind) && seen.insert(g) {
                             open.push(g);
                         }
@@ -1464,7 +1891,7 @@ impl NavWorld {
     pub fn reachable(&self, from: FaceRef, to: FaceRef) -> bool {
         let start = (from.section, self.face(from).cluster as u32);
         let goal = (to.section, self.face(to).cluster as u32);
-        let mut seen = HashSet::from([start]);
+        let mut seen: FxSet<(i64, u32)> = FxSet::from_iter([start]);
         let mut stack = vec![start];
         while let Some(n) = stack.pop() {
             if n == goal {
@@ -1495,9 +1922,13 @@ impl NavWorld {
         false
     }
 
-    /// A* over faces (F032208's search): steps cost the distance between crossing points (edge
-    /// midpoints), modified by the entered face's type; gaps between walls narrower than the
-    /// agent's diameter, and edges into faces the edge filter shuts, are skipped. Returns the crossed edges as portals.
+    /// Havok's A* (F032208's hkaiPathfindingUtil::findPath, F064327; the step F065907): its
+    /// nodes are the edges crossed (a face reached across two edges is two nodes), each at its
+    /// edge's midpoint, the start and the goal at their points; a step across a face costs the
+    /// distance from the node's point to the next edge's midpoint, modified by that face's type
+    /// (the WaterCostModifier, F032307), or the grandparent way when cheaper (`step_cost`); gaps
+    /// between walls narrower than the agent's diameter, and edges into faces the edge filter
+    /// shuts, are skipped. Returns the crossed edges as portals.
     /// @fn F032208
     fn search(
         &self,
@@ -1509,7 +1940,7 @@ impl NavWorld {
         water_cost: f32,
         pass: Pass,
     ) -> Option<(Vec<Portal>, Vec<FaceRef>, Vec<(FaceRef, u32)>)> {
-        self.search_with(from, start, to, goal, radius, water_cost, pass, true, edge_enabled)
+        self.search_inner(from, start, to, goal, radius, water_cost, pass, true, edge_enabled, true)
     }
 
     /// The search with the edge filter `enabled` (F032309's EdgeFilter for paths; GateFilter
@@ -1527,48 +1958,110 @@ impl NavWorld {
         clear: bool,
         enabled: fn(i32) -> bool,
     ) -> Option<(Vec<Portal>, Vec<FaceRef>, Vec<(FaceRef, u32)>)> {
+        self.search_inner(from, start, to, goal, radius, water_cost, pass, clear, enabled, false)
+    }
+
+    /// `search_with`, with `dead_ends` the known dead ends kept and looked up (`DeadEnd`).
+    ///
+    /// Which nodes the search reaches does not hang on the start point (but for the gates on
+    /// its first steps), the goal point or the costs: a node's steps follow from its key and its
+    /// stretch of edge (the first of the edge's stretches into that face to pass the clearance
+    /// test, whichever node reaches it first), the start node's from its face and the gates on
+    /// them. A search that went through every node it could reach (the open list emptied, under
+    /// the iteration cap) without ever coming to the goal's face fails the same from anywhere in
+    /// its start face with the same gates on its first steps, to anywhere in the goal's face,
+    /// until the faces change (the dead ends are dropped with the clearances) or the gates do
+    /// (they are in the key). Same answers, without the search.
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner(
+        &self,
+        from: FaceRef,
+        start: [f32; 3],
+        to: FaceRef,
+        goal: [f32; 3],
+        radius: f32,
+        water_cost: f32,
+        pass: Pass,
+        clear: bool,
+        enabled: fn(i32) -> bool,
+        dead_ends: bool,
+    ) -> Option<(Vec<Portal>, Vec<FaceRef>, Vec<(FaceRef, u32)>)> {
+        let mut dead_end: Option<DeadEnd> = None;
+        let mut to_reached = false;
         // a face the cutter took out is empty: nothing leads out of it
         if self.face_cut(from) {
             return None;
         }
         let gated = !pass.ignore && self.barriers.iter().any(|b| b.shut);
+        // node 0 the start (Havok's 0x3fe key), the rest the edges crossed (keyed by the face
+        // left, its edge and the face entered) and the goal (0x3fd: flag 8, ends the search)
+        let mut nodes: Vec<SearchNode> = vec![SearchNode { from, edge: u32::MAX, face: from, portal: (start, start), at: start, g: 0.0, parent: None, goal: false }];
+        let mut keys: FxMap<(FaceRef, u32, FaceRef), usize> = FxMap::default();
+        let mut goal_node: Option<usize> = None;
         let mut open = BinaryHeap::new();
-        let mut best: HashMap<FaceRef, f32> = HashMap::from([(from, 0.0)]);
-        let mut point: HashMap<FaceRef, [f32; 3]> = HashMap::from([(from, start)]);
-        let mut parent: HashMap<FaceRef, (FaceRef, Portal, u32)> = HashMap::new();
-        open.push(Open {
-            f: distance(start, goal),
-            g: 0.0,
-            face: from,
-        });
+        open.push(Open { f: distance(start, goal), g: 0.0, node: 0 });
         let mut iterations = 0;
-        while let Some(Open { g, face, .. }) = open.pop() {
-            if face == to {
+        while let Some(Open { g, node, .. }) = open.pop() {
+            if g > nodes[node].g {
+                continue;
+            }
+            if nodes[node].goal {
                 let (mut portals, mut faces, mut crossed) = (Vec::new(), Vec::new(), Vec::new());
-                let mut f = to;
-                while let Some(&(p, portal, e)) = parent.get(&f) {
-                    portals.push(portal);
-                    faces.push(f);
-                    crossed.push((p, e));
-                    f = p;
+                let mut k = nodes[node].parent;
+                while let Some(i) = k.filter(|&i| i != 0) {
+                    let n = &nodes[i];
+                    portals.push(n.portal);
+                    faces.push(n.face);
+                    crossed.push((n.from, n.edge));
+                    k = n.parent;
                 }
                 portals.reverse();
                 faces.reverse();
                 crossed.reverse();
                 return Some((portals, faces, crossed));
             }
-            if g > best[&face] {
-                continue;
-            }
             iterations += 1;
             if iterations > MAX_ITERATIONS {
                 return None;
             }
-            let here = point[&face];
+            let cur = nodes[node].clone();
+            let face = cur.face;
+            // the face crossed by each step from here (the modifier's face, F032307)
+            let kind_here = self.face(face).kind;
+            // the grandparent way (none from the start: Havok's flag 0x20 test, bVar29)
+            let grand = cur.parent.map(|p| (nodes[p].at, nodes[p].g));
+            let mut next_steps: Vec<(Option<(FaceRef, u32, FaceRef)>, Portal, [f32; 3])> = Vec::new();
+            // this face's edge the node crossed in by (none for the start): of the edges across
+            // the one crossed (a streaming link may join one edge to several), the one the
+            // crossed stretch lies on
+            let entered: Option<u32> = if cur.edge == u32::MAX {
+                None
+            } else {
+                let flat = |v: [f32; 3]| [v[0], 0.0, v[2]];
+                let at = flat(cur.at);
+                self.twins(cur.from, cur.edge)
+                    .into_iter()
+                    .filter(|&(g, _)| g == face)
+                    .map(|(_, fe)| {
+                        let (a, b) = self.edge_ends(face, fe);
+                        let (a, b) = (flat(a), flat(b));
+                        (distance(at, lerp(a, b, segment_t(at, a, b))), fe)
+                    })
+                    .min_by(|x, y| x.0.total_cmp(&y.0))
+                    .map(|(_, fe)| fe)
+            };
+            // in the goal's face, the goal is a neighbour (at its point)
+            if face == to {
+                to_reached = true;
+                next_steps.push((None, (goal, goal), goal));
+            }
             for e in self.face_edges(face) {
                 for (next, (a, b)) in self.across(face, e) {
-                    let kind = self.face(next).kind;
-                    if !enabled(kind) {
+                    // not back across the edge this node crossed (Havok skips its opposite)
+                    if cur.edge != u32::MAX && next == cur.from && self.twins(face, e).iter().any(|&(f, fe)| f == cur.from && fe == cur.edge) {
+                        continue;
+                    }
+                    if !enabled(self.face(next).kind) {
                         continue;
                     }
                     // Havok's clearance test for the agent's diameter (2 x radius): the crossed
@@ -1576,27 +2069,107 @@ impl NavWorld {
                     if clear && self.clearance(face, e, next, a, b, radius).most < radius {
                         continue;
                     }
-                    let cross = if next == to { goal } else { lerp(a, b, 0.5) };
-                    // a shut gate across the step
-                    if gated && self.barred(pass, here, cross) {
+                    // and the face's pair of edges, the one crossed in to this one, must hold the
+                    // diameter (F065934; from the start node F065933 asks from the start point:
+                    // (not ported) no test here)
+                    if clear && let Some(fin) = entered && !self.edge_pair_open(face, fin, e, radius) {
                         continue;
                     }
-                    let ng = g + modified_cost(kind, distance(here, cross), water_cost);
-                    if best.get(&next).is_some_and(|&old| ng >= old) {
-                        continue;
-                    }
-                    best.insert(next, ng);
-                    point.insert(next, cross);
-                    parent.insert(next, (face, (a, b), e));
-                    open.push(Open {
-                        f: ng + distance(cross, goal),
-                        g: ng,
-                        face: next,
-                    });
+                    next_steps.push((Some((face, e, next)), (a, b), lerp(a, b, 0.5)));
                 }
             }
+            // the start node: a known dead end ends the search
+            if dead_ends && node == 0 {
+                let mut gates = vec![gated as u32];
+                if gated {
+                    gates.extend([pass.faction, pass.player as u32]);
+                    for b in &self.barriers {
+                        gates.extend([b.a[0].to_bits(), b.a[1].to_bits(), b.b[0].to_bits(), b.b[1].to_bits(), b.lo.to_bits(), b.hi.to_bits(), b.owner, b.shut as u32, b.locked as u32]);
+                    }
+                    gates.extend(next_steps.iter().map(|&(_, _, at)| self.barred(pass, cur.at, at) as u32));
+                }
+                let d = (from, to, radius.to_bits(), gates);
+                if self.clearances.3.lock().is_ok_and(|m| m.contains(&d)) {
+                    return None;
+                }
+                dead_end = Some(d);
+            }
+            for (key, portal, at) in next_steps {
+                // a shut gate across the step
+                if gated && self.barred(pass, cur.at, at) {
+                    continue;
+                }
+                let ng = step_cost(cur.at, cur.g, cur.portal, grand, at, |d| modified_cost(kind_here, d, water_cost));
+                let k = match key {
+                    None => *goal_node.get_or_insert_with(|| {
+                        nodes.push(SearchNode { from: face, edge: u32::MAX, face, portal, at, g: f32::INFINITY, parent: None, goal: true });
+                        nodes.len() - 1
+                    }),
+                    Some(key) => *keys.entry(key).or_insert_with(|| {
+                        nodes.push(SearchNode { from: key.0, edge: key.1, face: key.2, portal, at, g: f32::INFINITY, parent: None, goal: false });
+                        nodes.len() - 1
+                    }),
+                };
+                if ng >= nodes[k].g {
+                    continue;
+                }
+                nodes[k].g = ng;
+                nodes[k].parent = Some(node);
+                let h = if nodes[k].goal { 0.0 } else { distance(at, goal) };
+                open.push(Open { f: ng + h, g: ng, node: k });
+            }
+        }
+        if !to_reached
+            && let Some(d) = dead_end
+            && let Ok(mut m) = self.clearances.3.lock()
+        {
+            m.insert(d);
         }
         None
+    }
+
+    /// @fn F032180
+    /// @fn F032167
+    ///
+    /// The end of goTo's edge point (`LoadedArea::edge_point`, in metres here): its height the
+    /// ground's there when that is above 0 (F050534, units), then the closest point of the
+    /// navmesh within 30 m (F032167 through the query mediator), kept 0.5 m clear of the mesh's
+    /// edges (the engine's closest point with clearance, FUN_140cf5710: here pushed off the
+    /// boundary edges within it, as placeGoal pushes, F032178); none within 30 m: as it is.
+    pub fn edge_snap(&self, p: [f32; 3], ground: &mut dyn FnMut(f32, f32) -> f32) -> [f32; 3] {
+        let mut p = p;
+        let h = ground(p[0] / METRES, p[2] / METRES);
+        if 0.0 < h {
+            p[1] = h * METRES;
+        }
+        let Some((f, mut q)) = self.closest_point(p, EDGE_SNAP) else { return p };
+        let edges = self.boundary_near(f, q, EDGE_CLEARANCE);
+        self.push_off(&mut q, EDGE_CLEARANCE, &edges);
+        q
+    }
+
+    /// @fn F032167
+    ///
+    /// The query mediator's getClosestPoint as F032174 / F032179 ask it with a clearance above
+    /// 0 (F032167's fourth argument; m here): the closest point of the navmesh within `radius`
+    /// (`closest_point`), then kept `clearance` off the mesh's boundary edges (the engine's
+    /// closest point with clearance, FUN_140cf5710, here pushed off the boundary edges within
+    /// it, as placeGoal pushes, F032178), set onto the face found under it. (assumption) A push
+    /// that leaves the mesh (a strip narrower than the clearance, a corner whose edges push
+    /// apart) is not an answer the engine's search gives: the plain closest point instead.
+    /// Callers: AICharacter's constructor F024360 (30 units, the character's radius),
+    /// Zone::spawnPoint F048102 (600 units, 5 units).
+    pub fn closest_point_clear(&self, p: [f32; 3], radius: f32, clearance: f32) -> Option<(FaceRef, [f32; 3])> {
+        let (f, q) = self.closest_point(p, radius)?;
+        let mut c = q;
+        let edges = self.boundary_near(f, c, clearance);
+        if self.push_off(&mut c, clearance, &edges) == 0 {
+            return Some((f, q));
+        }
+        match self.vertical_face(c, clearance.max(1.0)) {
+            Some((g, y)) => Some((g, [c[0], y, c[2]])),
+            None => Some((f, q)),
+        }
     }
 
     /// The path request steps of F032235: start face within 500 m, straight line if clear (water
@@ -1675,11 +2248,11 @@ impl NavWorld {
 
     /// The edges across edge `edge` of face `f`: each with the face it bounds there (the
     /// section's own pairing, or its streaming links into loaded sections).
-    fn twins(&self, f: FaceRef, edge: u32) -> Vec<(FaceRef, u32)> {
+    fn twins(&self, f: FaceRef, edge: u32) -> smallvec::SmallVec<[(FaceRef, u32); 2]> {
         let t = &self.sections[&f.section];
         let e = t.edges[edge as usize];
         if e.opposite_face >= 0 {
-            return vec![(FaceRef { section: f.section, face: e.opposite_face as u32 }, e.opposite_edge.max(0) as u32)];
+            return smallvec::smallvec![(FaceRef { section: f.section, face: e.opposite_face as u32 }, e.opposite_edge.max(0) as u32)];
         }
         t.links
             .get(&edge)
@@ -2487,6 +3060,30 @@ impl GatePath {
 mod tests {
     use super::*;
 
+    /// F051571 / F051550 / F032180: two zones side by side are one group, one apart another;
+    /// a destination beyond the group is met at the group's side, 1 unit in, the offset along
+    /// the side.
+    #[test]
+    fn loaded_area_edge() {
+        let a = LoadedArea::new([(20, 32), (21, 32), (23, 32)], [(20, 32), (21, 32), (23, 32)]);
+        assert!(a.same_group((20, 32), (21, 32)));
+        assert!(!a.same_group((20, 32), (23, 32)));
+        assert!(!a.same_group((21, 32), (22, 32)));
+        assert!(a.same_group((22, 32), (40, 40)));
+        let lo = |i: i32| i as f32 * ZONE_SIZE - WORLD_SIZE / 2.0;
+        let z = lo(32) + 1000.0;
+        let from = [lo(20) + 100.0, 0.0, z];
+        // due east into zone 22 (not loaded): the east side of zone 21, 1 unit in
+        let q = a.edge_point(from, [lo(22) + 2000.0, 0.0, z], 0.0);
+        assert!((q[0] - (lo(22) - 1.0)).abs() < 0.01 && (q[2] - z).abs() < 0.01, "{q:?}");
+        // the offset goes along the side crossed (z for a side of constant x)
+        let q = a.edge_point(from, [lo(22) + 2000.0, 0.0, z], 100.0);
+        assert!((q[2] - (z + 100.0)).abs() < 0.01, "{q:?}");
+        // due south: the zones' lower z side, the offset along x
+        let q = a.edge_point(from, [lo(20) + 100.0, 0.0, lo(31) + 10.0], -5.0);
+        assert!((q[2] - (lo(32) + 1.0)).abs() < 0.01 && (q[0] - (lo(20) + 95.0)).abs() < 0.01, "{q:?}");
+    }
+
     #[test]
     fn face_type_costs_and_filters() {
         assert_eq!(modified_cost(FACE_WATER, 10.0, 3.0), 30.0);
@@ -2508,6 +3105,35 @@ mod tests {
         );
         assert_eq!(tile_uid(34, 46), 11810);
         assert_eq!(tile_of([0.1, 0.0, -0.1]), (32, 31));
+    }
+
+    #[test]
+    fn search_step_takes_the_grandparent_way_when_cheaper() {
+        // the node's edge runs x 0..10 at z 0, its midpoint (5, 0); the parent at (1, -4)
+        // (cost 0), this node's cost its distance to the midpoint; the next point (1, 4):
+        // straight through the edge at (1, 0) is 8, cheaper than going by the midpoint
+        let portal = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let g = distance([1.0, 0.0, -4.0], [5.0, 0.0, 0.0]);
+        let c = step_cost([5.0, 0.0, 0.0], g, portal, Some(([1.0, 0.0, -4.0], 0.0)), [1.0, 0.0, 4.0], |d| d);
+        assert!((c - 8.0).abs() < 1e-4, "{c}");
+        // only the step part goes through the modifier
+        let c = step_cost([5.0, 0.0, 0.0], g, portal, Some(([1.0, 0.0, -4.0], 0.0)), [1.0, 0.0, 4.0], |d| d * 2.0);
+        assert!((c - 12.0).abs() < 1e-4, "{c}");
+        // straight on through the midpoint: the node's own way (no cheaper)
+        let c = step_cost([5.0, 0.0, 0.0], 4.0, portal, Some(([5.0, 0.0, -4.0], 0.0)), [5.0, 0.0, 4.0], |d| d);
+        assert!((c - 8.0).abs() < 1e-4, "{c}");
+        // from the start (no parent): its point to the next
+        assert_eq!(step_cost([0.0; 3], 0.0, ([0.0; 3], [0.0; 3]), None, [3.0, 0.0, 4.0], |d| d), 5.0);
+    }
+
+    #[test]
+    fn segments_closest_points() {
+        // crossing in x, 1 apart in y: the crossing
+        let (s, t) = segments_closest([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, -1.0], [0.0, 1.0, 1.0]);
+        assert!((s - 0.5).abs() < 1e-6 && (t - 0.5).abs() < 1e-6, "{s} {t}");
+        // side by side, the second past the first's end: its end and the second's start
+        let (s, t) = segments_closest([0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 1.0], [3.0, 0.0, 1.0]);
+        assert_eq!((s, t), (1.0, 0.0));
     }
 
     #[test]

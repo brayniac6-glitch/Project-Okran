@@ -356,6 +356,7 @@ impl Template {
             bone: String::new(),
             bone_frame: Frame { pos: [0.0; 3], rows: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] },
             offsets: Vec::new(),
+            lights: Vec::new(),
             shapes,
         };
         let mut t = Template::new(&Phs { version: 1.4, actors: vec![actor], joints: vec![], lights: vec![] });
@@ -1372,6 +1373,7 @@ mod tests {
             bone: name.into(),
             bone_frame: frame(at),
             offsets: Vec::new(),
+            lights: Vec::new(),
             shapes: vec![Shape {
                 frame: frame(at),
                 kind: ShapeKind::Capsule,

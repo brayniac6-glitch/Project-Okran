@@ -15,8 +15,15 @@
 //! the far side as none (0), as Kenshi's depth test leaves it when the camera is inside a volume.
 //! The target follows the window's size; the readers clip only in a view of its size (not the
 //! water reflection's). (Not ported: the clip on building parts, see
-//! object_material.rs.) The masks are always drawn: F037793 keeps the mask
-//! entity's load request (Building +0x340) until the building goes (F037860), nothing hides it.
+//! object_material.rs.)
+//!
+//! A building's mask exists only while its interior is open: F037853 (the interior shown, not a
+//! ruin) makes the entity from the "interior mask" part's "phs or mesh" with the material
+//! InteriorMask, render queue 0x10, visibility flags 0x800, no shadows, scaled by the building's
+//! scale, and the interior's closing (F037736) destroys it. (F037793's +0x340 is the mask part's
+//! "xml collision" trigger, not this entity.) With `open_only` the masks start hidden and the
+//! game shows those of the open interiors ([`MaskOf`]); a viewer without interiors leaves them all
+//! drawn.
 
 use crate::reflection::MirrorProjection;
 use crate::zone::{BuildingView, ZoneTag};
@@ -44,6 +51,8 @@ pub const CLEAR: f32 = 60000.0;
 pub struct InteriorMask {
     pub image: Handle<Image>,
     pub origin: Vec3,
+    /// Masks are made hidden: drawn only while their building's interior is open (F037853).
+    pub open_only: bool,
     back: Handle<InteriorMaskMaterial>,
     front: Handle<InteriorMaskMaterial>,
 }
@@ -51,6 +60,10 @@ pub struct InteriorMask {
 /// Marks the mask camera (also in the render world: Kenshi's HDR chain skips its view).
 #[derive(Component, Clone, bevy::render::extract_component::ExtractComponent)]
 pub struct MaskCamera;
+
+/// The building (zone, placement) a mask entity belongs to.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MaskOf(pub (i32, i32), pub usize);
 
 /// The pipeline key: the "back" scheme (else "front").
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,7 +135,50 @@ impl Plugin for InteriorMaskPlugin {
         bevy::asset::embedded_asset!(app, "kenshi_interior_mask.wgsl");
         app.add_plugins(MaterialPlugin::<InteriorMaskMaterial>::default());
         app.add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<MaskCamera>::default());
-        app.add_systems(PostUpdate, (add_masks, follow_window, follow_main_camera.before(bevy::transform::TransformSystems::Propagate)));
+        app.add_systems(
+            PostUpdate,
+            (
+                add_masks,
+                follow_window,
+                follow_main_camera.before(bevy::transform::TransformSystems::Propagate),
+                idle_when_empty.after(follow_window).after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            ),
+        );
+    }
+}
+
+/// Frames the camera still draws after its last mask is hidden (or the target is made again):
+/// its clear then fills the target.
+const CLEAR_FRAMES: u32 = 3;
+
+/// With no mask shown, the mask camera would only clear its target to `CLEAR` again each frame:
+/// once it has (`CLEAR_FRAMES` after the last mask went, or the target was resized), it rests
+/// until a mask is shown, and the target keeps what the clear left, the same picture. A mask
+/// shown sets it drawing again in the same frame (this runs after the visibility is worked out,
+/// before the frame is extracted). (Harness only: Kenshi's compositor pass draws its empty
+/// queues; the target it leaves is the same.)
+fn idle_when_empty(
+    mask: Option<Res<InteriorMask>>,
+    masks: Query<&InheritedVisibility, With<MeshMaterial3d<InteriorMaskMaterial>>>,
+    images: Res<Assets<Image>>,
+    mut cams: Query<&mut Camera, With<MaskCamera>>,
+    mut quiet: Local<u32>,
+    mut size: Local<Option<UVec2>>,
+) {
+    let Some(mask) = mask else { return };
+    let now = images.get(&mask.image).map(|i| i.size());
+    let resized = now != *size;
+    *size = now;
+    if resized || masks.iter().any(|v| v.get()) {
+        *quiet = 0;
+    } else {
+        *quiet = quiet.saturating_add(1);
+    }
+    let active = *quiet <= CLEAR_FRAMES;
+    for mut c in &mut cams {
+        if c.is_active != active {
+            c.is_active = active;
+        }
     }
 }
 
@@ -171,6 +227,7 @@ pub fn spawn_interior_mask(
     InteriorMask {
         image,
         origin,
+        open_only: false,
         back: materials.add(InteriorMaskMaterial { scheme: Vec4::new(1.0, 0.0, 0.0, 0.0) }),
         front: materials.add(InteriorMaskMaterial { scheme: Vec4::ZERO }),
     }
@@ -212,8 +269,8 @@ fn follow_window(
     }
 }
 
-/// Each building with an interior gets its mask (F037793), drawn in both schemes; unloaded with
-/// its zone.
+/// Each building with an interior gets its mask (F037853's entity), drawn in both schemes;
+/// unloaded with its zone.
 fn add_masks(
     mut commands: Commands,
     mask: Option<Res<InteriorMask>>,
@@ -222,7 +279,7 @@ fn add_masks(
 ) {
     let Some(mask) = mask else { return };
     for v in &views {
-        spawn_mask(&mut commands, &mut meshes, &mask, &v.interior.triangles, ZoneTag(v.zone));
+        spawn_mask(&mut commands, &mut meshes, &mask, &v.interior.triangles, (ZoneTag(v.zone), MaskOf(v.zone, v.building)));
     }
 }
 
@@ -253,6 +310,7 @@ pub fn spawn_mask(
             Transform::IDENTITY,
             RenderLayers::layer(MASK_LAYER),
             NotShadowCaster,
+            if mask.open_only { Visibility::Hidden } else { Visibility::Inherited },
         ));
     }
 }

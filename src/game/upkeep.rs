@@ -210,9 +210,34 @@ impl Sim {
         self.buildings_changed = true;
     }
 
+    /// @fn F029394
+    /// @fn F029387
+    ///
     /// The player's built buildings with doors (their gates) given door states, as a placed
-    /// building's are (closed, unlocked).
+    /// building's are (closed, unlocked; one that "always locks" wanting its lock, DoorStuff
+    /// +0x384, so it locks itself once shut, F029337), each lock's level as DoorStuff's maker
+    /// sets it (F029394: F029387's level, at least 1, at most 100): the owner's (the player's
+    /// faction) "doors lock level", plus randInt(-"lock level random", "lock level random")
+    /// (F050548), plus the door record's "lock level bonus".
     pub(crate) fn player_doors_sync(&mut self) {
+        self.player_doors_make();
+    }
+
+    /// F029387 then F029394's bounds: the lock level of a door of record `door` that faction
+    /// `faction` owns.
+    pub fn door_lock_level(&mut self, faction: &str, door: &str) -> i32 {
+        let int = |r: Option<&kenshi_data::GameData>, k: &str| r.and_then(|r| r.ints.get(k).copied()).unwrap_or(0);
+        let f = self.data.get(faction);
+        let random = int(f, "lock level random");
+        let base = int(f, "doors lock level");
+        let bonus = int(self.data.get(door), "lock level bonus");
+        let mut rng = crate::sim::Lcg(self.rng.0);
+        let roll = crate::map_items::rand_range(&mut rng, -random, random);
+        self.rng = rng;
+        (roll + base + bonus).max(1).clamp(0, 100)
+    }
+
+    fn player_doors_make(&mut self) {
         for b in 0..self.buildings.len() {
             let pb = &self.buildings[b];
             if !pb.done || self.door_states.iter().any(|d| d.player_building == Some(b)) {
@@ -222,27 +247,12 @@ impl Sim {
             if rec.refs("doors").is_empty() {
                 continue;
             }
-            let place = kenshi_world::Placement {
-                building: pb.record.clone(),
-                position: pb.at,
-                rotation: [(pb.yaw * 0.5).cos(), 0.0, (pb.yaw * 0.5).sin(), 0.0],
-                world_y: Some(pb.at[1]),
-                interior: None,
-                exterior: None,
-                town: None,
-                inside: false,
-                squad: None,
-                residents: None,
-                locks: Vec::new(),
-                door_saved: Vec::new(),
-                destroyed: false,
-                power_on: None,
-                handle: None,
-            };
+            let place = pb.placement();
             let data = self.data.clone();
             for door in kenshi_world::interior::doors(&data, &self.res, std::slice::from_ref(&place)) {
                 let inside = door.position;
-                let mut s = DoorState::new(&data, &place, door, false, 0, inside);
+                let level = self.door_lock_level(crate::sim::PLAYER_FACTION, &door.record);
+                let mut s = DoorState::new(&data, &place, door, false, level, inside);
                 s.player_building = Some(b);
                 s.door.placement = usize::MAX;
                 self.door_states.push(s);

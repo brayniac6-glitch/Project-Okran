@@ -650,6 +650,23 @@ impl Menus {
         }
     }
 
+    /// Whether the Esc menu is up (F042028: F048550's window shown).
+    pub fn esc_open(&self) -> bool {
+        self.pause.is_some()
+    }
+
+    /// Whether the options window is open.
+    pub fn options_open(&self) -> bool {
+        self.options.is_some()
+    }
+
+    /// Close the options window (as its CLOSE does: its close-time options applied).
+    pub fn close_options(&mut self, commands: &mut Commands) {
+        if let Some(o) = self.options.take() {
+            close_options(commands, o);
+        }
+    }
+
 }
 
 /// The Esc menu and the options window.
@@ -682,8 +699,8 @@ struct Options {
     rows: Vec<Row>,
     list: Entity,
     scroll: f32,
-    /// A binding waiting for its key.
-    binding: Option<usize>,
+    /// A binding waiting for its key: the row (in BINDINGS) and its button (0 or 1).
+    binding: Option<(usize, usize)>,
     /// A choice's list dropped down.
     drop: Option<Drop>,
 }
@@ -703,7 +720,8 @@ const DROP: u8 = 91;
 struct Row {
     holder: Entity,
     opt: Option<usize>,
-    bind: Option<usize>,
+    /// A key binding's button: its row (in BINDINGS) and which (0 or 1).
+    bind: Option<(usize, usize)>,
     /// A compositor's tick, or the key bindings' Defaults button.
     comp: Option<usize>,
     defaults: bool,
@@ -900,12 +918,12 @@ fn video_modes(monitors: &Query<&bevy::window::Monitor>) -> Vec<String> {
 fn fill(commands: &mut Commands, o: &mut Options, gui: &GuiRes, assets: &AssetServer, width: f32) {
     hide_drop(commands, o);
     for r in o.rows.drain(..) {
-        commands.entity(r.holder).despawn();
+        commands.entity(r.holder).try_despawn();
     }
     let scale = kenshi_gui::res::ui_scale();
     let row_h = 44.0 * scale;
     let mut k = 0usize;
-    let mut add = |commands: &mut Commands, defs: Vec<kenshi_gui::WidgetDef>, opt: Option<usize>, bind: Option<usize>, control: &str, number: &str, (comp, defaults): (Option<usize>, bool)| {
+    let mut add = |commands: &mut Commands, defs: Vec<kenshi_gui::WidgetDef>, opt: Option<usize>, bind: Option<(usize, usize)>, control: &str, number: &str, (comp, defaults): (Option<usize>, bool)| {
         let holder = commands
             .spawn((
                 Node {
@@ -931,6 +949,10 @@ fn fill(commands: &mut Commands, o: &mut Options, gui: &GuiRes, assets: &AssetSe
             }
         }
         o.rows.push(Row { holder, opt, bind, comp, defaults, control: built.get(control), number: built.get(number) });
+        // a key binding's second button: a row of its own in the same line
+        if let (Some((b, _)), Some(second)) = (bind, built.get("Key1")) {
+            o.rows.push(Row { holder: second, opt: None, bind: Some((b, 1)), comp: None, defaults: false, control: Some(second), number: None });
+        }
         k += 1;
     };
     let (lw, cx) = (width * 0.48, width * 0.5);
@@ -989,12 +1011,18 @@ fn fill(commands: &mut Commands, o: &mut Options, gui: &GuiRes, assets: &AssetSe
                 add(commands, vec![text_def("Label", name, [0.0, 0.0, width, row_h], "Kenshi_PaintedTextFont_Large", "Left VCenter")], None, None, "", "", (None, false));
                 continue;
             }
-            let keys = o.controls.all(action).join(", ");
+            // F032958 (DataPanelLine_KeyConfig): the name at 0.02 of the line, 0.3 wide; the
+            // action's first and second keys on two Kenshi_Button1s at 0.48 and 0.73, 0.25 wide
+            // (F042334: fractions of the panel's width), a key it lacks an empty caption
+            // (F032937)
+            let keys = o.controls.all(action);
+            let key = |i: usize| keys.get(i).cloned().unwrap_or_default();
             let defs = vec![
-                text_def("Label", name, [10.0 * scale, 0.0, lw, row_h], "Kenshi_StandardFont_Large", "Left VCenter"),
-                button_def("Control", "Kenshi_Button1", if keys.is_empty() { "-" } else { &keys }, [cx, 4.0 * scale, width * 0.3, row_h - 8.0 * scale]),
+                text_def("Label", name, [width * 0.02, 0.0, width * 0.3, row_h], "Kenshi_StandardFont_Large", "Left VCenter"),
+                button_def("Key0", "Kenshi_Button1", &key(0), [width * 0.48, 4.0 * scale, width * 0.25, row_h - 8.0 * scale]),
+                button_def("Key1", "Kenshi_Button1", &key(1), [width * 0.73, 4.0 * scale, width * 0.25, row_h - 8.0 * scale]),
             ];
-            add(commands, defs, None, Some(b), "Control", "", (None, false));
+            add(commands, defs, None, Some((b, 0)), "Key0", "", (None, false));
         }
         // the bindings' Defaults (Kenshi_Button2)
         add(commands, vec![button_def("Control", "Kenshi_Button2", "Defaults", [cx, 4.0 * scale, width * 0.2, row_h - 8.0 * scale])], None, None, "Control", "", (None, true));
@@ -1060,7 +1088,7 @@ fn open_options(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, roo
         tabs,
         tab: 0,
         settings: cfg::load(root, "settings.cfg"),
-        controls: cfg::load(root, "controls.cfg"),
+        controls: super::bindings::load_cfg(root),
         video: cfg::load(root, "kenshi.cfg"),
         modes,
         compositors: compositors(root),
@@ -1075,11 +1103,42 @@ fn open_options(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, roo
     o
 }
 
+/// F032959's binding: `name` takes the place of the action's `slot`-th key (the key it had
+/// let go), and leaves whatever other action of the same context (F031453's: the build mode's
+/// or the rest) had it, so a key does one thing. (assumption) The new key keeps the button's
+/// place in the action's list.
+fn rebind(controls: &mut Cfg, action: &str, slot: usize, name: &str, context: u8) {
+    let mut others: Vec<String> = controls.lines.iter().filter(|(a, k)| a != action && k == name && super::bindings::kind(a).0 == context).map(|(a, _)| a.clone()).collect();
+    others.dedup();
+    for a in others {
+        let keep: Vec<String> = controls.all(&a).into_iter().filter(|k| k != name).collect();
+        controls.set_all(&a, &keep);
+    }
+    let mut keys: Vec<String> = controls.all(action).into_iter().filter(|k| k != name).collect();
+    if slot < keys.len() {
+        keys[slot] = name.to_string();
+    } else {
+        keys.push(name.to_string());
+    }
+    keys.dedup();
+    controls.set_all(action, &keys);
+}
+
+/// The binding buttons' captions as the bindings stand (F032937), none selected.
+fn show_bindings(commands: &mut Commands, o: &Options) {
+    for r in &o.rows {
+        if let (Some((b, slot)), Some(c)) = (r.bind, r.control) {
+            commands.queue(SetCaption(c, o.controls.all(BINDINGS[b].0).get(slot).cloned().unwrap_or_default()));
+            commands.entity(c).try_insert(kenshi_gui::ui::Checked(false));
+        }
+    }
+}
+
 fn close_options(commands: &mut Commands, mut o: Options) {
     hide_drop(commands, &mut o);
     apply_on_close(commands);
     for r in o.rows {
-        commands.entity(r.holder).despawn();
+        commands.entity(r.holder).try_despawn();
     }
     for r in o.tabs.roots.iter().chain(&o.ui.roots) {
         commands.entity(*r).despawn();
@@ -1124,7 +1183,7 @@ pub fn update(
     mut saves: ResMut<super::saves_ui::SavesPanel>,
     mut new_game: Option<ResMut<super::menu::Menu>>,
 ) {
-    let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+    let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
     let mut clicked: Vec<GuiClick> = clicks.read().cloned().collect();
     // (testing) KENSHI_OPTIONS_SCRIPT="Escape@300,OptionsButton@330,OptionsTab2@360,Combo1@400":
     // Esc or a named button of these windows (or the tab's n-th combo box) pressed at those frames
@@ -1185,41 +1244,41 @@ pub fn update(
         || research.is_some_and(|w| w.tab().is_some())
         || slaves.is_some_and(|w| w.is_open());
     let other_was = std::mem::replace(&mut menus.other_open, others);
-    // a binding takes the next key pressed (Escape cancels)
+    // a binding takes the next key pressed (F032959; Escape cancels it, F032952)
     if let Some(o) = menus.options.as_mut()
-        && let Some(b) = o.binding
+        && let Some((b, slot)) = o.binding
     {
-        // a modifier is held for the key it goes with; let go alone, it is the key itself
+        let action = BINDINGS[b].0;
+        let (context, held_action) = super::bindings::kind(action);
         const MODS: [KeyCode; 6] = [KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight];
         let held = |a: KeyCode, b: KeyCode| keys.pressed(a) || keys.pressed(b);
-        let prefix = [(KeyCode::ControlLeft, KeyCode::ControlRight, "Ctrl+"), (KeyCode::ShiftLeft, KeyCode::ShiftRight, "Shift+"), (KeyCode::AltLeft, KeyCode::AltRight, "Alt+")]
-            .iter()
-            .filter(|(a, b, _)| held(*a, *b))
-            .map(|(_, _, p)| *p)
-            .collect::<String>();
-        let pick = keys
-            .get_just_pressed()
-            .find(|k| !MODS.contains(k))
-            .map(|k| (*k, prefix))
-            .or_else(|| keys.get_just_released().find(|k| MODS.contains(k)).map(|k| (*k, String::new())));
-        if let Some((k, prefix)) = pick {
-            let k = &k;
+        let pick = keys.get_just_pressed().find(|k| held_action || !MODS.contains(k)).copied();
+        if pick == Some(KeyCode::Escape) {
             o.binding = None;
-            if *k != KeyCode::Escape {
-                let name = format!("{prefix}{}", super::bindings::key_name(*k));
-                o.controls.set_all(BINDINGS[b].0, &[name.clone()]);
-                let _ = cfg::save("controls.cfg", &o.controls);
-                commands.insert_resource(super::bindings::Bindings::from_cfg(&o.controls));
-                if let Some(r) = o.rows.iter().find(|r| r.bind == Some(b))
-                    && let Some(c) = r.control
-                {
-                    commands.queue(SetCaption(c, name));
-                }
-            } else if let Some(r) = o.rows.iter().find(|r| r.bind == Some(b))
-                && let Some(c) = r.control
-            {
-                commands.queue(SetCaption(c, o.controls.all(BINDINGS[b].0).join(", ")));
+            show_bindings(&mut commands, o);
+        } else if let Some(k) = pick {
+            // a pressed action's key with the modifiers held (0x100 Shift, 0x200 Ctrl, 0x400
+            // Alt: "Ctrl+Shift+F11"); a held action's (id 0, F031453; (assumption) what
+            // F032959's first test asks) is the key alone, a lone modifier too (highlight's
+            // Left Alt)
+            let prefix: String = if held_action {
+                String::new()
+            } else {
+                [(KeyCode::ControlLeft, KeyCode::ControlRight, "Ctrl+"), (KeyCode::ShiftLeft, KeyCode::ShiftRight, "Shift+"), (KeyCode::AltLeft, KeyCode::AltRight, "Alt+")]
+                    .iter()
+                    .filter(|(a, b, _)| held(*a, *b))
+                    .map(|(_, _, p)| *p)
+                    .collect()
+            };
+            let name = format!("{prefix}{}", super::bindings::key_name(k));
+            o.binding = None;
+            rebind(&mut o.controls, action, slot, &name, context);
+            let _ = cfg::save("controls.cfg", &o.controls);
+            commands.insert_resource(super::bindings::Bindings::from_cfg(&o.controls));
+            if std::env::var("KENSHI_OPTIONS_DEBUG").is_ok() {
+                eprintln!("options: {action} key {slot} bound to {name}: {:?}", o.controls.all(action));
             }
+            show_bindings(&mut commands, o);
         }
         return;
     }
@@ -1381,14 +1440,15 @@ pub fn update(
             continue;
         }
         let Some(r) = o.rows.iter().find(|r| r.control == Some(c.widget)) else { continue };
+        // a key binding's button (F032953): it shows selected and waits for a key
         if let Some(b) = r.bind {
             o.binding = Some(b);
-            commands.queue(SetCaption(c.widget, "Press a key...".into()));
+            commands.entity(c.widget).insert(kenshi_gui::ui::Checked(true));
             continue;
         }
-        // the bindings' Defaults: the install's controls.cfg again
+        // the bindings' Defaults: (assumption) the actions' own defaults (F031456)
         if r.defaults {
-            o.controls = Cfg::parse(&std::fs::read_to_string(o.root.join("controls.cfg")).unwrap_or_default());
+            o.controls = super::bindings::defaults();
             let _ = cfg::save("controls.cfg", &o.controls);
             commands.insert_resource(super::bindings::Bindings::from_cfg(&o.controls));
             fill(&mut commands, o, &gui, &assets, tab_width);

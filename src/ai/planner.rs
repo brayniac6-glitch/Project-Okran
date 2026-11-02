@@ -19,20 +19,24 @@ use std::collections::HashMap;
 const ALWAYS_NEW: [u16; 2] = [1, 0x43];
 /// Placeholder task a precondition gets when nothing in the repertoire solves it (F037119).
 pub const NO_SOLUTION: u16 = 0x68;
-/// Nodes with the same task, target and place are shared after this many (F037121, F036964).
+/// Nodes with the same task, target and place are shared once more than this many repeats of
+/// one were made (F037121, F036964: the repeats list, +0x28, holds each node made while a like
+/// one stood; the first made is not in it).
 const SHARE_AFTER: usize = 3;
 /// Ancestors the cycle check walks (F037066).
 const CYCLE_DEPTH: usize = 50;
 
-/// The six global TaskRepertoires and their registration mask bits (F162958..F162963).
+/// The six global TaskRepertoires and their registration mask bits (F162958..F162963; the bit
+/// each takes is the AI state flag F039861 picks it by: F039864 registers a task in a
+/// repertoire whose bit its mask holds). Bit 8 is no repertoire's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Repertoire {
     Human = 1,
-    Animal = 2,
-    Chained = 4,
-    Platoon = 8,
-    Imprisoned = 0x10,
-    Crippled = 0x20,
+    Platoon = 2,
+    Imprisoned = 4,
+    Chained = 0x10,
+    Animal = 0x20,
+    Crippled = 0x40,
 }
 
 impl Repertoire {
@@ -216,8 +220,8 @@ impl<'a, A: Agent> Planner<'a, A> {
         x.task == y.task && x.target == y.target && x.pos == y.pos
     }
 
-    /// F037121: a node for (task, target, place): an existing one once more than three share
-    /// them, else a new one, expanded at once (F037120).
+    /// F037121: a node for (task, target, place): the first made once more than three repeats
+    /// of it were (five alike), else a new one, expanded at once (F037120).
     /// @fn F037121
     fn node(&mut self, d: &'static TaskDef, target: A::Target, pos: [f32; 3]) -> Option<usize> {
         let alike: Vec<usize> = (0..self.nodes.len())
@@ -227,7 +231,7 @@ impl<'a, A: Agent> Planner<'a, A> {
                     && self.nodes[i].pos == pos
             })
             .collect();
-        if alike.len() > SHARE_AFTER {
+        if alike.len().saturating_sub(1) > SHARE_AFTER {
             return alike.first().copied();
         }
         let s = self.agent.score(d, &target, pos);
@@ -333,13 +337,20 @@ impl<'a, A: Agent> Planner<'a, A> {
             .or_else(|| d.target_condition.and_then(find))
     }
 
+    /// F036899: whether the plan holds a step like the node (task, target and place); never for
+    /// moving and running.
+    /// @fn F036899
+    fn planned(&self, n: usize, plan: &[usize]) -> bool {
+        !ALWAYS_NEW.contains(&self.nodes[n].task) && plan.iter().any(|&p| self.same(p, n))
+    }
+
     /// F037066: whether the node repeats a planned step or one of its own ancestors.
     /// @fn F037066
     fn redundant(&self, n: usize, plan: &[usize]) -> bool {
         if ALWAYS_NEW.contains(&self.nodes[n].task) {
             return false;
         }
-        if plan.iter().any(|&p| self.same(p, n)) {
+        if self.planned(n, plan) {
             return true;
         }
         let mut a = self.nodes[n].parent;
@@ -380,14 +391,15 @@ impl<'a, A: Agent> Planner<'a, A> {
         }
     }
 
-    /// F036919: the chain from `n` up to the first node already planned goes into the plan
-    /// (first to run first). Unless redundant, the search goes on from the nearest ancestor that
-    /// still has branches (`Err` with it); otherwise it is done when the plan is not empty.
+    /// F036919: the chain from `n` up to the first node already planned (F036899: a moving or
+    /// running step never counts as planned) goes into the plan (first to run first), and the
+    /// plan counts as found. Unless redundant, the search goes on from the nearest ancestor
+    /// that still has branches (`Err` with it); otherwise it is done when the plan is not empty.
     /// @fn F036919
     fn take(&mut self, n: usize, plan: &mut Vec<usize>, redundant: bool) -> Result<bool, usize> {
         let mut v = n;
         loop {
-            if plan.iter().any(|&p| self.same(p, v)) {
+            if self.planned(v, plan) {
                 break;
             }
             plan.push(v);
@@ -476,6 +488,8 @@ impl<'a, A: Agent> Planner<'a, A> {
                         continue;
                     }
                     if self.closed.contains(&c) {
+                        // F036919 marks a plan found (its second argument) however it is called
+                        found = true;
                         match self.take(n, &mut plan, redundant) {
                             Ok(true) => return Some(self.finish(plan)),
                             _ => partial = true,
@@ -556,6 +570,12 @@ mod tests {
         assert_eq!(Repertoire::for_flags(1), Repertoire::Human);
         assert_eq!(Repertoire::for_flags(1 | 4), Repertoire::Imprisoned);
         assert_eq!(Repertoire::for_flags(0), Repertoire::Animal);
+        // the bonedogs' tasks (mask 0x20) are the animal repertoire's only; Moving (0x63) is
+        // offered to people and animals both
+        let fetch = crate::task_def::def(277).expect("Fetch");
+        assert!(Repertoire::Animal.offers(fetch) && !Repertoire::Human.offers(fetch));
+        let moving = crate::task_def::def(1).expect("Moving");
+        assert!(Repertoire::Animal.offers(moving) && Repertoire::Human.offers(moving));
     }
 
     #[test]

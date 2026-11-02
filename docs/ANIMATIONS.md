@@ -17,8 +17,8 @@ below); fights play the techniques on the action layer (F038914) and the stumble
 
 | | records | played before | played now | disabled |
 |---|---|---|---|---|
-| ANIMATION | 124 | 79 | 95 | 7 |
-| ANIMAL_ANIMATION | 45 | 26 | 36 | 0 |
+| ANIMATION | 124 | 79 | 96 | 7 |
+| ANIMAL_ANIMATION | 45 | 26 | 37 | 0 |
 | COMBAT_TECHNIQUE clips | 30 | 30 | 30 | 0 |
 
 Skeleton clips no record, technique or code names (Kenshi never plays them): aimcrossH, arrow
@@ -42,14 +42,14 @@ skeleton, so the people's tables cover them all.
 | back blow high | back blow | 0, all | stumble (pickStumble F037176, onHit F033861) | yes | yes |  |
 | back blow light | back blow light | 0, all | stumble (F037176) | yes | yes |  |
 | back blow low | back blow low | 0, all | stumble (F037176) | yes | yes |  |
-| bowing | bowing | 0, all | Task_WorshipTarget (F031242) | no | no | no worship task in the simulation |
+| bowing | bowing | 0, all | Task_WorshipTarget (F031242): within 60 units of its cage, at speed 1; never reached: its goal (Fogman worship victims, 237) wants "target worshiped" (146), whose check (0x1408ca340) is always true, so the goal is achieved at once (F039869, F036892 with +0x120 set) and Worshiping (236) never planned | no | no | ported (crate::cannibal_ai `worship`, `cannibal_task_clip`), unreached as in Kenshi |
 | breathing | breathing | 0, overlay | overlay (F037162) | yes | yes |  |
 | breathing noarms | breathing noarms | 0, overlay | overlay with no arms (F037162) | yes | yes |  |
 | carry me | carry me | 3, upper | being carried (placeCarried F038904): the body hung at the carrier's "Bip01 L UpperArm" plus a height offset, turned by the bone (F039240); the race's ragdoll holds every body to it but the forearms' and the head's, which hang free (F038923, part flags 0x800) | yes | yes | before: a carry ragdoll pinned at its root on the clavicle |
 | carrying left arm only | carrying left arm only | 0, overlay | carrying a body: F039254 marks the arm busy (+0x21e), painPosture F037181 overlays it by name at any category and speed (swimming too) | no | yes |  |
 | carrying left arm only -swim | carrying left arm only | 4, overlay | none: painPosture asks for "carrying left arm only" by name (F037181), so swimming carriers play that record | no | no |  |
 | carrying right arm only | carrying right arm only | 0, overlay | the same for a body on the right (+0x21f) | no | no | the rewrite carries on the left |
-| chop down static | chop down static | 0, upper | BUILDING_FUNCTIONALITY "animation" (sword training); Task_KillPrisoner (F031310) | yes | yes | killing prisoners: no such task |
+| chop down static | chop down static | 0, upper | BUILDING_FUNCTIONALITY "animation" (sword training); Task_KillPrisoner (F031310) | yes | yes | killing prisoners added (`Sim::cannibal_task_clip`) |
 | combatstance | combatstance | 0, overlay | turret training "animation"; Task_UseTurret (F031217) over the turret's "stand 1" | training only | yes | the gunner overlay added |
 | crawl idle down | crawl idle down | 5, lower | prone idle (category 5, F037184); getting up prone (playGetUp F037164) | legs at 0 (assumption) | yes | collapsed legs (F040452) |
 | crawl idle up | crawl idle up | 5, lower | prone idle (category 5) | legs at 0 (assumption) | yes |  |
@@ -59,7 +59,7 @@ skeleton, so the people's tables cover them all.
 | crouch walk lower | crouch walk | 0, lower | movement (playBlended F037154 by speed, F037145), sneaking | yes | yes |  |
 | crouch walk upper | crouch walk | 0, upper | movement (playBlended F037154 by speed, F037145), sneaking | yes | yes |  |
 | crouch walk upper carrying | crouch walk | 0, upper | movement (playBlended F037154 by speed, F037145), sneaking, carrying | yes | yes |  |
-| eat | cannibaleating | 0, all | Task_EatingCrops (F031241), Task_EatPrisoner (F031312) | no | no | no such tasks in the simulation |
+| eat | cannibaleating | 0, all | Task_EatingCrops (F031241), Task_EatPrisoner (F031312) | no | yes | cannibals eating (`Sim::cannibal_task_clip`), eating crops |
 | foetal | foetal | 0, all | a cage's "animation KO", at rate 1 (updateBase F037184) | yes | yes |  |
 | generic use | use | 0, all | BUILDING_FUNCTIONALITY "animation" (Task_OperateMachine F031350) | yes | yes |  |
 | gotobed | gotobed | 0, all | lying down in bed; Task_GetOutOfBed (F031237: at speed -1, done below 0.1) | no | yes |  |
@@ -176,7 +176,7 @@ skeleton, so the people's tables cover them all.
 | dog walk | walk | movement by speed (F037154) | yes | yes |  |
 | duck run | run | movement by speed (F037154) | yes | yes |  |
 | duck walk | walk | movement by speed (F037154) | yes | yes |  |
-| eat | eat | "animations": eating (Task_EatingCrops F031241) | no | no | no grazing task |
+| eat | eat | "animations": by name from Task_EatingCrops (F031241) and Task_EatPrisoner (F031312, an animal's "eating corpses" plans into it) | no | yes |  |
 | eat (attack1) | attack1 | "animations" | no | no |  |
 | giraffe turning | turnleft | "turning anim" (F038936): turning on the spot (F037152, F037138) | no | yes |  |
 | goat run | run | movement by speed (F037154) | yes | yes |  |

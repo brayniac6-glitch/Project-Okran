@@ -12,13 +12,14 @@ use kenshi_data::{GameData, GameDataContainer};
 /// BuildingFunction 12: a gun turret.
 pub const BF_TURRET: i32 = 12;
 
-/// The pivot of a building's swivelling head: the offsets down to its first turning part.
+/// The pivot of a building's swivelling head: the nodes down to its first turning part, each at
+/// its offsets scaled with the building (F037846).
 fn pivot(data: &GameDataContainer, b: &GameData) -> [f32; 3] {
     kenshi_render::zone::part_meshes_placed(data, b, false)
         .into_iter()
         .find_map(|p| {
             let k = p.chain.iter().position(|(_, a)| a.is_some())?;
-            let v = p.chain[..=k].iter().fold(bevy::math::Vec3::ZERO, |s, (o, _)| s + *o);
+            let v = kenshi_render::zone::posed_chain(&p.chain[..=k], 0.0, 0.0, p.scale).translation;
             Some([v.x, v.y, v.z])
         })
         .unwrap_or([0.0, 10.0, 0.0])
@@ -79,11 +80,18 @@ impl Sim {
                 );
             }
         }
-        // power (F029260): a player's turret drawing power works as the base's supply allows
-        // (F037662's efficiency); (assumption) a town's turrets are powered
+        // power (F029260 / F037662): a turret drawing power works as its power manager's supply
+        // allows: a player's turret the base's, a town's its town's (F029252: the Town whose
+        // power manager, F048864, it was added to as it was switched on, F029284 / F048871)
         for k in 0..self.arena.turrets.len() {
-            if let Some(b) = self.arena.turrets[k].building {
-                let p = self.power_efficiency(b);
+            let p = match (self.arena.turrets[k].furniture, self.arena.turrets[k].building) {
+                (Some(f), _) => self.town_power_factor(f),
+                // (unmanned it draws none, F029344, and F029260 gives 1)
+                (_, Some(_)) if self.arena.turrets[k].operator.is_none() => 1.0,
+                (_, Some(b)) => self.power_factor(b),
+                _ => continue,
+            };
+            if p != self.arena.turrets[k].power {
                 self.arena.turrets[k].set_power(p);
             }
         }

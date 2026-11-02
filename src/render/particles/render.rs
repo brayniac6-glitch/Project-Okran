@@ -1,7 +1,10 @@
 //! Particle systems in the scene: `ParticleEffect` entities hold a running system (updated by
 //! the game); each frame they are told the camera (LOD, sorting) and each technique's particles
 //! become a mesh drawn with its particle material (render queue 84: after the scene and the
-//! atmosphere fog, blended, not writing depth, F033084).
+//! atmosphere fog, blended, not writing depth, F033084). The materials with
+//! Basic_Texture_Clipped_FP_HLSL (41 of the install's 94) are clipped by the interior mask
+//! (CLIP_INTERIOR, kenshi_render::interior_mask: Lighting_HDR's rt_interiormask input), so ash and
+//! dust are not seen inside an open building.
 //!
 //! (stand-in) Ogre sorts the queue's transparent renderables by their node's distance; the
 //! techniques of one system share it and keep their order: here each technique's mesh sits a
@@ -59,6 +62,9 @@ pub struct KenshiParticleMaterial {
     #[texture(1)]
     #[sampler(2)]
     pub texture: Handle<Image>,
+    /// The interior mask (read with flags.w set).
+    #[texture(3)]
+    pub interior_mask: Handle<Image>,
     pub blend: Blend,
     pub depth_check: bool,
     pub depth_write: bool,
@@ -179,6 +185,8 @@ pub struct Particles {
     /// World minus scene positions (the effects' systems are placed in world positions).
     pub origin: Vec3,
     geometry: Geometry,
+    /// The interior mask's target the materials read.
+    interior_mask: Option<Handle<Image>>,
 }
 
 impl Particles {
@@ -192,6 +200,7 @@ impl Particles {
             far: 60000.0,
             origin: Vec3::ZERO,
             geometry: Geometry::default(),
+            interior_mask: None,
         }
     }
 
@@ -249,6 +258,7 @@ impl Particles {
             clamp: false,
             point_filtering: false,
             coloured: false,
+            clip_interior: false,
         });
         let texture = texture.unwrap_or_else(|| {
             assets.load_builder().with_settings(|s: &mut bevy::image::ImageLoaderSettings| s.is_srgb = false).load(
@@ -265,10 +275,11 @@ impl Particles {
                     if m.coloured { 1.0 } else { 0.0 },
                     if m.depth_blend { 1.0 } else { 0.0 },
                     self.far,
-                    0.0,
+                    if m.clip_interior { 1.0 } else { 0.0 },
                 ),
             },
             texture,
+            interior_mask: self.interior_mask.clone().unwrap_or_default(),
             blend: m.blend,
             depth_check: m.depth_check,
             depth_write: m.depth_write,
@@ -293,8 +304,19 @@ pub fn draw_particles(
     mut effects: Query<&mut ParticleEffect>,
     mut fx: Option<ResMut<super::effects::Effects>>,
     mut draws: Query<(&mut Transform, &mut Visibility, &mut MeshMaterial3d<KenshiParticleMaterial>), Without<ParticleEffect>>,
+    mask: Option<Res<crate::interior_mask::InteriorMask>>,
 ) {
     let Some(particles) = particles.as_mut() else { return };
+    // the interior mask's target (made again with each world)
+    let target = mask.map(|m| m.image.clone());
+    if particles.interior_mask != target {
+        particles.interior_mask = target.clone();
+        for h in particles.materials.values() {
+            if let Some(mut m) = materials.get_mut(h) {
+                m.interior_mask = target.clone().unwrap_or_default();
+            }
+        }
+    }
     let Some(cam) = cams.iter().next() else { return };
     let cam = Camera { position: cam.translation(), orientation: cam.to_scale_rotation_translation().1 };
     let cam_dir = cam.orientation * Vec3::NEG_Z;

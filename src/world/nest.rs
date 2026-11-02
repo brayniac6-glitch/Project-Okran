@@ -209,14 +209,38 @@ fn debris(data: &GameDataContainer, item: &GameData, at: [f32; 3], range: f32, c
     }
 }
 
+/// The navmesh questions a camp's layout asks (the query mediator 0x1421345c0).
+pub trait CampMesh {
+    /// F032171: whether a navmesh face lies under or over point `p` (world units).
+    fn on_mesh(&mut self, p: [f32; 3]) -> bool;
+    /// F032179 (flag 0): the navmesh's closest point to `p` within `radius`, kept `clearance`
+    /// off its boundary (`NavWorld::closest_point_clear`); None when there is none.
+    fn closest(&mut self, p: [f32; 3], radius: f32, clearance: f32) -> Option<[f32; 3]>;
+}
+
+/// Every point taken as on the walking mesh, each its own closest point.
+pub struct AllMesh;
+
+impl CampMesh for AllMesh {
+    fn on_mesh(&mut self, _: [f32; 3]) -> bool {
+        true
+    }
+    fn closest(&mut self, p: [f32; 3], _: f32, _: f32) -> Option<[f32; 3]> {
+        Some(p)
+    }
+}
+
 /// @fn F048884
 ///
 /// `count` of a debris building about `centre`, each a scattered point between `lo` and `hi`
-/// out, moved to 25 from any piece placed before within 17; on the walking mesh (`on_mesh`) and
-/// no nearer than 12 to another, it stands on the ground turned by next x 360 degrees (the
-/// game also tilts it to the ground up to its "max slope"); else it is not built.
+/// out, moved to 25 from any piece placed before within 17; moved to the navmesh's closest
+/// point within 60 kept 5 off its boundary (F032179; none there: not built); no nearer than 12
+/// to another, it stands on the ground turned by next x 360 degrees (the game also tilts it to
+/// the ground up to its "max slope"); else it is not built. (assumption) The navmesh is asked
+/// at the centre's height, which is the ground's there (F048784's ground ray, its param_4).
 #[allow(clippy::too_many_arguments)]
-fn place_building(b: &str, centre: [f32; 2], lo: f32, hi: f32, count: i32, rng: &mut CampRng, ground: &mut dyn FnMut(f32, f32) -> f32, on_mesh: &mut dyn FnMut(f32, f32, f32) -> bool, out: &mut Vec<CampPiece>) {
+fn place_building(b: &str, centre: [f32; 2], lo: f32, hi: f32, count: i32, rng: &mut CampRng, ground: &mut dyn FnMut(f32, f32) -> f32, mesh: &mut dyn CampMesh, out: &mut Vec<CampPiece>) {
+    let cy = ground(centre[0], centre[1]);
     let mut placed: Vec<[f32; 2]> = Vec::new();
     for _ in 0..count.max(0) {
         let z = rng.range(-1.0, 1.0);
@@ -232,10 +256,12 @@ fn place_building(b: &str, centre: [f32; 2], lo: f32, hi: f32, count: i32, rng: 
                 p = [q[0] + dx / l * 25.0, q[1] + dz / l * 25.0];
             }
         }
-        let y = ground(p[0], p[1]);
-        if !on_mesh(p[0], y, p[1]) || placed.iter().any(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < 144.0) {
+        let Some(q) = mesh.closest([p[0], cy, p[1]], 60.0, 5.0) else { continue };
+        let p = [q[0], q[2]];
+        if placed.iter().any(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < 144.0) {
             continue;
         }
+        let y = ground(p[0], p[1]);
         let yaw = (rng.next() * 360.0).to_radians();
         out.push((b.to_string(), [p[0], y, p[1]], yaw));
         placed.push(p);
@@ -246,12 +272,14 @@ fn place_building(b: &str, centre: [f32; 2], lo: f32, hi: f32, count: i32, rng: 
 ///
 /// A camp: the generator seeded from its centre; its "debris" (NEST_ITEMs: randInt(first,
 /// second) of each within its "size radius", sized its third value %); then "num centrepoints"
-/// centres, each scattered within the radius (F048784) and moved to 140 from a centre before
+/// centres, each scattered within the radius (F048784: off the navmesh, F032171, moved to its
+/// closest point within 60, else within 600, kept 5 off its boundary, F032179) and moved to 140
+/// from a centre before
 /// within 140, at each every debris building its count of times (0: a coin toss for one; above
 /// 1, give or take a half: randInt) placed by F048884. `ground(x, z)` is the terrain's height,
-/// `on_mesh(x, y, z)` whether the walking mesh is there. Returns the buildings and the loose
-/// debris.
-pub fn camp(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &mut dyn FnMut(f32, f32) -> f32, on_mesh: &mut dyn FnMut(f32, f32, f32) -> bool) -> (Vec<CampPiece>, Vec<DebrisPiece>) {
+/// `mesh` the walking mesh. Returns the buildings and the loose debris.
+/// (assumption) A centre is asked of the navmesh at the camp centre's height.
+pub fn camp(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &mut dyn FnMut(f32, f32) -> f32, mesh: &mut dyn CampMesh) -> (Vec<CampPiece>, Vec<DebrisPiece>) {
     const APART: f32 = 140.0;
     let mut rng = CampRng::new(centre);
     let mut loose = Vec::new();
@@ -267,6 +295,13 @@ pub fn camp(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &
     for _ in 0..def.centres {
         let d = scatter(&mut rng, def.radius);
         let mut p = [centre[0] + d[0], centre[2] + d[1]];
+        // F048784 (its param_5 set by F048909): off the navmesh, its closest point
+        let at = [p[0], centre[1], p[1]];
+        if !mesh.on_mesh(at)
+            && let Some(q) = mesh.closest(at, 60.0, 5.0).or_else(|| mesh.closest(at, 600.0, 5.0))
+        {
+            p = [q[0], q[2]];
+        }
         for q in &centres {
             let (dx, dz) = (p[0] - q[0], p[1] - q[1]);
             if dx * dx + dz * dz < APART * APART {
@@ -281,7 +316,7 @@ pub fn camp(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &
                 c => c,
             };
             centres.push(p);
-            place_building(b, p, *lo, *hi, n, &mut rng, ground, on_mesh, &mut out);
+            place_building(b, p, *lo, *hi, n, &mut rng, ground, mesh, &mut out);
         }
     }
     (out, loose)
@@ -289,7 +324,7 @@ pub fn camp(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &
 
 /// The buildings of a camp (`camp`) with every point taken as on the walking mesh.
 pub fn camp_layout(data: &GameDataContainer, def: &NestDef, centre: [f32; 3], ground: &mut dyn FnMut(f32, f32) -> f32) -> Vec<CampPiece> {
-    camp(data, def, centre, ground, &mut |_, _, _| true).0
+    camp(data, def, centre, ground, &mut AllMesh).0
 }
 
 #[cfg(test)]
@@ -317,5 +352,42 @@ mod tests {
         let beds = a.iter().filter(|p| p.0 == "bed").count();
         assert!((6..=12).contains(&beds), "{beds}");
         assert!(a.iter().all(|p| p.1[1] == 5.0));
+    }
+
+    /// A navmesh only east of x 1000 (its clear points 10 inside), nothing within 60 of a point
+    /// west of 900: F048784 moves an off-mesh centre to the 600 query's point, F048884 builds
+    /// each piece at its clear point, and none whose 60 query finds nothing.
+    struct East;
+    impl CampMesh for East {
+        fn on_mesh(&mut self, p: [f32; 3]) -> bool {
+            p[0] >= 1000.0
+        }
+        fn closest(&mut self, p: [f32; 3], radius: f32, clearance: f32) -> Option<[f32; 3]> {
+            assert_eq!(clearance, 5.0);
+            let x = p[0].max(1010.0);
+            (x - p[0] <= radius).then_some([x, p[1], p[2]])
+        }
+    }
+
+    #[test]
+    fn a_camp_keeps_to_the_navmesh() {
+        let def = NestDef {
+            record: "n".into(),
+            name: "camp".into(),
+            faction: None,
+            radius: 100.0,
+            centres: 1,
+            buildings: vec![("bed".into(), 6, 40.0, 70.0)],
+            debris: vec![],
+            squads: vec![],
+            population: 10,
+        };
+        let data = GameDataContainer::default();
+        // the centre 800 west of the mesh: within 600 of it only after the move
+        let (east, _) = camp(&data, &def, [500.0, 0.0, 0.0], &mut |_, _| 5.0, &mut East);
+        let (all, _) = camp(&data, &def, [500.0, 0.0, 0.0], &mut |_, _| 5.0, &mut AllMesh);
+        assert!(!all.is_empty() && all.iter().all(|p| p.1[0] < 900.0));
+        assert!(!east.is_empty());
+        assert!(east.iter().all(|p| p.1[0] >= 1010.0), "{east:?}");
     }
 }

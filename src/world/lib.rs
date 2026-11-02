@@ -228,11 +228,64 @@ pub struct Placement {
     /// loaded by F029401 into setOn F029284, which turns its lights and effects on or off).
     /// None for other buildings (their states have none).
     pub power_on: Option<bool>,
+    /// The state record's "gets battery": a UseableStuff's +0x3b4 (whether it may run off its
+    /// power manager's batteries; 1 from the constructor F029399, loaded by F029401). None
+    /// when the state has none.
+    pub gets_battery: Option<bool>,
+    /// The state record's "batterycharge": a battery's charge (+0x3c4, loaded by F029401).
+    /// None when the state has none.
+    pub battery_charge: Option<f32>,
     /// The building's own handle as the zone state keeps it ("handleTYPE", "handleC",
     /// "handleCS", "handleI", "handleS": the hand's type, container, container serial, index
     /// and serial); the building is made with it (the zone's references to it, "isInsideBuilding"
     /// and the like, are by it). None for one made in game.
     pub handle: Option<[i32; 5]>,
+    /// A turret's "mounted" handle (TurretBuilding +0x478, saved and loaded by F029403 /
+    /// F029404): the building it is mounted on, as `handle` names one. None for most.
+    pub mounted: Option<[i32; 5]>,
+    /// The state's "isInsideBuilding" handle when it is a building's (type 0): the building
+    /// whose interior holds this one (F038257 registers it in that interior's +0xe8 map,
+    /// F037768), as `handle` names one.
+    pub parent: Option<[i32; 5]>,
+}
+
+impl Placement {
+    /// The furnishing layouts the building is made with: its interior layout, which F037851
+    /// instantiates (F037775 -> F037767) only for a building not in ruins (+0x1a1; setDestroyed
+    /// F037809 also clears it, 0x14002f72a on the interior's layout), then its exterior layout.
+    /// (assumption: a ruin keeps its exterior layout; F037799 names it on the interior object's
+    /// +0xd8 layout, whose instantiation F037782 is reached only through vtables 0x1416e85f0,
+    /// 0x1416e86d0, 0x1416e8d90 with no destroyed test found on the way)
+    pub fn layout_names(&self) -> impl Iterator<Item = &String> {
+        self.interior.iter().filter(|_| !self.destroyed).chain(&self.exterior)
+    }
+
+    /// `layout_names` with each one's kind: false for the interior layout (LayoutInterior),
+    /// true for the exterior one (LayoutExterior), whose record is another
+    /// (`nodes::layout_id`) even under the same name.
+    pub fn layouts(&self) -> impl Iterator<Item = (&String, bool)> {
+        self.interior.iter().filter(|_| !self.destroyed).map(|n| (n, false)).chain(self.exterior.iter().map(|n| (n, true)))
+    }
+}
+
+/// @fn F022800
+///
+/// A BUILDING record's "scale" (1 when the record has none). Kenshi scales what the building
+/// places by it:
+/// - F037846 multiplies each part's "offset X/Y/Z" by it (none for a part "is for position
+///   marker") and gives the part's scene node that scale; a part's node is its parent part's
+///   child (F037847), so a part of a part is scaled by it again (Ogre's nodes inherit scale and
+///   Kenshi never turns that off);
+/// - F037849 gives each part's physics actor the scale, F037793 the interior mask's trigger and
+///   F037853 the mask's mesh;
+/// - F037795 places the furniture instances of the record and its parts at their position times
+///   the scale in the building's frame (F038256 -> F031786; a layout's furniture, F037767, is
+///   placed as the layout has it), its lights at their position times the scale on the node of
+///   what holds them, its effects at their position on that node;
+/// - a door (DoorStuff: its +0x1a0 set, its vtable 0x3d0 its building) scales its parts' offsets
+///   by the door record's own scale, its meshes and physics by its building's.
+pub fn building_scale(b: &kenshi_data::GameData) -> f32 {
+    b.floats.get("scale").copied().unwrap_or(1.0)
 }
 
 /// A door's state as a zone or save keeps it (DoorStuff, F029397 / F029398).
@@ -294,7 +347,11 @@ pub fn placements(zone: &kenshi_io::fcs::File) -> Vec<Placement> {
                     .and_then(|r| r.bools.iter().find(|(k, _)| k == "destroyed").map(|(_, v)| *v))
                     .unwrap_or(false),
                 power_on: st.and_then(|r| r.bools.iter().find(|(k, _)| k == "power on").map(|(_, v)| *v)),
+                gets_battery: st.and_then(|r| r.bools.iter().find(|(k, _)| k == "gets battery").map(|(_, v)| *v)),
+                battery_charge: float(st, "batterycharge"),
                 handle: (|| Some([int(st, "handleTYPE")?, int(st, "handleC")?, int(st, "handleCS")?, int(st, "handleI")?, int(st, "handleS")?]))(),
+                mounted: (|| Some([int(st, "mountedTYPE")?, int(st, "mountedC")?, int(st, "mountedCS")?, int(st, "mountedI")?, int(st, "mountedS")?]))().filter(|h| h[0] == 0),
+                parent: (|| Some([int(st, "isInsideBuildingTYPE")?, int(st, "isInsideBuildingC")?, int(st, "isInsideBuildingCS")?, int(st, "isInsideBuildingI")?, int(st, "isInsideBuildingS")?]))().filter(|h| h[0] == 0),
                 door_saved: (0..16)
                     .map(|n| {
                         let state = int(st, &format!("state{n}"))?;

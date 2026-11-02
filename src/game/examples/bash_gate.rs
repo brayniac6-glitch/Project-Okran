@@ -82,20 +82,38 @@ fn main() {
                 p.pathing.go_to(id, &p.mover, inside, false, manager);
             }
         }
+        // (testing) BASH_HOLD: the raider without a will of its own (its AI's tasks and any way
+        // not to the gate dropped each tick), so only the gate in its way moves it
+        if std::env::var("BASH_HOLD").is_ok() {
+            let p = &mut sim.folk[id];
+            p.ai.queue.clear();
+            p.ai.current = None;
+            let m = METRES;
+            if p.gate_in_way.is_some() && p.pathing.goal.is_some_and(|g| (g[0] / m - door.position[0]).hypot(g[2] / m - door.position[2]) > 100.0) {
+                p.pathing = Default::default();
+            }
+        }
         sim.step();
         if sim.t - last >= 10.0 {
             last = sim.t;
             let p = &sim.folk[id];
             let s = &sim.door_states[g];
             println!(
-                "t {:.0}: raider at {:?} (gate {:.0} away), gate in way {:?}, health {:.1}, broken {}, open {:.2}",
+                "t {:.0}: raider at {:?} (gate {:.0} away), gate in way {:?} (door {:?} at {:?}, health {:?}), health {:.1}, broken {}, open {:.2}; path {} pending {} failed {} goal {:?}",
                 sim.t,
                 p.mover.position_units().map(|v| v as i32),
                 (p.mover.position_units()[0] - door.position[0]).hypot(p.mover.position_units()[2] - door.position[2]),
                 p.gate_in_way,
+                p.gate_in_way.and_then(|k| sim.barrier_door.get(k)),
+                p.gate_in_way.and_then(|k| sim.barrier_door.get(k)).map(|&d| sim.door_states[d].door.position.map(|v| v as i32)),
+                p.gate_in_way.and_then(|k| sim.barrier_door.get(k)).map(|&d| sim.door_states[d].health),
                 s.health,
                 s.broken,
-                s.open
+                s.open,
+                p.pathing.follow.is_some(),
+                p.pathing.pending,
+                p.pathing.failed,
+                p.pathing.goal.map(|g| g.map(|v| (v / METRES) as i32))
             );
         }
     }

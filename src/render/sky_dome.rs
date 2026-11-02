@@ -26,6 +26,10 @@ pub struct SkyParams {
     pub cloud_a: Vec4,
     pub cloud_b: Vec4,
     pub cloud_c: Vec4,
+    /// The far plane's fog (post/fog.hlsl atmosphere_fog_fs): pFogParams (x the far clip, w the
+    /// global fog's density) and the global fog's colour.
+    pub fog: Vec4,
+    pub fog_colour: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -52,6 +56,8 @@ impl KenshiSkyMaterial {
         self.params.cloud_b.w = light.clouds.y;
         self.params.cloud_c.x = light.clouds.z;
         self.params.sun_colour = light.sun_colour;
+        self.params.fog = light.fog;
+        self.params.fog_colour = light.fog_colour;
     }
 }
 
@@ -140,8 +146,15 @@ pub fn spawn_sky_dome(
     ));
 }
 
-/// The main camera (not the water reflection's).
-type MainCamera = (With<Camera3d>, Without<SkyDome>, Without<crate::reflection::ReflectionCamera>, Without<crate::interior_mask::MaskCamera>);
+/// The main camera (not the water reflection's, the interior mask's, or the portrait and icon
+/// cameras', which are Camera3d too and could come first).
+type MainCamera = (
+    With<Camera3d>,
+    Without<SkyDome>,
+    Without<crate::reflection::ReflectionCamera>,
+    Without<crate::reflection::PortraitCamera>,
+    Without<crate::interior_mask::MaskCamera>,
+);
 
 /// Keep the skydome on the camera.
 pub fn follow_camera(

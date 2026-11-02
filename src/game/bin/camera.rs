@@ -34,12 +34,17 @@
 //!   0.1 of it each 1/100 s; turned by the mouse (x 0.01 x "mouse speed tilt" and the inverts) and
 //!   rolled by the rotate keys (x 0.1), likewise gathered and slowed; kept 2 over the ground; the
 //!   cursor held. (assumption) It flies from where the camera is and sees from its centre.
-//! (not ported) The camera grid; the
+//! - Camera grid ("Toggle camera grid", toggle_camera_grid; F044306 action 0x29 -> F042103 mode
+//!   2): the screen's thirds as white lines a pixel wide over the world (a MyGUI PolygonalSkin
+//!   "CameraGrid" in the Main layer, its points set to the screen's size each time it is shown);
+//!   turning the free camera off hides it (F044306 action 0x28 -> F042103 mode 0). It stays
+//!   through a load.
+//! (not ported) The
 //! follow target's body scale on its 10 over (F038840); the centre's physics rays (groups 9 - 12
 //! by the floor shown, and 14) stand in as the navmesh's floors (assumption).
 
 use super::bindings;
-use super::{BuildingView, Game, MainCam, OpenBuildings, building_at};
+use super::{BuildingView, Game, MainCam, OpenBuildings};
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use std::collections::VecDeque;
@@ -108,6 +113,8 @@ pub struct CameraRig {
     /// The centre's height it moves to and its rate (+0xa4, +0xa8; F041476).
     rise_to: f32,
     rise: f32,
+    /// The building floor the centre stood on and its height (+0xb0, +0xb8; F041476).
+    held_floor: Option<f32>,
     /// The next height is taken at once (F041479's F041476 without smoothing).
     pub snap: bool,
     /// Where the cursor is held while the mouse turns the camera (F041486).
@@ -135,6 +142,7 @@ impl CameraRig {
             yaw_in: VecDeque::from(vec![0.0; 20]),
             pitch_in: VecDeque::from(vec![0.0; 20]),
             rise_to: 0.0,
+            held_floor: None,
             rise: 0.0,
             snap: true,
             held_cursor: None,
@@ -194,6 +202,96 @@ impl CameraRig {
     }
 }
 
+/// The camera grid (F042103: the "CameraGrid" widget, 0x142132b68): shown or hidden by
+/// toggle_camera_grid, hidden when the free camera is turned off (F044306 0x28 / 0x29).
+pub fn camera_grid(
+    act: bindings::Actions,
+    rig: Res<CameraRig>,
+    windows: Query<&Window>,
+    mut commands: Commands,
+    mut grid: Local<Option<Entity>>,
+    mut shown: Local<Option<Vec2>>,
+    mut was_free: Local<bool>,
+    alive: Query<(), With<Node>>,
+) {
+    // F044306 0x28: the free camera turned off hides the grid (F042103 mode 0)
+    let mut hide = *was_free && !rig.free;
+    *was_free = rig.free;
+    // 0x29: mode 2, shown if hidden (or not made yet), else hidden
+    let mut show = None;
+    if act.just("toggle_camera_grid") {
+        if shown.is_some() {
+            hide = true;
+        } else if let Ok(w) = windows.single() {
+            // (F042103 mode 1) the points at the screen's size when shown
+            show = Some(Vec2::new(w.width(), w.height()));
+        }
+    }
+    if hide && show.is_none() {
+        *shown = None;
+    }
+    if let Some(size) = show {
+        *shown = Some(size);
+    }
+    // (harness) the program's unload takes every UI node; Kenshi's widget stays, so it is made
+    // again while shown
+    if grid.is_some_and(|e| alive.get(e).is_err()) {
+        *grid = None;
+    }
+    let want = *shown;
+    if let Some(e) = *grid {
+        if show.is_some() || want.is_none() {
+            commands.entity(e).despawn();
+            *grid = None;
+        }
+    }
+    let Some(size) = want else { return };
+    if grid.is_some() {
+        return;
+    }
+    // F042103's nine points: (w/3, 0) (w/3, h+10) (2w/3, h+10) (2w/3, -10) (w+10, -10)
+    // (w+10, h/3) (-10, h/3) (-10, 2h/3) (w, 2h/3); the joins lie off the screen, leaving the
+    // two lines down and the two across. MyGUI's PolygonalSkin draws them 1 wide (its default
+    // line width) in the widget's colour, white, over Kenshi_UI.png's white corner.
+    let (w, h) = (size.x, size.y);
+    let line = |x: f32, y: f32, lw: f32, lh: f32| {
+        (
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(x),
+                top: Val::Px(y),
+                width: Val::Px(lw),
+                height: Val::Px(lh),
+                ..default()
+            },
+            BackgroundColor(Color::WHITE),
+        )
+    };
+    let e = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(w),
+                height: Val::Px(h),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            // the Main layer (kenshi_gui's layer order x 10); setNeedMouseFocus(false)
+            GlobalZIndex(7 * 10),
+            Pickable::IGNORE,
+        ))
+        .with_children(|p| {
+            p.spawn(line(w / 3.0 - 0.5, 0.0, 1.0, h + 10.0));
+            p.spawn(line(w * 2.0 / 3.0 - 0.5, -10.0, 1.0, h + 20.0));
+            p.spawn(line(-10.0, h / 3.0 - 0.5, w + 20.0, 1.0));
+            p.spawn(line(-10.0, h * 2.0 / 3.0 - 0.5, w + 10.0, 1.0));
+        })
+        .id();
+    *grid = Some(e);
+}
+
 fn settings_time() -> Option<std::time::SystemTime> {
     std::fs::metadata(kenshi_io::cfg::user_dir().join("settings.cfg")).and_then(|m| m.modified()).ok()
 }
@@ -214,6 +312,22 @@ fn push(q: &mut VecDeque<f32>, x: f32) {
     q.truncate(20);
 }
 
+/// (testing) KENSHI_CAM_FLY="vx,vz[,start[,frames]]": from frame `start` (300) for `frames`
+/// frames (all) the drawn camera slides that many units a frame over the map, its centre and
+/// the game left where they are (terrain streaming and draw distances measured flying fast).
+fn fly_offset() -> Vec3 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FRAME: AtomicU32 = AtomicU32::new(0);
+    let Ok(v) = std::env::var("KENSHI_CAM_FLY") else { return Vec3::ZERO };
+    let f: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let (vx, vz) = (f.first().copied().unwrap_or(0.0), f.get(1).copied().unwrap_or(0.0));
+    let start = f.get(2).copied().unwrap_or(300.0) as u32;
+    let frames = f.get(3).copied().map_or(u32::MAX, |n| n as u32);
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    let n = frame.saturating_sub(start).min(frames) as f32;
+    Vec3::new(vx * n, 0.0, vz * n)
+}
+
 /// Where the camera is: `dist` behind the centre along its turn and tilt.
 pub fn eye_of(game: &Game) -> Vec3 {
     let (sy, cy) = game.yaw.sin_cos();
@@ -221,47 +335,101 @@ pub fn eye_of(game: &Game) -> Vec3 {
     game.focus + Vec3::new(sy * cp, sp, cy * cp) * game.dist
 }
 
-/// The highest navmesh floor under `p` (scene) that is shown: not a storey of an opened building
-/// above the floor it shows, nor over its interior (its roof) when its floors are hidden.
-/// (stand-in for F041476's ray from 3000 over the centre against the building floors' physics
-/// groups 9 - 12 up to the floor shown)
-fn floor_below(game: &Game, views: &Query<&BuildingView>, open: &OpenBuildings, p: Vec3, up: f32) -> Option<f32> {
-    let m = kenshi_world::navmesh::METRES;
-    let origin = game.zone.origin;
-    let opened: Vec<&BuildingView> = views.iter().filter(|v| open.open.contains(&(v.zone, v.building))).collect();
-    let shown = |q: [f32; 3]| {
-        let w = Vec3::from(q) / m;
-        if building_at(views, w.to_array()).is_some_and(|(b, f)| open.open.contains(&b) && f > open.floor) {
-            return false;
-        }
-        !opened.iter().any(|v| {
-            let (lo, hi) = (v.interior.lo, v.interior.hi);
-            let over = lo[0] <= w.x && w.x <= hi[0] && lo[2] <= w.z && w.z <= hi[2] && w.y > hi[1] - 2.0;
-            let top = v.levels.iter().map(|l| l.0).max().unwrap_or(0);
-            over && top + 1 > open.floor
-        })
-    };
-    let from = (p + Vec3::Y * up + origin) * m;
-    game.sim
-        .nav
-        .raycast(from.to_array(), [0.0, -1.0, 0.0], (up + 200.0) * m, &shown)
-        .map(|(q, _)| q[1] / m - origin.y)
+/// @fn F050585
+///
+/// A ray straight down from `from` (scene) against the physics groups in `groups` (bits): the
+/// height it first meets, if any.
+fn ray_down(game: &Game, from: Vec3, groups: u32) -> Option<f32> {
+    game.statics.raycast_groups(from, Vec3::NEG_Y, f32::MAX.min(1.0e7), groups).map(|t| from.y - t)
+}
+
+/// @fn F050586
+///
+/// Whether `p` is under something of physics group 13: a ray from 1000 over it straight down
+/// against that group.
+fn under_group13(game: &Game, p: Vec3) -> bool {
+    ray_down(game, p + Vec3::Y * 1000.0, 1 << 13).is_some()
+}
+
+/// F041476's building floor groups: 9 (floor 0), and 10 - 12 for the floors up to the one shown.
+fn floor_groups(shown: i32) -> u32 {
+    let mut m = 0x200;
+    if shown > 0 {
+        m |= 0x400;
+    }
+    if shown > 1 {
+        m |= 0x800;
+    }
+    if shown > 2 {
+        m |= 0x1000;
+    }
+    m
 }
 
 /// F041476: the centre's height. `smooth`: moved there at 10 x the gap a second (the frame's
 /// update), else at once (F041479's move).
-fn height(game: &mut Game, rig: &mut CameraRig, views: &Query<&BuildingView>, open: &OpenBuildings, dt: f32, smooth: bool) {
+fn height(game: &mut Game, rig: &mut CameraRig, open: &OpenBuildings, dt: f32, smooth: bool) {
     let c = game.focus;
     let eye = eye_of(game);
     let water = kenshi_render::water_material::WATER_HEIGHT - game.zone.origin.y;
     // the ground under the centre (or a floor shown) and under the camera, not under the water
+    // F041476: the centre's ground (else, following, its own height) and the eye's
+    let no_hit = -99.0;
+    let mut kept = None;
     let mut under = if rig.follow.is_some() {
+        rig.held_floor = None;
         c.y
     } else {
-        let g = game.ground(c.x, c.z);
-        floor_below(game, views, open, c, 3000.0).map_or(g, |f| f.max(g))
+        let mut u = game.ground(c.x, c.z);
+        let groups = floor_groups(open.floor);
+        // the building floors up to the one shown, from 3000 over the centre
+        let mut floor = no_hit;
+        match ray_down(game, c + Vec3::Y * 3000.0, groups) {
+            Some(f) => {
+                floor = f;
+                rig.held_floor = Some(f);
+            }
+            // off the floor it stood on: held while the floor is still within 40 of the
+            // centre (Kenshi sweeps a sphere of 40 down from 3000 over it for the same building;
+            // (stand-in) here four rays 40 round the centre for a floor at the held height)
+            None => match rig.held_floor {
+                Some(h)
+                    if [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+                        .iter()
+                        .any(|d| ray_down(game, c + *d * 40.0 + Vec3::Y * 3000.0, groups).is_some_and(|f| (f - h).abs() < 0.5)) =>
+                {
+                    floor = h;
+                }
+                _ => rig.held_floor = None,
+            },
+        }
+        // no floor: the map features (group 14) under 100 over the centre
+        if rig.held_floor.is_none()
+            && let Some(f) = ray_down(game, c + Vec3::Y * 100.0, 1 << 14)
+        {
+            u = u.max(f);
+        }
+        if u < floor || (rig.held_floor.is_some() && under_group13(game, c)) {
+            u = floor;
+        }
+        // F050585 with no physics scene: the centre keeps its height
+        if game.statics.is_empty() {
+            kept = Some(c.y);
+        }
+        u
     };
     let mut below_eye = game.ground(eye.x, eye.z);
+    // the map features under 100 over the centre lift the eye's ground too
+    if let Some(f) = ray_down(game, c + Vec3::Y * 100.0, 1 << 14) {
+        below_eye = below_eye.max(f);
+    }
+    // a building floor under the eye, below its ground, when the eye is under group 13
+    if let Some(f) = ray_down(game, eye + Vec3::Y * 1000.0, floor_groups(open.floor))
+        && f < below_eye
+        && under_group13(game, eye)
+    {
+        below_eye = f;
+    }
     under = under.max(water);
     below_eye = below_eye.max(water);
     // free, the centre comes down to the camera's ground (no lower than its own); the camera kept
@@ -292,7 +460,7 @@ fn height(game: &mut Game, rig: &mut CameraRig, views: &Query<&BuildingView>, op
             rig.rise = 0.0;
         }
     }
-    game.focus.y = y;
+    game.focus.y = kept.unwrap_or(y);
 }
 
 /// @fn F041485
@@ -352,7 +520,8 @@ pub fn camera(
         Res<super::slave_ui::SlaveTrade>,
         Option<Res<super::tutorial_ui::Tutorials>>,
     ),
-    (views, open): (Query<&BuildingView>, Res<OpenBuildings>),
+    (_views, open): (Query<&BuildingView>, Res<OpenBuildings>),
+    (on_gui, menus, new_game, talk): (kenshi_gui::ui::OnGui, Res<super::options_ui::Menus>, Option<Res<super::menu::Menu>>, Res<super::dialogue_ui::DialogueWindow>),
 ) {
     let dt = time.delta_secs();
     let root = game.root.clone();
@@ -372,16 +541,17 @@ pub fn camera(
             MouseScrollUnit::Pixel => w.y / 100.0,
         })
         .sum();
-    // (testing) KENSHI_NO_MOUSE: the mouse's wheel, movement and place left out (screenshots
-    // taken while someone uses the mouse elsewhere)
-    let no_mouse = std::env::var("KENSHI_NO_MOUSE").is_ok();
-    if overview.open.is_some() || over_editor || trade.is_open() || tutorials.is_some_and(|t| t.window_open()) || no_mouse {
+    // F041486 does nothing with the input while the Esc menu (F042028: F048550's window shown)
+    // or the new game panel over the game (F042026, (assumption) F048552's window) is up: no
+    // keys, no wheel, no mouse, no screen edges
+    let blocked = menus.esc_open() || new_game.is_some();
+    // F046179: the wheel is the GUI's while a widget has the mouse (but a bare root's, the
+    // conversation's backdrop); ((testing) KENSHI_NO_MOUSE leaves the real mouse out:
+    // input_script)
+    if overview.open.is_some() || over_editor || trade.is_open() || tutorials.is_some_and(|t| t.window_open()) || on_gui.wheel() || blocked {
         notches = 0.0;
     }
-    let cursor = if no_mouse { None } else { cursor };
-    if no_mouse {
-        motion.clear();
-    }
+    let cursor = cursor.filter(|_| !blocked);
     // the mouse's movement (F046179: OIS's relative movement x "mouse speed horizontal" /
     // "vertical")
     let (mut mdx, mut mdy) = (0.0, 0.0);
@@ -389,7 +559,10 @@ pub fn camera(
         mdx += m.delta.x * s.mouse_x;
         mdy += m.delta.y * s.mouse_y;
     }
-    let typing = act.is_typing();
+    if blocked {
+        (mdx, mdy) = (0.0, 0.0);
+    }
+    let typing = act.is_typing() || blocked;
     let placing = build.is_some_and(|b| b.is_open());
     // the free camera ("Free camera mode", F041485): from where the camera is
     if !typing && act.just("toggle_fps_camera") {
@@ -425,9 +598,10 @@ pub fn camera(
         centre.0 = Some(t.translation);
         return;
     }
-    // the keys' pan: x to the left, z ahead (F041486)
+    // the keys' pan: x to the left, z ahead (F041486); not while the conversation window
+    // shows (F042029)
     let mut pan = Vec2::ZERO;
-    if !typing {
+    if !typing && !talk.is_open() {
         for (a, d) in [("camera_left", Vec2::X), ("camera_right", -Vec2::X), ("camera_forward", Vec2::Y), ("camera_back", -Vec2::Y)] {
             if act.held(a) {
                 pan += d;
@@ -442,13 +616,19 @@ pub fn camera(
         let shift = act.keys().pressed(KeyCode::ShiftLeft) || act.keys().pressed(KeyCode::ShiftRight);
         notches += dt * keys as f32 * if shift { 3.0 } else { 1.0 } * 5.0;
     }
-    let to = (game.dist - s.zoom * notches * (game.dist / 600.0).min(0.75)).clamp(ZOOM_MIN, ZOOM_MAX);
+    // (the editor's stage: its own limits, editor::update, F039433; (stand-in) the step the
+    // game camera's, not F039433's wheel x 0.6)
+    let least = if game.stage.is_some() { 0.0 } else { ZOOM_MIN };
+    let to = (game.dist - s.zoom * notches * (game.dist / 600.0).min(0.75)).clamp(least, ZOOM_MAX);
     game.dist += (to - game.dist) * (70.0 * dt).min(1.0);
     if notches != 0.0 && std::env::var("KENSHI_CAMERA_DEBUG").is_ok() {
         eprintln!("camera: {notches} notches, distance {} -> {to}", game.dist);
     }
     // turning: the mouse with mouse_rotate held, the rotate (9) and tilt (2) keys
-    let turning = !typing && act.held("mouse_rotate");
+    // F041486: not with the mouse over the GUI (0x1421337b8) unless the conversation window
+    // shows (F042029: the window the input holds at +0x20; (assumption) the conversation's,
+    // set by the dialogue's F040824 / F040859 / F040860; its full-screen backdrop has the mouse)
+    let turning = !typing && act.held("mouse_rotate") && (!on_gui.over() || talk.is_open());
     let (mut yaw_in, mut pitch_in) = (0.0, 0.0);
     if turning {
         yaw_in -= mdx;
@@ -474,8 +654,16 @@ pub fn camera(
     // the screen's edges ("Edge scrolling"): pan, or following, turn; neither while the
     // overview (Kenshi's management screen, F035172 / F035115: the update's second argument) is
     // open
+    // the character editor's stage (F039441 places the editor's camera nodes itself, about the
+    // stage, each update): (assumption) neither the edges nor the keys pan it there, its
+    // centre the editor's (else the pan and the editor fight, the view jumping each frame)
+    let staged = game.stage.is_some();
+    if staged {
+        pan = Vec2::ZERO;
+    }
     if overview.open.is_none() {
         if s.edge
+            && !staged
             && let Some(c) = cursor
         {
             let (u, v) = (c.x / win.width(), c.y / win.height());
@@ -529,8 +717,8 @@ pub fn camera(
         let d = s.tilt * tilt * dt * s.invert_y;
         let view_y = -game.pitch.sin();
         if if d < 0.0 { view_y < 0.2 } else { view_y > -0.92 } {
-            // (stand-in) never past straight up or down
-            game.pitch = (game.pitch + d.to_radians()).clamp(-1.5, 1.5);
+            // F041482 pitches the node by it (Node::pitch), with no other limit
+            game.pitch += d.to_radians();
         }
     }
     // the rotation marker shows while turning; the cursor is held where the turn began
@@ -544,13 +732,13 @@ pub fn camera(
     } else {
         rig.held_cursor = None;
     }
-    // the character editor's stage, under the ground: its own height, the ground not in the way
-    if let Some((_, at)) = game.stage {
-        game.focus.y = at.y + 3.5;
+    // the character editor's stage, under the ground: the editor sets the centre (its pivot,
+    // editor::update, F039435), the ground not in the way
+    if game.stage.is_some() {
     } else {
         // F041476: the centre's height
         let smooth = !std::mem::take(&mut rig.snap);
-        height(&mut game, &mut rig, &views, &open, dt, smooth);
+        height(&mut game, &mut rig, &open, dt, smooth);
         // F041474: within 2250 of the nearest selected character
         if rig.follow.is_none() {
             let origin = game.zone.origin;
@@ -568,8 +756,9 @@ pub fn camera(
         }
     }
     let eye = eye_of(&game);
+    let fly = fly_offset();
     if let Ok(mut tr) = cams.single_mut() {
-        *tr = Transform::from_translation(eye).looking_at(game.focus, Vec3::Y);
+        *tr = Transform::from_translation(eye + fly).looking_at(game.focus + fly, Vec3::Y);
     }
     if std::env::var("KENSHI_CAMERA_DEBUG").is_ok() && (time.elapsed_secs() * 2.0).fract() < dt * 2.0 {
         eprintln!(

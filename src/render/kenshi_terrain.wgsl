@@ -39,8 +39,9 @@ struct TerrainParams {
     horizon: vec4<f32>,
     fog: vec4<f32>,
     fog_colour: vec4<f32>,
-    // the blood on the ground: xy its corner (world x, z), z one over its width, w 1 when on
-    blood: vec4<f32>,
+    // the blood on the ground, per decal texture: xy its patch's corner (world x, z), z one over
+    // the patch's size, w 1 when it shows one
+    blood: array<vec4<f32>, 8>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: TerrainParams;
@@ -59,8 +60,65 @@ struct TerrainParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(58) var ambient_sampler: sampler;
 // common/shadowFunctions.hlsl jitterMap (white-noise.png)
 @group(#{MATERIAL_BIND_GROUP}) @binding(59) var shadow_jitter: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(60) var blood_map: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(61) var blood_sampler: sampler;
+// the decal textures (TerrainDecalsManager's 8, Kenshi_Decal_Texture_N)
+@group(#{MATERIAL_BIND_GROUP}) @binding(60) var blood0: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(61) var blood1: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(63) var blood2: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(64) var blood3: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(65) var blood4: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(66) var blood5: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(67) var blood6: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(68) var blood7: texture_2d<f32>;
+
+// texel `c` of decal texture `slot`; outside it the border's clear colour (TerrainBlood's
+// tex_address_mode border, tex_border_colour 0 0 0 0)
+fn blood_texel(slot: u32, c: vec2<i32>) -> vec4<f32> {
+    var size = vec2<i32>(0);
+    switch slot {
+        case 0u: { size = vec2<i32>(textureDimensions(blood0)); }
+        case 1u: { size = vec2<i32>(textureDimensions(blood1)); }
+        case 2u: { size = vec2<i32>(textureDimensions(blood2)); }
+        case 3u: { size = vec2<i32>(textureDimensions(blood3)); }
+        case 4u: { size = vec2<i32>(textureDimensions(blood4)); }
+        case 5u: { size = vec2<i32>(textureDimensions(blood5)); }
+        case 6u: { size = vec2<i32>(textureDimensions(blood6)); }
+        default: { size = vec2<i32>(textureDimensions(blood7)); }
+    }
+    if (any(c < vec2<i32>(0)) || any(c >= size)) {
+        return vec4<f32>(0.0);
+    }
+    switch slot {
+        case 0u: { return textureLoad(blood0, c, 0); }
+        case 1u: { return textureLoad(blood1, c, 0); }
+        case 2u: { return textureLoad(blood2, c, 0); }
+        case 3u: { return textureLoad(blood3, c, 0); }
+        case 4u: { return textureLoad(blood4, c, 0); }
+        case 5u: { return textureLoad(blood5, c, 0); }
+        case 6u: { return textureLoad(blood6, c, 0); }
+        default: { return textureLoad(blood7, c, 0); }
+    }
+}
+
+// deferred/blood.hlsl terrain's bloodTex.Sample: bilinear over the texels, the border clear
+fn blood_sample(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    var size = vec2<f32>(0.0);
+    switch slot {
+        case 0u: { size = vec2<f32>(textureDimensions(blood0)); }
+        case 1u: { size = vec2<f32>(textureDimensions(blood1)); }
+        case 2u: { size = vec2<f32>(textureDimensions(blood2)); }
+        case 3u: { size = vec2<f32>(textureDimensions(blood3)); }
+        case 4u: { size = vec2<f32>(textureDimensions(blood4)); }
+        case 5u: { size = vec2<f32>(textureDimensions(blood5)); }
+        case 6u: { size = vec2<f32>(textureDimensions(blood6)); }
+        default: { size = vec2<f32>(textureDimensions(blood7)); }
+    }
+    let t = uv * size - 0.5;
+    let i = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    let a = mix(blood_texel(slot, i), blood_texel(slot, i + vec2<i32>(1, 0)), f.x);
+    let b = mix(blood_texel(slot, i + vec2<i32>(0, 1)), blood_texel(slot, i + vec2<i32>(1, 1)), f.x);
+    return mix(a, b, f.y);
+}
 // four biomes x (six diffuse, six normal): bindings 10..57
 @group(#{MATERIAL_BIND_GROUP}) @binding(10) var d00: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(11) var d01: texture_2d<f32>;
@@ -345,13 +403,16 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let absorb = 1.0 - albedo.a + absorbance;
     albedo = make_wet(albedo, kl.misc.y, absorb, 100.0 - world_pos.y, 2.0);
 
-    // the blood on the ground (deferred/blood.hlsl terrain: the blood map over the area, alpha
-    // blended into the G-buffer's albedo)
-    if (p.blood.w > 0.0) {
-        let buv = (world_pos.xz - p.blood.xy) * p.blood.z;
-        if (all(buv >= vec2<f32>(0.0)) && all(buv <= vec2<f32>(1.0))) {
-            let b = textureSampleLevel(blood_map, blood_sampler, buv, 0.0);
-            albedo = vec4<f32>(mix(albedo.rgb, b.rgb, b.a), albedo.a);
+    // the blood on the ground (deferred/blood.hlsl terrain: TerrainBlood's pass alpha blended
+    // into the G-buffer's albedo); each decal texture over the patch it shows
+    for (var k = 0u; k < 8u; k++) {
+        let info = p.blood[k];
+        if (info.w > 0.0) {
+            let buv = (world_pos.xz - info.xy) * info.z;
+            if (all(buv >= vec2<f32>(0.0)) && all(buv < vec2<f32>(1.0))) {
+                let b = blood_sample(k, buv);
+                albedo = vec4<f32>(mix(albedo.rgb, b.rgb, b.a), albedo.a);
+            }
         }
     }
 

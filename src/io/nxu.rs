@@ -184,16 +184,53 @@ fn mesh(b: &[u8]) -> Option<MeshData> {
 /// The colliding shapes of a collection's static actors (actors with a body, triggers and shapes
 /// with collision off are left out; so are planes).
 pub fn parse(text: &str) -> Vec<Shape> {
-    parse_actors(text, false)
+    parse_actors(text, false, false)
 }
 
 /// The colliding shapes of all of a collection's actors, those with a body too (a door's: its
 /// actor is a moving one).
 pub fn parse_all(text: &str) -> Vec<Shape> {
-    parse_actors(text, true)
+    parse_actors(text, true, false)
 }
 
-fn parse_actors(text: &str, bodies: bool) -> Vec<Shape> {
+/// Every shape of a collection, triggers and shapes with collision off too (planes left out):
+/// a collection made a trigger whole (an "interior mask" part's "xml collision", F037793).
+pub fn parse_triggers(text: &str) -> Vec<Shape> {
+    parse_actors(text, true, true)
+}
+
+/// [`parse_triggers`] of a file.
+pub fn read_triggers(path: &Path) -> io::Result<Vec<Shape>> {
+    let b = std::fs::read(path)?;
+    Ok(parse_triggers(&String::from_utf8_lossy(&b)))
+}
+
+fn parse_actors(text: &str, bodies: bool, every: bool) -> Vec<Shape> {
+    actor_shapes(text, bodies, every)
+        .into_iter()
+        .map(|(global, local, kind)| Shape { pose: global.then(&local).y_up(), kind })
+        .collect()
+}
+
+/// A colliding shape of a collection's actors, its actor's global pose and its own local pose
+/// apart, both in the file's (Z-up) space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorShape {
+    pub actor: Pose,
+    pub local: Pose,
+    pub kind: ShapeKind,
+}
+
+/// [`parse_all`]'s shapes with their actor and local poses apart (the file's own axes).
+pub fn read_all_parts(path: &Path) -> io::Result<Vec<ActorShape>> {
+    let b = std::fs::read(path)?;
+    Ok(actor_shapes(&String::from_utf8_lossy(&b), true, false)
+        .into_iter()
+        .map(|(actor, local, kind)| ActorShape { actor, local, kind })
+        .collect())
+}
+
+fn actor_shapes(text: &str, bodies: bool, every: bool) -> Vec<(Pose, Pose, ShapeKind)> {
     let hulls: Vec<(&str, Vec<[f32; 3]>)> = elements(text, "NxConvexMeshDesc")
         .into_iter()
         .filter_map(|(h, b)| Some((attr(h, "id")?, hull(&cooked(b)?)?)))
@@ -204,15 +241,16 @@ fn parse_actors(text: &str, bodies: bool) -> Vec<Shape> {
         .collect();
     let mut out = Vec::new();
     for (head, actor) in elements(text, "NxActorDesc") {
-        if (!bodies && attr(head, "hasBody") == Some("true")) || flag(actor, "NX_AF_DISABLE_COLLISION") {
+        if (!bodies && attr(head, "hasBody") == Some("true")) || (!every && flag(actor, "NX_AF_DISABLE_COLLISION")) {
             continue;
         }
         let Some(global) = inner(actor, "globalPose").and_then(pose) else { continue };
         for tag in ["NxBoxShapeDesc", "NxSphereShapeDesc", "NxCapsuleShapeDesc", "NxConvexShapeDesc", "NxTriangleMeshShapeDesc"] {
             for (h, body) in elements(actor, tag) {
-                if ["NX_TRIGGER_ON_ENTER", "NX_TRIGGER_ON_LEAVE", "NX_TRIGGER_ON_STAY", "NX_SF_DISABLE_COLLISION"]
-                    .iter()
-                    .any(|f| flag(body, f))
+                if !every
+                    && ["NX_TRIGGER_ON_ENTER", "NX_TRIGGER_ON_LEAVE", "NX_TRIGGER_ON_STAY", "NX_SF_DISABLE_COLLISION"]
+                        .iter()
+                        .any(|f| flag(body, f))
                 {
                     continue;
                 }
@@ -244,7 +282,7 @@ fn parse_actors(text: &str, bodies: bool) -> Vec<Shape> {
                         ShapeKind::Mesh(m.1.0.clone(), m.1.1.clone())
                     }
                 };
-                out.push(Shape { pose: global.then(&local).y_up(), kind });
+                out.push((global, local, kind));
             }
         }
     }

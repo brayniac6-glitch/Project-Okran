@@ -3,6 +3,9 @@
 //! and shut and locked by its residents at night (Task_LockDoor, F030911); a door that "always
 //! locks" (a town gate) locks itself once shut. Town gates are doors of the town's wall
 //! buildings: once someone has walked through, they stand open until shut again, as in Kenshi.
+//! A shut door shuts its doorway on the navmesh (`sync_doorways`, F029335): the AI opens the
+//! doors in its way by the planner's door chains (crate::door_chains: "Open destination door",
+//! "Open current door", "Open gate"), the only way doors open for walkers.
 //!
 //! A gate (the door of a wall gate, a gateway or a linking wall, or one that always locks) shut
 //! is a barrier across the navmesh (kenshi_world::navmesh::Barrier): its owner's people (the
@@ -12,12 +15,9 @@
 //! (F029386: each blow takes min(max(2 blunt, 20), 60) x 0.015 off the gate's "health";
 //! broken, it stands open and takes no lock, "Break").
 //!
-//! (assumption) Kenshi opens a door for a path that crosses it; here someone walking toward a
-//! closed door within `DOOR_OPEN_REACH` of it opens it (one walking away, as from a door just
-//! locked, does not). A locked door is opened only by those who live
-//! behind it (taken to hold its key), and a gate also by its owner's people. A blow lands every
-//! `BASH_EVERY` seconds (Kenshi lands one per attack animation); unarmed, a quarter of it.
-use crate::sim::{DOOR_CLOSED, DOOR_OPEN_REACH, PLAYER_FACTION, Sim};
+//! A blow lands every `BASH_EVERY` seconds (Kenshi lands one per attack animation); unarmed, a
+//! quarter of it.
+use crate::sim::{PLAYER_FACTION, Sim};
 use kenshi_world::navmesh::{Barrier, Pass};
 
 /// Right-click targets from here on are doors (`Sim::door_states`).
@@ -27,6 +27,18 @@ pub const DOOR_TARGET: usize = 1 << 24;
 pub const BASH_EVERY: f32 = 1.5;
 /// How near the gate a basher stands (units).
 const BASH_REACH: f32 = 70.0;
+
+/// @fn F032194
+///
+/// The box (m, the navmesh's frame) in which a door's doorway faces are flipped (F032197): the
+/// door's centre (+0x3b0) half its bounds' size (vtable 0xf0, 0x14167e8d8 0.5) either way, its
+/// bottom 5 units (0x141685340) lower; units to metres (F032197, 0x14168a318 0.1).
+pub fn doorway_box(door: &kenshi_world::interior::Door) -> ([f32; 3], [f32; 3]) {
+    let m = kenshi_world::navmesh::METRES;
+    let h = door.size.map(|v| v * 0.5);
+    let c = door.centre;
+    ([(c[0] - h[0]) * m, (c[1] - h[1] - 5.0) * m, (c[2] - h[2]) * m], [(c[0] + h[0]) * m, (c[1] + h[1]) * m, (c[2] + h[2]) * m])
+}
 
 impl Sim {
     /// DA_OPEN_NEAREST_GATE (F040912 case 0x36, F029271): the shut gate of `speaker`'s town
@@ -148,7 +160,8 @@ impl Sim {
     /// zone's building takes its town's faction), else its squad's.
     pub fn door_owner(&self, d: usize) -> Option<String> {
         let s = &self.door_states[d];
-        if s.player_building.is_some() {
+        // a town building the player bought (crate::buy_building, F044619 setOwner)
+        if s.player_building.is_some() || self.bought(s.door.placement) {
             return Some(PLAYER_FACTION.to_string());
         }
         let town = match self.placed_town.get(s.door.placement) {
@@ -162,6 +175,47 @@ impl Sim {
         }
         let p = self.placed.get(s.door.placement)?;
         [&p.squad, &p.residents].into_iter().flatten().find_map(|t| self.data.get(t)?.refs("faction").first().map(|(f, _)| f.clone()))
+    }
+
+    /// @fn F029335
+    /// @fn F032194
+    ///
+    /// Each door's doorway set open or shut on the navmesh (F032197, `NavWorld::flip_doorway`):
+    /// F029335 sets a door's opening and, once its building is set up (+0x234, F037815), asks
+    /// the navmesh manager (F032194, "Door ... open at" / "closed at") whenever the opening
+    /// crosses 0.6 (0x141696c8c) and whenever it is set outright (its third argument: the door
+    /// made, F029383, loaded, F029398, or shut or opened at once, F029338 / F029339). The box
+    /// is `doorway_box`. (stand-in) A building's navmesh comes with the building in Kenshi;
+    /// here it streams in with its tile, and a player's gate's doorway is painted anew whenever
+    /// its ground is cut again (crate::player_cut), so each door is set again whenever the
+    /// navmesh changes (its generation: tiles loaded, sections cut); setting a door again as it
+    /// is changes nothing.
+    pub fn sync_doorways(&mut self) {
+        if !self.doorways_on_navmesh {
+            return;
+        }
+        if self.doorway_tiles != self.nav.generation() {
+            self.doorway_tiles = self.nav.generation();
+            self.doorway_open.clear();
+        }
+        self.doorway_open.resize(self.door_states.len(), None);
+        for d in 0..self.door_states.len() {
+            let s = &self.door_states[d];
+            if s.gone {
+                continue;
+            }
+            let open = s.open >= crate::sim::DOOR_NAV_OPEN;
+            if self.doorway_open[d] == Some(open) {
+                continue;
+            }
+            self.doorway_open[d] = Some(open);
+            let door = &s.door;
+            let (lo, hi) = doorway_box(door);
+            let n = self.nav.flip_doorway(lo, hi, open);
+            if std::env::var("KENSHI_DOOR_DEBUG").is_ok() && n > 0 {
+                eprintln!("Gates - Door {d} {} {} at {:?} ({n} faces)", door.building, if open { "open" } else { "closed" }, door.position.map(|v| v as i32));
+            }
+        }
     }
 
     /// New doors' barriers (gates), and every barrier shut or not as its door is.
@@ -198,13 +252,14 @@ impl Sim {
         }
     }
 
-    /// The doors moving, the gates barring the way, those walking up to a closed door opening
-    /// it, and those hostile to a shut gate's owner bashing it.
+    /// The doors moving, their doorways and the gates barring the way, and those hostile to a
+    /// shut gate's owner bashing it.
     pub fn doors_tick(&mut self, dt: f32) {
         self.player_doors_sync();
         for d in &mut self.door_states {
             d.step(dt);
         }
+        self.sync_doorways();
         self.sync_barriers();
         // everyone's pass through the gates
         let player = self.faction_number(PLAYER_FACTION);
@@ -226,44 +281,6 @@ impl Sim {
         }
         for (p, &n) in self.folk.iter_mut().zip(&numbers) {
             p.pathing.pass = Pass { faction: if p.player { player } else { n }, player: p.player, ignore: false };
-        }
-        // who is walking where (people standing still open nothing), and which way
-        let walkers: Vec<([f32; 3], Option<usize>, u32, bool, [f32; 3])> = self
-            .folk
-            .iter()
-            .zip(&numbers)
-            .filter(|(p, _)| !p.dead && !p.down && !p.away && p.speed > 0.1)
-            .map(|(p, &n)| (p.mover.position_units(), p.home, if p.player { player } else { n }, p.player, p.mover.velocity))
-            .collect();
-        let reach2 = DOOR_OPEN_REACH * DOOR_OPEN_REACH;
-        for d in 0..self.door_states.len() {
-            let gate = self.barrier_of.get(d).copied().flatten().map(|k| self.nav.barriers[k].owner);
-            let s = &mut self.door_states[d];
-            if s.phase != DOOR_CLOSED || s.broken {
-                continue;
-            }
-            let at = s.door.position;
-            let locked = s.locked && s.level >= 1;
-            let opener = walkers.iter().find(|(p, home, f, is_player, v)| {
-                let (dx, dz) = (p[0] - at[0], p[2] - at[2]);
-                if dx * dx + dz * dz >= reach2 || (p[1] - at[1]).abs() > 120.0 {
-                    return false;
-                }
-                // heading for the door
-                if v[0] * -dx + v[2] * -dz <= 0.0 {
-                    return false;
-                }
-                let own = *home == Some(s.door.placement) || gate == Some(*f);
-                match gate {
-                    // a gate: its owner's people, the player's while it is not locked
-                    Some(_) => own || (*is_player && !locked),
-                    None => !locked || own,
-                }
-            });
-            if opener.is_some() {
-                s.locked = false;
-                s.start_open();
-            }
         }
         self.bash_tick(dt, &numbers);
     }

@@ -707,14 +707,43 @@ pub struct Pathing {
     /// Where the mover's own last step left it (x, z), none before its first: one found
     /// elsewhere was moved by the simulation, as Kenshi moves it with setPosition (F024357).
     pub last: Option<[f32; 2]>,
+    /// goTo's destination lies beyond the loaded zones of the character's group (+0x370): it
+    /// is sent to the area's edge (`sent`) instead, again and again (`edge_retry`).
+    pub off_area: bool,
+    /// goTo's tries at the edge with no path found (+0x368).
+    pub edge_tries: i32,
+    /// Where goTo sent the mover last (+0xe8, units): the destination, or its point at the
+    /// edge. (assumption) The edge point as F032180 makes it before its ground and navmesh
+    /// snap (that is the manager's, `NavWorld::edge_snap`): goTo compares it with the next.
+    pub sent: Option<[f32; 3]>,
+    /// The 17th try at the edge failed, for this destination (F040653 then tries the roads:
+    /// the simulation's part, which has them).
+    pub edge_gave_up: Option<[f32; 3]>,
 }
+
+/// F040653: the tries at the edge before goTo gives up on it (the 17th).
+pub const EDGE_TRIES: i32 = 16;
+/// F040653: a new edge point within this (squared, units) of the last sent is not sent.
+pub const EDGE_SAME: f32 = 40.0;
+/// F040650: an off-area mover on its way within this (squared, across) of its edge point stops.
+pub const EDGE_STOP: f32 = 10.0;
 
 impl Pathing {
     /// @fn F040653
     ///
-    /// goTo: a destination (units) the mover takes (`accepts_goal`) is sent on as a path request
-    /// (F024356 setGoal: start = the mover's position, its radius and water cost; urgent for
-    /// mode 2). Returns whether it was taken.
+    /// goTo: a destination (units) the mover takes (`accepts_goal`; one that came off the
+    /// loaded area, +0x370, takes any over 2 units from the last and starts the edge anew) is
+    /// sent on as a path request (F024356 setGoal: start = the mover's position, its radius and
+    /// water cost; urgent for mode 2). With the manager's loaded zones (`LoadedArea`): none
+    /// while the character's own zone has no navmesh (F032226); a destination in a zone outside
+    /// its own zone's group (F051550) sends it to the group's edge on the way there (F032180,
+    /// `LoadedArea::edge_point`) instead. The first time at its edge point straight on; after
+    /// that (called again by `edge_retry`), a mover idle on a path found tries the point
+    /// `(+-1) + 100 n` along the edge (n the tries so far, + for odd) and, it lying within
+    /// `EDGE_SAME` of the last point sent, stays where it is; else the tries start over at the
+    /// edge point; a mover whose path failed tries `(+-100) n (0.2 n + 1)` along it, n the tries
+    /// (+ for odd) up to 16; at the 17th it gives up (`edge_gave_up`). Any other mover is sent
+    /// to its last point again. Returns whether it was taken.
     pub fn go_to<O: PartialEq + Clone>(
         &mut self,
         owner: O,
@@ -723,16 +752,122 @@ impl Pathing {
         urgent: bool,
         manager: &mut PathManager<O>,
     ) -> bool {
-        let moving = self.pending || self.follow.is_some();
-        if !accepts_goal(
-            mover.position_units(),
-            dest,
-            self.last_goal.filter(|_| moving),
-        ) {
+        let pos = mover.position_units();
+        if dist2(dest, pos) < 1.0 {
             return false;
         }
-        self.set_goal(owner, mover, dest.map(|v| v * TO_METRES), urgent, manager);
+        match self.last_goal.filter(|&l| self.off_area && l != [0.0; 3]) {
+            Some(l) => {
+                if dist2(l, dest) <= 4.0 {
+                    return false;
+                }
+                self.edge_tries = 0;
+                self.off_area = false;
+            }
+            None => {
+                let moving = self.pending || self.follow.is_some();
+                if !accepts_goal(pos, dest, self.last_goal.filter(|_| moving)) {
+                    return false;
+                }
+            }
+        }
+        let Some(area) = manager.area.as_ref() else {
+            self.sent = Some(dest);
+            self.set_goal(owner, mover, dest.map(|v| v * TO_METRES), urgent, manager);
+            self.last_goal = Some(dest);
+            return true;
+        };
+        let here = kenshi_world::zone_of(pos[0], pos[2]);
+        // F032226: my zone's navmesh not in (F051642 then answers yes): nothing
+        if !area.navmesh.contains(&here) {
+            return false;
+        }
+        if area.same_group(here, kenshi_world::zone_of(dest[0], dest[2])) {
+            self.sent = Some(dest);
+            self.off_area = false;
+            self.edge_tries = 0;
+            self.set_goal(owner, mover, dest.map(|v| v * TO_METRES), urgent, manager);
+            self.last_goal = Some(dest);
+            return true;
+        }
+        let offset = if !self.off_area {
+            self.off_area = true;
+            0.0
+        } else if !self.failed {
+            // mover state +0x90 1 (a path found) with no path on (+0x88 0 or 1)
+            let found_idle = !self.pending && !self.again && self.follow.is_none();
+            if !found_idle {
+                if let Some(q) = self.sent {
+                    self.send_edge(owner, mover, q, urgent, manager);
+                }
+                self.last_goal = Some(dest);
+                return true;
+            }
+            let n = self.edge_tries;
+            let off = (if n & 1 != 0 { 1 } else { -1 }) + n * 100;
+            let q = area.edge_point(pos, dest, off as f32);
+            if self.sent.is_some_and(|s| dist2(q, s) <= EDGE_SAME) {
+                self.last_goal = Some(dest);
+                return true;
+            }
+            self.edge_tries = 0;
+            0.0
+        } else {
+            self.edge_tries += 1;
+            let n = self.edge_tries;
+            if n > EDGE_TRIES {
+                if n == EDGE_TRIES + 1 {
+                    self.edge_gave_up = Some(dest);
+                }
+                return false;
+            }
+            let side = if n & 1 != 0 { 100 } else { -100 };
+            ((side * n) as f64 * (n as f64 * 0.2 + 1.0)) as f32
+        };
+        let q = area.edge_point(pos, dest, offset);
+        self.sent = Some(q);
+        self.send_edge(owner, mover, q, urgent, manager);
         self.last_goal = Some(dest);
+        true
+    }
+
+    /// setGoal (F024356) to goTo's point at the loaded area's edge (units), snapped by the
+    /// manager (`PathManager::submit_edge`).
+    fn send_edge<O: PartialEq + Clone>(&mut self, owner: O, mover: &Mover, q: [f32; 3], urgent: bool, manager: &mut PathManager<O>) {
+        manager.submit_edge(owner, mover.position, self.face, q.map(|v| v * TO_METRES), mover.radius, mover.water_cost, urgent, self.pass);
+        self.pending = true;
+        self.again = false;
+        self.goal = Some(q.map(|v| v * TO_METRES));
+    }
+
+    /// @fn F040650
+    ///
+    /// CharMovement::update's part for a mover goTo sent to the loaded area's edge (+0x370):
+    /// while on its way (a path asked for or on) within `EDGE_STOP` across of its edge point
+    /// it stops there (F024348: no path, the request forgotten, its goal where it stands);
+    /// with none on, goTo is called again for `target` (the road way's marker when the road
+    /// way is on, else the last destination, +0xdc, cleared for the call and put back after).
+    /// Whether it was called.
+    pub fn edge_retry<O: PartialEq + Clone>(&mut self, owner: O, mover: &Mover, target: Option<[f32; 3]>, manager: &mut PathManager<O>) -> bool {
+        if !self.off_area {
+            return false;
+        }
+        if self.pending || self.follow.is_some() {
+            let pos = mover.position_units();
+            if let Some(s) = self.sent {
+                let (dx, dz) = (pos[0] - s[0], pos[2] - s[2]);
+                if dz * dz + dx * dx < EDGE_STOP {
+                    self.pending = false;
+                    self.follow = None;
+                    self.goal = Some(mover.position);
+                }
+            }
+            return false;
+        }
+        let Some(t) = target.or(self.last_goal) else { return false };
+        let kept = self.last_goal.take();
+        self.go_to(owner, mover, t, false, manager);
+        self.last_goal = kept;
         true
     }
 
@@ -858,22 +993,145 @@ impl Pathing {
         self.last = Some([mover.position[0], mover.position[2]]);
     }
 
+    /// @fn F024366
+    ///
+    /// The step of a mover off screen (CharMovement::update F040650 takes it for a character
+    /// whose +0x1a9 is unset, or for a step of 0.5 s or more; `tick` otherwise): no crowd, no
+    /// walls, no steering.
+    /// - a failed path (+0x180): F024358, as `prelude`;
+    /// - asking again (+0x90 6): the face found by the vertical ray over 500 m (F032166), then
+    ///   setGoal (F024356);
+    /// - on a path (+0x88 2, +0x90 1 or 5: (assumption) a path held with no request
+    ///   outstanding): the path walked `dt` times the mover's top speed (+0x7c; 0x140148c89
+    ///   `mulss xmm8, [rdi+0x7c]` on the step's time) by F024362 (`walk_path`), checked against the camera
+    ///   (`enters`, F041478); the mover set there and its face found over 500 m (F032166);
+    ///   past the goal (-1) the path is over (+0x88 = 1) and the velocity 0, else the edge
+    ///   index taken, the velocity the heading at full speed (+0x7c) and the edges passed
+    ///   (F024347);
+    /// - else the velocity 0.
+    /// Whether the walk came into the camera's view (F024362 then sets the character's +0x1a9).
+    /// (not ported) F032177 (the face's area code, asked before the walk): its answer is unused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn offscreen_tick<O: PartialEq + Clone>(
+        &mut self,
+        owner: O,
+        mover: &mut Mover,
+        nav: &NavWorld,
+        manager: &mut PathManager<O>,
+        visible: &dyn Fn([f32; 3]) -> bool,
+        enters: &dyn Fn([f32; 3], [f32; 3]) -> Option<f32>,
+        dt: f32,
+    ) -> bool {
+        self.settle(mover, nav);
+        self.prelude_requests(owner, mover, nav, manager, visible);
+        mover.arrived = false;
+        let mut entered = false;
+        match self.follow.as_mut().filter(|_| !self.pending) {
+            Some(f) => {
+                let w = walk_path(&mut f.path, mover.position, mover.velocity, mover.radius, dt * mover.max_speed, enters);
+                mover.position = w.position;
+                track(mover, nav, &mut self.face, kenshi_world::navmesh::START_SEARCH);
+                entered = w.entered;
+                match w.next {
+                    None => {
+                        self.follow = None;
+                        mover.velocity = [0.0; 3];
+                        mover.arrived = true;
+                    }
+                    Some(k) => {
+                        f.path.next = k;
+                        mover.velocity = w.dir.map(|c| c * mover.max_speed);
+                        if let Some(g) = f.path.advance(mover.position) {
+                            self.face = Some(g);
+                        }
+                    }
+                }
+            }
+            None => mover.velocity = [0.0; 3],
+        }
+        self.last = Some([mover.position[0], mover.position[2]]);
+        entered
+    }
+
     /// After a step taken outside `tick` (a fighter's, or mode 2's): where it left the mover.
     pub fn stepped(&mut self, mover: &Mover) {
         self.last = Some([mover.position[0], mover.position[2]]);
     }
 }
 
+/// Where F024362 leaves a path walk: the point reached, the edge index (None: past the goal,
+/// Kenshi's -1), the last heading, and whether the walk came into the camera's view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Walked {
+    pub position: [f32; 3],
+    pub next: Option<usize>,
+    pub dir: [f32; 3],
+    pub entered: bool,
+}
+
+/// @fn F024362
+///
+/// The point a mover at `pos` reaches walking `dist` (m) along its path, without moving it:
+/// each round the heading from F024361 (`GatePath::heading`, no advance) and the way to its
+/// point ((assumption) the heading's fourth lane is that way's length, `Heading::to`); the
+/// camera test (F041478, `enters`, in units: the share of the stretch walked where it comes into
+/// view) cuts the walk where it comes into view; a heading for the goal within the distance
+/// left ends there, past it the walk is past the goal (-1); a heading for an edge's point within
+/// it ends there, else the point is reached, the distance spent and the edge index set past it.
+/// The path's own index is put back after (Kenshi saves and restores +0x18 and +0x20).
+pub fn walk_path(path: &mut GatePath, pos: [f32; 3], velocity: [f32; 3], radius: f32, dist: f32, enters: &dyn Fn([f32; 3], [f32; 3]) -> Option<f32>) -> Walked {
+    let saved = path.next;
+    if dist <= 0.0 {
+        return Walked { position: pos, next: Some(saved), dir: [0.0; 3], entered: false };
+    }
+    let count = path.edges.len();
+    let mut left = dist;
+    let mut at = pos;
+    let mut out = pos;
+    let mut dir = [0.0; 3];
+    let mut entered = false;
+    let mut past = false;
+    while left > 0.0 {
+        let h = path.heading(at, velocity, radius, false, None);
+        dir = h.dir;
+        let w = length(h.to);
+        let s = left.min(w);
+        let to = std::array::from_fn(|k| at[k] + dir[k] * s);
+        if let Some(t) = enters(at.map(|v| v * 10.0), to.map(|v: f32| v * 10.0)) {
+            out = std::array::from_fn(|k| at[k] + dir[k] * (t * s));
+            entered = true;
+            break;
+        }
+        if left <= w {
+            out = std::array::from_fn(|k| at[k] + dir[k] * left);
+            break;
+        }
+        if h.index == count {
+            out = std::array::from_fn(|k| at[k] + dir[k] * w);
+            past = true;
+            break;
+        }
+        left -= w;
+        at = std::array::from_fn(|k| at[k] + dir[k] * w);
+        out = at;
+        path.next = h.index + 1;
+    }
+    let next = if past { None } else { Some(path.next) };
+    path.next = saved;
+    Walked { position: out, next, dir, entered }
+}
+
 /// @fn F024360
 ///
 /// The new mover put on the navmesh: setPosition (F024357: the face found by the coherent
 /// vertical ray over 500 m, the mover set onto it); on none, the nearest point of the mesh
-/// within 3 m (F032167, the query mediator's getClosestPoint) and setPosition there.
+/// within 30 units kept the character's radius off the mesh's boundary (F032179 with the
+/// constructor's radius argument, `NavWorld::closest_point_clear`) and setPosition there.
 pub fn place(mover: &mut Mover, nav: &NavWorld, face: &mut Option<FaceRef>) {
     *face = None;
     track(mover, nav, face, kenshi_world::navmesh::START_SEARCH);
     if face.is_none()
-        && let Some((_, q)) = nav.closest_point(mover.position, 3.0)
+        && let Some((_, q)) = nav.closest_point_clear(mover.position, 3.0, mover.radius)
     {
         mover.position = q;
         track(mover, nav, face, kenshi_world::navmesh::START_SEARCH);

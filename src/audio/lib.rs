@@ -5,9 +5,14 @@
 //!   (BSD, see data/ww2ogg_COPYING), with its packed external codebooks
 //!   (data/packed_codebooks_aoTuV_603.bin);
 //! - [`bnk`]: a sound bank's sounds and its hierarchy (events, actions, containers);
-//! - [`music`]: its interactive music (segments, tracks, switches, playlists).
+//! - [`music`]: its interactive music (segments, tracks, switches, playlists);
+//! - [`dsp`]: the voice filters (low-pass, high-pass) Wwise puts on each sound, the bus EQ and
+//!   compressor;
+//! - [`roomverb`]: the RoomVerb of the reverb buses.
 
 pub mod bnk;
+pub mod dsp;
 pub mod music;
+pub mod roomverb;
 pub mod tree;
 pub mod wem;

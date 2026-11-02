@@ -19,3 +19,34 @@ callers/callees (`decomp/calls.tsv`) and referenced strings (`strings.tsv` `fid`
 
 Inputs (local only, gitignored): `decomp/rtti_vtables.tsv` (`ExportClasses.java`), `decomp/calls.tsv` and
 `decomp/strrefs.tsv` (`ExportRefs.java`). Run both scripts before `sheet.py ingest`.
+
+## 2026-10-27: tools/classify.py
+
+The unk rows are now sorted automatically by `python tools/classify.py run`. Each decision is logged
+in sheet/classify_log.tsv with its rule, confidence and evidence, and a rerun first undoes the
+previous run. The earlier attempts failed for three reasons, each now fixed:
+
+- Wrong seeds. sheet.py's keyword rules had filed library names as game code (LoadBank -> save,
+  DrawItem -> econ, `~basic_string` -> core, `FUN_..d3d..` -> render, hkai* -> ai). Labels then
+  flooded from them into Wwise and the CRT. These rows no longer count as evidence, and they are
+  re-sorted.
+- Template code. STL, boost and Ogre containers instantiated for Kenshi types sit among game code and
+  are called only by it. Clusters of identical bodies (call, jump and RIP displacements masked)
+  identify them.
+- Missing edges. Ghidra did not define most incremental-link thunks, so calls through them were
+  missing. The 5-byte `jmp` thunks are recovered from the bytes (+17k call edges), and EH funclets
+  are folded into their parent (84k funclets).
+
+Direction matters. Code that calls a game function is game code. Code whose every caller is a
+library is library code. Subsystems come from a weighted vote of sorted neighbours and the
+translation-unit address window. A weak vote leaves the row in sub `game` (game code, subsystem
+unknown).
+
+Holdout, 15% of sorted rows hidden (name, ns and sub):
+
+| holdout | kind agreement | precision of game | precision of thirdparty | subsystem |
+|---|---|---|---|---|
+| random | game 84%, thirdparty 86%; the rest stays unk | 97% | 98% | 94% right where decided |
+| whole 100-row address windows | game 71%, thirdparty 85% | 97% | 99% | 91% |
+
+Run `python tools/classify.py report <out.md>` for the full numbers.

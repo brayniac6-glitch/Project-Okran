@@ -37,7 +37,10 @@ fn main() {
         let by: Vec<String> = c.of_type(ItemType::Faction).filter(|f| f.refs("campaigns").iter().any(|(x, _)| *x == r.string_id)).map(|f| f.name.clone()).collect();
         eprintln!("campaign {} [{key}] listed by {by:?}, characters {}", r.name, r.bools.get("target characters").copied().unwrap_or(false));
         packages.entry(key).or_default().push(r.name.clone());
-        for s in refs(&c, r, "pt2 AI leader", 0).iter().chain(&v) {
+        // CAMPAIGN_KEYS="pt1 AI leader,pt1 AI others": those lists instead
+        let keys = std::env::var("CAMPAIGN_KEYS").unwrap_or_else(|_| "pt2 AI leader".into());
+        let listed: Vec<String> = keys.split(',').flat_map(|k| refs(&c, r, k, 0)).collect();
+        for s in listed.iter().chain(&v) {
             if let Some(p) = c.get(s) {
                 let tasks: Vec<String> = p.refs("Leader AI Goals").iter().chain(p.refs("Squad AI Goals")).filter_map(|(t, _)| c.get(t)).map(|t| format!("{} ({})", t.name, t.ints.get("enum").copied().unwrap_or(-1))).collect();
                 eprintln!("package {}: {:?}", p.name, tasks);

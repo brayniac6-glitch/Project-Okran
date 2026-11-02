@@ -175,10 +175,7 @@ fn holder_faction(sim: &kenshi_game::sim::Sim, holder: usize) -> Option<String> 
 fn stolen(l: &mut Lines, game: &Game, item: &Item, holder: Option<usize>) {
     let sim = &game.sim;
     let Some(owner) = item.owner.as_ref() else { return };
-    let held = holder.and_then(|h| holder_faction(sim, h));
-    if let Some(f) = held.as_deref()
-        && (f == owner.as_str() || sim.fundamental_type(f) == 8 || sim.faction_not_real(f))
-    {
+    if !is_stolen(sim, item, holder) {
         return;
     }
     match sim.data.get(owner) {
@@ -190,9 +187,18 @@ fn stolen(l: &mut Lines, game: &Game, item: &Item, holder: Option<usize>) {
     }
 }
 
+/// F044581's answer for `item` held by `holder` (`stolen`'s test): owners that are not the
+/// holder's faction, that faction neither of "fundamental type" 8 nor "not real".
+pub fn is_stolen(sim: &kenshi_game::sim::Sim, item: &Item, holder: Option<usize>) -> bool {
+    let Some(owner) = item.owner.as_ref() else { return false };
+    let held = holder.and_then(|h| holder_faction(sim, h));
+    !held.as_deref().is_some_and(|f| f == owner.as_str() || sim.fundamental_type(f) == 8 || sim.faction_not_real(f))
+}
+
 /// The tooltip of `item`; `price`: what it costs here (a trade), else none; `holder`: whose
 /// inventory it is in (`kenshi_game::sim::Sim::inv`'s owner numbers).
-pub fn tip(game: &Game, item: &Item, price: Option<i32>, holder: Option<usize>) -> String {
+/// `worn`: the item is in an equipment slot (Item +0x129).
+pub fn tip(game: &Game, item: &Item, price: Option<i32>, holder: Option<usize>, worn: bool) -> String {
     let data = &game.sim.data;
     let mut l = Lines(vec![format!("{}\t\tt", item.shown_name(data))]);
     let rec = data.get(&item.record);
@@ -208,6 +214,13 @@ pub fn tip(game: &Game, item: &Item, price: Option<i32>, holder: Option<usize>) 
             crossbow(&mut l, game, item, r, holder);
             value(&mut l, game, item, price);
             l.description(r, DARK);
+        }
+        // LockedArmour ("is locked"): its slot 79 is F044596 (F044593's lines, then its
+        // lock's), its slot 80 nothing (F047267)
+        (Some(ItemType::Armour), Some(r)) if r.bools.get("is locked").copied().unwrap_or(false) => {
+            armour(&mut l, game, item, r, holder);
+            value(&mut l, game, item, price);
+            locked_armour(&mut l, r, worn);
         }
         (Some(ItemType::Armour), Some(r)) => {
             armour(&mut l, game, item, r, holder);
@@ -261,6 +274,17 @@ pub fn tip(game: &Game, item: &Item, price: Option<i32>, holder: Option<usize>) 
                     let q = item.medkit.map_or(num(r, "quality"), |k| k.quality);
                     if q != 1.0 {
                         l.stat("Quality", format!("{}/100", q as i32), "c");
+                    }
+                }
+                // F044625 (a map item's slot 79: F044622's lines, then): "[Location already
+                // known]" in #59231a, or "[Right-click to learn new map locations]" in #afa68b
+                // and its towns (kenshi_game::map_items)
+                if item.kind == Some(ItemType::MapItem) {
+                    let tip = game.sim.map_item_tip(&item.record);
+                    if let Some((first, rest)) = tip.split_first() {
+                        let known = first.contains(kenshi_game::map_items::TIP_KNOWN);
+                        l.line(first, "", if known { "#59231a" } else { "#afa68b" });
+                        l.0.extend(rest.iter().cloned());
                     }
                 }
                 l.description(r, DARK);
@@ -526,6 +550,42 @@ fn armour(l: &mut Lines, game: &Game, item: &Item, r: &GameData, holder: Option<
             l.stat(name, format!("{}%", (amount * 100.0) as i32), "#a8b774");
         }
     }
+}
+
+/// @fn F044596
+///
+/// A locked armour piece's lock lines (the lock: F029357 from "lock level", 0 .. 100, and
+/// "hardness", made locked): "State:" (#afa68b) "Broken" (#a8b774, F029312), "Locked:" in
+/// #59231a with "lvl {level}" in #afa68b (locked with a level over 0), else "Unlocked"
+/// (#a8b774); unless broken "Strength:" "lvl {hardness}"; then the record's description in
+/// #140806, ". " and what the state means: broken "This item is broken and can be freely removed
+/// at any time.", locked (#59231a) "This item is locked in place and cannot be removed. ..." when
+/// worn (Item +0x129), else "Warning: Once this item is locked in place it cannot be removed!",
+/// unlocked "This item is unlocked and can be freely removed at any time." (#a8b774).
+/// (stand-in) The rewrite keeps no lock of an item's own: every "is locked" piece is whole and
+/// locked (its shackles go once picked or broken, `Sim::remove_shackles`).
+fn locked_armour(l: &mut Lines, r: &GameData, worn: bool) {
+    let level = (num(r, "lock level") as i32).clamp(0, 100);
+    let strength = num(r, "hardness") as i32;
+    let (broken, locked) = (false, true);
+    let (state, about) = if broken {
+        ("#a8b774Broken".to_string(), "#a8b774This item is broken and can be freely removed at any time.")
+    } else if locked && 0 < level {
+        let about = if worn {
+            "#59231aThis item is locked in place and cannot be removed. You can try to pick the lock, find a saw, or use brute strength."
+        } else {
+            "#59231aWarning: Once this item is locked in place it cannot be removed!"
+        };
+        (format!("#59231aLocked: #afa68blvl {level}"), about)
+    } else {
+        ("#a8b774Unlocked".to_string(), "#a8b774This item is unlocked and can be freely removed at any time.")
+    };
+    l.line("State:", state, "c");
+    if !broken {
+        l.line("Strength:", format!("lvl {strength}"), "c");
+    }
+    let d = r.strings.get("description").cloned().unwrap_or_default();
+    l.line(&format!("{d}. {about}"), "", DARK);
 }
 
 /// F044595: an armour piece's coverage ("[Coverage]" and "-{part} {n}%", else "[No Armour

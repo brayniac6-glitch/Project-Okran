@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-fn on() -> bool {
+/// KENSHI_PROFILE is set.
+pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("KENSHI_PROFILE").is_ok())
 }

@@ -6,9 +6,9 @@
 //! keeps. Confirm trades the ticked ones (kenshi_game::slavery for the prices). The prisoner
 //! bail window (CHOOSE_PRISONER_BAIL, CharacterTrading_PrisonerBailout) is the same, listing
 //! the player's people the speaker's faction holds (kenshi_game::dialogue for the bail).
-//! (stand-in) The portraits are left empty; the stats shown are a selection (F041440 lists
-//! strength, dexterity, toughness, melee attack and defence, labouring, farming, cooking,
-//! engineering, medic).
+//! Each box's Portrait shows the character's portrait (F043073: the portrait renderer's, as the
+//! squad bar's). (stand-in) The stats shown are a selection (F041440 lists strength, dexterity,
+//! toughness, melee attack and defence, labouring, farming, cooking, engineering, medic).
 
 use super::Game;
 use bevy::prelude::*;
@@ -38,6 +38,8 @@ struct Open {
     boxes: Vec<Built>,
     /// Each box's tick box, person and price.
     rows: Vec<(Entity, usize, i32, bool)>,
+    /// Each box's Portrait image box and person.
+    faces: Vec<(Entity, usize)>,
     mode: Mode,
     trader: usize,
     /// The boxes' height with their gap, and the first box shown (the mouse wheel scrolls).
@@ -103,6 +105,7 @@ fn open(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, game: &Game
     let (bw, bh) = (area[0] * 0.98, area[1] * 0.3);
     let mut boxes = Vec::new();
     let mut rows = Vec::new();
+    let mut faces = Vec::new();
     for (k, &id) in people.iter().enumerate() {
         let mut d = box_defs.clone();
         if let Some(root) = d.first_mut() {
@@ -117,6 +120,9 @@ fn open(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, game: &Game
         };
         if let Some(e) = b.get("NameTextBox") {
             commands.queue(SetCaption(e, game.sim.display_name(id)));
+        }
+        if let Some(e) = b.get("Portrait") {
+            faces.push((e, id));
         }
         if let Some(e) = b.get("PriceTextBox") {
             commands.queue(SetCaption(e, format!("c.{price}")));
@@ -160,7 +166,7 @@ fn open(commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, game: &Game
             }
         });
     }
-    let o = Open { ui, boxes, rows, mode, trader, row: bh + 4.0, first: 0 };
+    let o = Open { ui, boxes, rows, faces, mode, trader, row: bh + 4.0, first: 0 };
     totals(commands, game, &o);
     o
 }
@@ -201,8 +207,9 @@ pub fn update(
     windows: Query<&Window>,
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     mut nodes: Query<&mut Node>,
+    (mut portraits, mut images): (ResMut<super::portraits::Portraits>, Query<&mut ImageNode>),
 ) {
-    let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+    let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
     if let Some((mode, trader)) = trade.pending.take() {
         if let Some(o) = trade.open.take() {
             close(&mut commands, o);
@@ -211,8 +218,30 @@ pub fn update(
     }
     let Some(mut o) = trade.open.take() else {
         clicks.clear();
+        if !portraits.listed.is_empty() {
+            portraits.listed.clear();
+        }
         return;
     };
+    // the boxes' portraits (F043073), drawn as the squad bar's
+    let listed: Vec<usize> = o.faces.iter().map(|f| f.1).collect();
+    if portraits.listed != listed {
+        portraits.listed = listed;
+    }
+    for &(e, id) in &o.faces {
+        let Some((_, image)) = portraits.by.get(&id) else { continue };
+        match images.get_mut(e) {
+            Ok(mut i) => {
+                if i.image != *image {
+                    i.image = image.clone();
+                }
+            }
+            Err(_) => {
+                let x = super::portraits::EXPOSURE;
+                commands.entity(e).insert(ImageNode { image: image.clone(), color: Color::linear_rgb(x, x, x), ..default() });
+            }
+        }
+    }
     let mut done = keys.just_pressed(KeyCode::Escape);
     let turn: f32 = wheel.read().map(|w| w.y).sum();
     if turn != 0.0 {
@@ -277,7 +306,8 @@ pub fn update(
 }
 
 /// (testing) KENSHI_SLAVE_TRADE=<frame>,<buy|sell|animals>: at that frame the window opens with
-/// the first person whose faction keeps slaves here (animals: who offers animals); with
+/// the first person whose faction keeps slaves here (animals: who offers animals; selling: anyone
+/// with the player's people near); with
 /// animals, two seconds later the first animal is bought (its price given first).
 pub fn test_hook(mut trade: ResMut<SlaveTrade>, mut game: ResMut<Game>, mut frames: Local<u32>, mut buy: Local<Option<(u32, usize)>>) {
     *frames += 1;
@@ -307,7 +337,12 @@ pub fn test_hook(mut trade: ResMut<SlaveTrade>, mut game: ResMut<Game>, mut fram
         .folk
         .iter()
         .filter(|p| !p.player && p.slave.is_none() && p.race.is_none())
-        .find(|p| if mode == Mode::Animals(0) { !game.sim.animals_for_sale(p.id).is_empty() } else { !game.sim.slaves_for_sale(p.id).is_empty() })
+        .find(|p| match mode {
+            Mode::Animals(_) => !game.sim.animals_for_sale(p.id).is_empty(),
+            // (selling: anyone with the player's people near)
+            Mode::Sell => !game.sim.sellable(p.id).is_empty(),
+            _ => !game.sim.slaves_for_sale(p.id).is_empty(),
+        })
         .map(|p| p.id);
     eprintln!("slave trade test: trader {trader:?}");
     if let Some(t) = trader {

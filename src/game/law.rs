@@ -149,6 +149,44 @@ pub struct Crime {
     pub victim: Option<usize>,
 }
 
+/// @fn F036768
+/// @fn F036777
+/// @fn F036781
+/// @fn F046508
+/// @fn F046600
+///
+/// GroupSense, a player's squad's shared sightings (the platoon's +0x68): two maps of the
+/// characters its members lately saw (+0x08) and heard (+0x30), each with a count set to 2
+/// on each sighting (vtable 0x10 / 0x18, F036782 / F036783 through F036781), and the members
+/// whose sensors updated (+0x58). Each member's sensor update (F046548 -> vtable 0x20,
+/// F046508) first, when the members updated already number the platoon's members (+0x80 ->
+/// +0x58), takes 1 off every count and drops those at 0, then adds the member (the set is
+/// never emptied: once every member has updated, each update counts down); then (F046600)
+/// adds those seen to the sensor's candidates. The sight test (F046539) asks the seen map
+/// (vtable 0, F036777): one in it is seen within twice the vision range.
+/// (The heard map's ask, vtable 8 F036778, has no caller in the sensor.)
+#[derive(Debug, Clone, Default)]
+pub struct GroupSense {
+    pub seen: std::collections::BTreeMap<usize, i32>,
+    pub heard: std::collections::BTreeMap<usize, i32>,
+    pub updated: std::collections::BTreeSet<usize>,
+}
+
+impl GroupSense {
+    /// F046508: member `me` of a platoon of `members` updates its sensor.
+    pub fn member_update(&mut self, me: usize, members: usize) {
+        if self.updated.len() == members {
+            for m in [&mut self.seen, &mut self.heard] {
+                m.retain(|_, c| {
+                    *c -= 1;
+                    0 < *c
+                });
+            }
+        }
+        self.updated.insert(me);
+    }
+}
+
 /// What the law reads of each step: the melee hits that landed in it (indices into the
 /// arena's hit list; crate::sim marks them round the arena's step).
 #[derive(Debug, Clone, Default)]
@@ -186,6 +224,35 @@ pub struct LawState {
     /// Those being kidnapped (the state object's +0xe9, "kidn": set by Task_Kidnapping F031325,
     /// cleared by F046493; `kidnapped_tick`).
     pub kidnapped: std::collections::HashSet<usize>,
+    /// The aggressors: those whose unprovoked attack goes on (the state object's +0x114, set by
+    /// Unprovoked_Mixin F030781 / F030782, cleared by F030787 -> F039162 as the task ends;
+    /// `aggressors_tick`).
+    pub aggressor: std::collections::BTreeSet<usize>,
+    /// The released (the state object's +0xea): set as a prisoner is let go (Task_ReleasePrisoner
+    /// F031336), bailed out (F041464) or bought (F041463); cleared as it commits a crime
+    /// (F046496, F046519's) or is out of town (F038706). Read by `takes_for_enemy` (F044572).
+    pub freed: std::collections::BTreeSet<usize>,
+    /// Each one's floor (Character +0xa4, RootObject vtable 0x60 / 0x128), the collision
+    /// group of the ground it stands on (CharMovement +0x334) and whether the building it is in
+    /// is "cavernous" (Building +0xc2), by person (`Sim::floors_tick`).
+    pub floors: Vec<i32>,
+    pub grounds: Vec<i32>,
+    pub caverns: Vec<bool>,
+    /// Sleepers almost woken by a sneaking one of the player's on the sensor's roll (sleeper,
+    /// sneaker): EV_ALMOST_WOKE_UP raised next law tick (F046538 -> F040922).
+    pub woke: Vec<(usize, usize)>,
+    /// The player's squads' shared sightings (the platoon's +0x68 GroupSense, F036768: made by
+    /// the platoon F036681 only for a faction with +0x250 set, the player's), by platoon.
+    pub group_sense: std::collections::BTreeMap<usize, GroupSense>,
+    /// Who mans a turret (Character +0x258 set, `Noise::aim`), each law tick.
+    pub manning: Vec<bool>,
+}
+
+impl LawState {
+    /// Person `id`'s floor (Character vtable 0x60: +0xa4), 0 before `Sim::floors_tick`.
+    pub fn floor(&self, id: usize) -> i32 {
+        self.floors.get(id).copied().unwrap_or(0)
+    }
 }
 
 /// A new slave being processed by `taker` for `faction` (Task_ProcessNewSlave), seconds left.
@@ -239,7 +306,9 @@ pub struct Arrest {
 /// (F047035, 0 .. 1), the building it is in, the weather on it (its noise's +0x198 type and
 /// +0x1a0 strength, set by F039251: WeatherAffecting and strength), whether it is the
 /// player's (F046535), whether the sight test casts a line to it (`marked`, F046539's list)
-/// and whether it is held in a cage (Character +0x2f8).
+/// and whether it is held in a cage (Character +0x2f8); whether its squad is in a town (the
+/// squad AI's town, F044452 -> F028552: +0x138), its floor (Character vtable 0x60, +0xa4,
+/// `LawState::floor`) and whether the building it is in is "cavernous" (Building +0xc2, F037841).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Noise {
     pub sneaking: bool,
@@ -252,6 +321,104 @@ pub struct Noise {
     pub player: bool,
     pub marked: bool,
     pub caged: bool,
+    pub in_town: bool,
+    pub floor: i32,
+    pub cavernous: bool,
+    /// Asleep (the state object's +0xb4 1: Task_UseBed F031221 / F031339 set it as one lies
+    /// down, F031222 clears it; in the sim, lying in a bed, `Person::bed`; Task_SleepOnFloor
+    /// F031231 sets it for task 175, `Person::floor_sleep`).
+    pub asleep: bool,
+    /// The state object's +0xb4 not 0: asleep, or hiding (Task_SleepOnFloor's 2, task 261).
+    pub lying: bool,
+    /// Manning a turret (Character +0x258, the building it uses, set: +0x260 not NULL_ITEM):
+    /// the direction it faces (CharMovement +0xd0, `Person::facing`), for the line of sight.
+    pub aim: Option<[f32; 3]>,
+}
+
+/// @fn F050489
+///
+/// The floor of a PhysX collision group (the ground a character stands on, CharMovement
+/// +0x334): the floors' groups 10 - 12 floors 1 - 3, the stairs' 16 - 18, the furniture's
+/// 20 - 22, the passable parts' 24 - 26 and 29 - 31 1 - 3, an unwalkable roof (27) 4; any
+/// other (9, 15, 19, 23, 28, the ground 2, map features 14) 0.
+pub fn group_floor(group: i32) -> i32 {
+    const FLOORS: [i32; 22] = [1, 2, 3, 0, 0, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3];
+    if (10..=31).contains(&group) { FLOORS[(group - 10) as usize] } else { 0 }
+}
+
+/// CharMovement +0x334 as made (F040662): the ground's group 2 (floor 0).
+pub const GROUND_GROUP: i32 = 2;
+/// F040642's ray: from 20 units over the feet, straight down, against (one outdoors, its
+/// building handle NULL_ITEM) the ground, the floors, map features and stairs (groups 2, 9 - 12,
+/// 14 - 18: 0x7de04), else (in a building) the floors, stairs and furniture (9 - 12, 15 - 22:
+/// 0x7f9e00).
+const GROUND_RAY_UP: f32 = 20.0;
+const GROUND_OUTDOORS: u32 = 0x7_de04;
+const GROUND_INSIDE: u32 = 0x7f_9e00;
+/// (assumption) The ray's reach (units): F040642 takes a hit at any distance under 1e8; the
+/// query object's own length (made in CharMovement::init F040657) is not read.
+const GROUND_RAY_LEN: f32 = 100_000.0;
+
+/// @fn F040642
+///
+/// The collision group of the ground a character at `at` (world units) stands on: the group of
+/// `ground_ray`'s hit. None when the ray meets nothing (+0x334 kept).
+/// (stand-in) The ray is cast at once (Kenshi's query object +0x328 is read a frame later). A
+/// building's flags that give one in it the outdoor groups (bVar3: Building +0x1a1, vtable
+/// 0x330; its interior +0x1f0 with +0x2c set) are not read: one in a building takes the
+/// building's groups.
+/// With no hit F040642 casts a second ray (from 3000 units over the feet, 0x1416ce4b0, groups
+/// 0x10088200 and 0x10000000 << n for the floors below its own, vtable 0x60) and falls back on
+/// the ground's height (F021800): both set only the body's height (+0xc8), never the group,
+/// so the group is kept, as here.
+/// (not ported) That second ray's and fallback's height: `Sim::stand_body` keeps the body's
+/// height when the first ray meets nothing (ft6: left for the body-height work).
+pub fn ground_group(obstacles: &Obstacles, at: [f32; 3], inside: bool, terrain: Option<f32>, on_screen: bool) -> Option<i32> {
+    ground_ray(obstacles, at, inside, terrain, on_screen).map(|(_, g)| g)
+}
+
+/// @fn F040642
+///
+/// CharMovement's ground ray: from `GROUND_RAY_UP` over `at` (world units; Kenshi starts it at
+/// the navmesh mover's place, AICharacter +0x20 by F024342), straight down, against the groups
+/// for one outdoors or in a building (`inside`). The hit's height becomes the body's
+/// (CharMovement +0xc8) and its group the ground's (+0x334). Outdoors the ground itself (group
+/// 2, its height `terrain`, F050534) is in the ray's groups: met first when it lies between the
+/// start and the solid hit; and for one on screen (Character +0x1a9, `Person::on_screen`,
+/// F039194) a solid hit under the ground's height there gives way to the ground (F040642
+/// after its first ray: group 2 at the ground's height, its handle none). None when the ray
+/// meets nothing (Kenshi keeps the group).
+pub fn ground_ray(obstacles: &Obstacles, at: [f32; 3], inside: bool, terrain: Option<f32>, on_screen: bool) -> Option<(f32, i32)> {
+    let from = [at[0], at[1] + GROUND_RAY_UP, at[2]];
+    let groups = if inside { GROUND_INSIDE } else { GROUND_OUTDOORS };
+    let hit = kenshi_combat::arena::wall_hit_group(obstacles, from, [0.0, -1.0, 0.0], GROUND_RAY_LEN, groups);
+    let terrain = terrain.filter(|_| !inside);
+    let ground = terrain.map(|h| from[1] - h).filter(|&t| t > 0.0 && t < GROUND_RAY_LEN);
+    match (hit, ground) {
+        (Some((t, _)), Some(tg)) if tg < t => Some((from[1] - tg, GROUND_GROUP)),
+        (Some((t, g)), _) => {
+            let y = from[1] - t;
+            match terrain {
+                Some(h) if on_screen && h > y => Some((h, GROUND_GROUP)),
+                _ => Some((y, g as i32)),
+            }
+        }
+        (None, Some(tg)) => Some((from[1] - tg, GROUND_GROUP)),
+        (None, None) => None,
+    }
+}
+
+/// F044084's floor of furniture standing at `at`: a ray straight down from 10 units over it
+/// to the floors' and stairs' groups (9 - 12, 15 - 18: 0x79e00), the floor of the group met
+/// (9 + n or 15 + n: floor n), else 0.
+/// (assumption) Placed furniture takes its floor so (F044084 places furniture in build mode;
+/// a town's furniture is made by F037795 with its BUILDING_PART's "building floor", which the
+/// sim's furniture does not keep): the ray finds the floor that part stands on. The furniture's
+/// "?" flag that starts the ray 10 under (the 17-letter key at 0x14168a0f0) is not read.
+pub fn furniture_floor(obstacles: &Obstacles, at: [f32; 3]) -> i32 {
+    let from = [at[0], at[1] + 10.0, at[2]];
+    kenshi_combat::arena::wall_hit_group(obstacles, from, [0.0, -1.0, 0.0], GROUND_RAY_LEN, 0x7_9e00)
+        .map_or(0, |(_, g)| (0..4).find(|&n| (0x8200u32 << n) >> (g & 31) & 1 != 0).unwrap_or(0))
 }
 
 /// WeatherAffecting WA_RAIN (crate::hazards has 1 .. 4).
@@ -298,13 +465,22 @@ impl Noise {
     }
 }
 
-/// What the sensor reads of person `p` (its fighter `f`) under weather `weather`
-/// (`LawState::weather`).
-/// (assumption) Chained (Character +0x320): a slave; down (F039148's state not 0): knocked
-/// out; disguised (state +0x100 above 0): wearing a disguise. (not ported) Character +0x1a9.
-pub fn noise(p: &crate::sim::Person, f: &kenshi_combat::arena::Fighter, weather: (i32, f32)) -> Noise {
+/// What the sensor reads of person `p` (its fighter `f`): the weather on it, its floor and its
+/// building's "cavernous" as `law` keeps them (`LawState::weather`, `floors`, `caverns`:
+/// `Sim::floors_tick`). `marked` is F046539's list: a slave of any state (F039148 not 0; chained, Character +0x320,
+/// is a slave too), disguised (state +0x100 above 0: wearing a disguise), sneaking (F040664),
+/// an escaped prisoner (state +0xe8), or on screen (Character +0x1a9, `Person::on_screen`,
+/// F039194).
+pub fn noise(p: &crate::sim::Person, f: &kenshi_combat::arena::Fighter, law: &LawState) -> Noise {
     let sneaks = p.sneaking && !f.active;
+    let weather = law.weather.get(p.id).copied().unwrap_or_default();
     Noise {
+        in_town: p.town.is_some(),
+        floor: law.floor(p.id),
+        cavernous: law.caverns.get(p.id).copied().unwrap_or(false),
+        asleep: p.bed.is_some() || p.floor_sleep == 1,
+        lying: p.bed.is_some() || p.floor_sleep != 0,
+        aim: law.manning.get(p.id).copied().unwrap_or(false).then_some(p.facing),
         sneaking: p.sneaking,
         fighting: f.active,
         speed: p.speed,
@@ -313,16 +489,38 @@ pub fn noise(p: &crate::sim::Person, f: &kenshi_combat::arena::Fighter, weather:
         inside: p.inside,
         weather,
         player: p.player,
-        marked: p.down || sneaks || p.disguised.is_some() || p.escaped.is_some() || p.slave.as_ref().is_some_and(|s| s.state == crate::slavery::IS_SLAVE),
+        marked: p.slave.as_ref().is_some_and(|s| s.state != 0) || sneaks || p.disguised.is_some() || p.escaped.is_some() || p.on_screen,
         caged: p.prison.as_ref().is_some_and(|c| !c.out),
     }
 }
 
-/// F047035 (with its buffs): the stealth level x 0.75 carrying someone (Character +0x348),
-/// x 0.01, within 0 .. 1 (x 2 crawling: none crawl here).
-/// (not ported) Its load, medical +0xb4, CharStats +0x3c and activity-0x10 fitness factors.
+/// @fn F047035
+///
+/// CharStats::stealthLevel with its buffs: the stealth level (+0xa4) x 0.75 carrying someone
+/// (Character +0x348), x 2 crawling (Character vtable 0x368 non-zero: prone, `Fighter::prone`;
+/// none crouch here), x the load factor (+0x190), x the body's stealth fitness (MedicalSystem
+/// +0xb4, `body_stealth`), x the armour's stealth mult (+0x3c, F047028's sixth: F047071's
+/// stealth product), x the limbs' factor of activity 0x10 (F040423), x 0.01, within 0 .. 1.
 pub fn stealth_level(p: &crate::sim::Person, f: &kenshi_combat::arena::Fighter) -> f32 {
-    (f.level(StatsEnumerated::StatStealth) * if p.carrying.is_some() { 0.75 } else { 1.0 } * 0.01).clamp(0.0, 1.0)
+    let mut s = f.level(StatsEnumerated::StatStealth);
+    if p.carrying.is_some() {
+        s *= 0.75;
+    }
+    if f.prone() {
+        s *= 2.0;
+    }
+    s *= f.load * body_stealth(f) * f.gear.stealth * f.medical.limbs_factor(0x10, f.body.animal, f.ko_point());
+    (s * 0.01).clamp(0.0, 1.0)
+}
+
+/// @fn F040426
+///
+/// MedicalSystem +0xb4: the worst health share (+0x60) of the torso parts and legs (kinds 0
+/// and 1; 1 with none), plus the toughness level (CharStats +0x90 x the maturity +0x34) x
+/// 0.01, within 0 .. 1.
+pub fn body_stealth(f: &kenshi_combat::arena::Fighter) -> f32 {
+    let worst = f.medical.parts.iter().filter(|q| q.kind == 0 || q.kind == 1).fold(1.0f32, |m, q| if q.health_frac < m { q.health_frac } else { m });
+    (worst + f.level(StatsEnumerated::StatToughness) * f.body.maturity * 0.01).clamp(0.0, 1.0)
 }
 
 /// @fn F046538
@@ -334,29 +532,47 @@ pub fn stealth_level(p: &crate::sim::Person, f: &kenshi_combat::arena::Fighter) 
 /// radius (F046476) is halved for an awake observer, and in another building halved again,
 /// and again when that building (the target's, else the observer's) is shut. The chance is
 /// (1 - d2 / radius^2) x k, k = 0.05 x (1 - its stealth level) while it sneaks, else 0.75;
-/// doubled for one noticed on the last roll; one fighting in the same building is heard at
-/// once. The roll is fresh every 2 s for each pair (the sensor's per-target timer: game hours
+/// doubled for one `noticed` (the knowledge entry's +0x3c above 0: the 5 s F046543 gives,
+/// `Person::notice`); one fighting in the same building is heard at once. The roll is fresh every 2 s for each pair (the sensor's per-target timer: game hours
 /// x 3600 / 33 x 0.5).
-/// (assumption) "Noticed" (the sensor record's +0x3c above 0): heard on the last roll.
-/// (not ported) The floors (Character vtable +0x60: another floor only while fighting, at most
-/// one apart, not in a building with +0xc2 set): one floor here. A sleeping observer (the
-/// whole radius, k 0.1, "almost woke up", EV 47, for a sneaker heard): sleepers hear nothing
-/// here. The stealth name tag's report (F00578b).
-pub fn hear_roll(seer: usize, seen: usize, t: f32, o: &Noise, d2: f32, n: &Noise, open: impl Fn(usize) -> bool) -> bool {
+/// One on another floor (Character vtable 0x60) is heard only while fighting, at most one floor
+/// apart, and not when the observer's building is "cavernous" (+0xc2); fighting in the same
+/// building it is heard at once only on the same floor.
+/// An observer whose state object's +0xb4 is not 0 (asleep, or hiding: `Noise::lying`) has
+/// the whole radius; a sleeping one (+0xb4 1, `Noise::asleep`: in a bed, or sleeping on the
+/// ground, Task_SleepOnFloor F031231 for task 175) hears what it hears on the roll is on a coin flip (F050501: rand() / RAND_MAX above 0.5) not heard
+/// after all, and then, when it is one of the player's (F044443) sneaking (F039177), the
+/// sleeper raises EV_ALMOST_WOKE_UP (47) at it (F040922: Dialogue::triggerEvent).
+/// (stand-in) The coin is the pair's roll hash (salted), not the C runtime's rand().
+/// The stealth name tag's report (F047470 with the friend test, vtable 0x3e8, and the
+/// building's F03f954 +0x290 / the squad AI's +0xe8 test): the name tag's eye is
+/// `Sim::stealth_eye`.
+pub fn hear_roll(seer: usize, seen: usize, t: f32, o: &Noise, d2: f32, n: &Noise, noticed: bool, open: impl Fn(usize) -> bool) -> bool {
+    hear(seer, seen, t, o, d2, n, noticed, open).0
+}
+
+/// `hear_roll`, and whether the sleeper almost woke (EV_ALMOST_WOKE_UP to raise at `seen`).
+pub fn hear(seer: usize, seen: usize, t: f32, o: &Noise, d2: f32, n: &Noise, noticed: bool, open: impl Fn(usize) -> bool) -> (bool, bool) {
     if seer == seen {
-        return false;
+        return (false, false);
     }
     if o.player && n.player {
-        return d2 < 1_000_000.0;
+        return (d2 < 1_000_000.0, false);
     }
     if !n.sneaking && !n.fighting {
-        return false;
+        return (false, false);
     }
     let apart = o.inside != n.inside;
     if apart && (!n.fighting || (o.inside.is_some() && n.inside.is_some())) {
-        return false;
+        return (false, false);
     }
-    let mut r = n.radius() * 0.5;
+    if n.floor != o.floor && (!n.fighting || 1 < (n.floor - o.floor).abs() || (o.inside.is_some() && o.cavernous)) {
+        return (false, false);
+    }
+    let mut r = n.radius();
+    if !o.lying {
+        r *= 0.5;
+    }
     if apart {
         r *= 0.5;
         if let Some(b) = n.inside.or(o.inside)
@@ -367,12 +583,12 @@ pub fn hear_roll(seer: usize, seen: usize, t: f32, o: &Noise, d2: f32, n: &Noise
     }
     let k = if n.sneaks() { 0.05 * (1.0 - n.stealth) } else { 0.75 };
     let near = (d2 - r * r) / (0.0 - r * r);
-    let chance = near * k;
+    let chance = near * k * if noticed { 2.0 } else { 1.0 };
     if !(chance > 0.0) {
-        return false;
+        return (false, false);
     }
-    if n.fighting && !apart {
-        return true;
+    if n.fighting && !apart && n.floor == o.floor {
+        return (true, false);
     }
     let window = (t / 2.0).max(0.0) as u64;
     let roll = |w: u64| {
@@ -383,12 +599,15 @@ pub fn hear_roll(seer: usize, seen: usize, t: f32, o: &Noise, d2: f32, n: &Noise
         z ^= z >> 31;
         (z >> 40) as f32 / (1u64 << 24) as f32
     };
-    let mut chance = chance;
-    if window > 0 && roll(window - 1) < chance {
-        chance *= 2.0;
+    let heard = roll(window) < chance;
+    if heard && o.asleep && roll(window ^ 0x5EED_0000_0000) > 0.5 {
+        return (false, n.player && n.sneaks());
     }
-    roll(window) < chance
+    (heard, false)
 }
+
+/// EV_ALMOST_WOKE_UP: a sleeper almost woken by a sneaking one of the player's (F046538).
+pub const EV_ALMOST_WOKE_UP: i32 = 47;
 
 /// The eye's height over a character's position (F046499's offset, units); the line ends at
 /// half of it on the target, and a hit within the last 2 units of the two's distance does not
@@ -397,20 +616,35 @@ const EYE_HEIGHT: f32 = 18.0;
 const SIGHT_SLACK: f32 = 2.0;
 /// (assumption) A hit this near a caged target (units, across) is its cage.
 const CAGE_REACH: f32 = 25.0;
+/// F046499: one manning a turret sees none nearer, and looks from this far along its facing.
+const TURRET_BLIND: f32 = 40.0;
 
 /// @fn F046499
 ///
 /// The line of sight from a character at `from` to one at `at` (positions, world units): a ray
 /// from the eye (18 units up) toward the target's middle (9 units up) against the buildings'
-/// solids (the physics query's groups: 0x87f9e04 for an observer in a building, its +0x1d8 one,
-/// else 0x87fde44, which takes the map features and foliage, 6 and 14, too); blocked by a hit
-/// nearer than the two's distance less 2, unless what it hits is the cage the target is held
-/// in (Character +0x2f8 / +0x300). Clear with no solids loaded (headless).
+/// solids (the physics query's groups: 0x87f9e04 for an observer outdoors, its +0x1d8 building
+/// handle NULL_ITEM (0xb), else 0x87fde44, which takes the map features and foliage, 6 and 14,
+/// too); blocked by a hit nearer than the two's distance less 2, unless what it hits is the cage
+/// the target is held in (Character +0x2f8 / +0x300). Clear with no solids loaded (headless).
 /// (assumption) The cage: a hit within 25 units across of a caged target.
-/// (not ported) An observer with its Character +0x258 handle set (+0x260 not NULL_ITEM): none
-/// within 40 units seen, the eye along its CharMovement +0xd0 x 40.
-pub fn sight_line(obstacles: &Obstacles, from: [f32; 3], at: [f32; 3], caged: bool, inside: bool) -> bool {
-    let eye = [from[0], from[1] + EYE_HEIGHT, from[2]];
+/// An observer with its Character +0x258 handle set (+0x260 not NULL_ITEM: the building it
+/// uses, which Task_UseTurret F031217 resolves as the turret it mans; `aim`) sees none within 40
+/// units, and its eye is 40 units along its CharMovement +0xd0 (the facing).
+/// (assumption) +0x258 is set only for a manned turret: its writer is not found (a scan of
+/// every `lea r, [r + 0x258]` in the exe finds only other classes' fields and the task's read),
+/// so the sim's turret operators (`Person::operating` on a BF_TURRET) stand for it.
+pub fn sight_line(obstacles: &Obstacles, from: [f32; 3], at: [f32; 3], caged: bool, inside: bool, aim: Option<[f32; 3]>) -> bool {
+    let mut eye = [from[0], from[1] + EYE_HEIGHT, from[2]];
+    if let Some(f) = aim {
+        let d = ((at[0] - from[0]).powi(2) + (at[1] - from[1]).powi(2) + (at[2] - from[2]).powi(2)).sqrt();
+        if d < TURRET_BLIND {
+            return false;
+        }
+        for k in 0..3 {
+            eye[k] += f[k] * TURRET_BLIND;
+        }
+    }
     let to = [at[0], at[1] + EYE_HEIGHT / SIGHT_SLACK, at[2]];
     let d = [to[0] - eye[0], to[1] - eye[1], to[2] - eye[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -419,7 +653,7 @@ pub fn sight_line(obstacles: &Obstacles, from: [f32; 3], at: [f32; 3], caged: bo
         return true;
     }
     let dir = [d[0] / len, d[1] / len, d[2] / len];
-    let groups = if inside { 0x87f_9e04 } else { 0x87f_de44 };
+    let groups = if inside { 0x87f_de44 } else { 0x87f_9e04 };
     let Some(hit) = kenshi_combat::arena::wall_hit(obstacles, eye, dir, reach, groups) else {
         return true;
     };
@@ -427,17 +661,20 @@ pub fn sight_line(obstacles: &Obstacles, from: [f32; 3], at: [f32; 3], caged: bo
 }
 
 /// F046539's last test: whether the sight test casts the line of sight (F046499) from `o` to
-/// `n`: never between two of the player's; else for a target of the player's, an observer of
-/// the player's (F046535), or a `marked` target. The others are seen without it.
-/// (not ported) Its exception before (F044452 / F028552 of each, unidentified).
+/// `n`: never between two of the player's; nor when `o`'s squad is in no town and `n`'s is in
+/// one (F044452: Character +0x658 -> +0x78 -> +0xf8, the squad's AI; F028552: its +0x138,
+/// the town it is in, as WanderingTrader::update F029005 reads it); else for a target of the
+/// player's, an observer of the player's (F046535), or a `marked` target. The others are seen
+/// without it.
+/// (assumption) The squad's town is its member's own (Character +0x88, `Person::town`).
 pub fn sight_cast(o: &Noise, n: &Noise) -> bool {
-    !(o.player && n.player) && (n.player || o.player || n.marked)
+    !(o.player && n.player) && (o.in_town || !n.in_town) && (n.player || o.player || n.marked)
 }
 
 /// Whether the sight test's line from `o` at `from` to `n` at `at` is clear (F046539's tail:
 /// `sight_cast`, then `sight_line`).
 pub fn in_sight(obstacles: &Obstacles, o: &Noise, from: [f32; 3], n: &Noise, at: [f32; 3]) -> bool {
-    !sight_cast(o, n) || sight_line(obstacles, from, at, n.caged, o.inside.is_some())
+    !sight_cast(o, n) || sight_line(obstacles, from, at, n.caged, o.inside.is_some(), o.aim)
 }
 
 /// F037712 over `doors`: whether building `b` is open (no doors, or one broken, open or
@@ -512,8 +749,8 @@ impl Sim {
     /// "not real" or of "fundamental type" 8. An assault while another crime goes on keeps that
     /// crime (its time lifted to 20 s). Another crime than the last is not caught yet (+0xa4);
     /// the crime lasts at least 3 s (+0x90). Whether it was committed.
-    /// (not ported) An assault on a character F044534 picks (its NPC class diplomat, the
-    /// faction's +0x88 object asked) becomes crime 9.
+    /// An assault on a character F044534 picks (`vip`) is an assault on a VIP (crime 9),
+    /// whatever crime goes on.
     pub fn commit_crime_on(&mut self, id: usize, kind: CrimeEnum, faction: Option<&str>, victim: Option<usize>) -> bool {
         if id >= self.folk.len() || self.guards_town(id) || self.folk[id].prison.as_ref().is_some_and(|pr| !pr.out) {
             return false;
@@ -529,6 +766,7 @@ impl Sim {
         }
         // (a crime against no faction is kept with an empty one)
         let f = faction.unwrap_or("");
+        let kind = if kind == CrimeEnum::CrimeAssault && victim.is_some_and(|v| self.vip(v)) { CrimeEnum::CrimeAssaultVip } else { kind };
         let p = &mut self.folk[id];
         if kind == CrimeEnum::CrimeAssault
             && let Some(c) = p.crime.as_mut()
@@ -543,14 +781,31 @@ impl Sim {
         true
     }
 
+    /// @fn F044534
+    ///
+    /// Whether `v` counts as a VIP (F046495 asks with its flag set): a diplomat (NPC class 5)
+    /// standing in a biome its faction holds: the faction's +0x88 object's list (+0x88 / +0x90,
+    /// F050777) holds the BIOME_GROUP at its position (F048105: the BiomeManager's cell there,
+    /// +0x28). (assumption) That list is the FACTION record's "biomes".
+    pub fn vip(&self, v: usize) -> bool {
+        if self.npc_class(v) != 5 {
+            return false;
+        }
+        let Some(f) = self.faction_id(v).and_then(|f| self.data.get(&f)) else { return false };
+        let at = self.folk[v].mover.position_units();
+        self.biome_at(at[0], at[2]).is_some_and(|b| f.refs("biomes").iter().any(|r| r.0 == b.string_id))
+    }
+
     /// @fn F046496
     ///
     /// Person `id` commits crime `kind` for `seconds` (assault in a fight 30, stealing caught
     /// 30, fencing 30, kidnapping 10, a uniform imposter 20): not while it is down or an
     /// animal, nor against a faction "not real"; its disguise is blown (250 s) and, committed
-    /// (F046495), the crime lasts `seconds`.
-    /// (not ported) An escape from prison stamps its time (CharacterCrimes +0x98) and the
-    /// state object's +0xea is cleared: nothing here reads them.
+    /// (F046495), the crime lasts `seconds`, and it is no longer released (the state object's
+    /// +0xea, `LawState::freed`).
+    /// (not ported) An escape from prison (crime 12) stamps its time (CharacterCrimes +0x98):
+    /// no reader of it is found (F046479 and F046518 stamp it too; the sentence's end is
+    /// `Prison::until`).
     pub fn commit_crime_for(&mut self, id: usize, kind: CrimeEnum, faction: Option<&str>, victim: Option<usize>, seconds: f32) -> bool {
         if self.folk[id].down || self.folk[id].race.is_some() || faction.is_some_and(|f| self.faction_not_real(f)) {
             return false;
@@ -560,6 +815,7 @@ impl Sim {
         if !self.commit_crime_on(id, kind, faction, victim) {
             return false;
         }
+        self.law_state.freed.remove(&id);
         if let Some(c) = self.folk[id].crime.as_mut() {
             c.left = seconds;
         }
@@ -575,16 +831,33 @@ impl Sim {
     /// the target (F046495).
     /// The player's attack orders call it (crate::sim `order_attack`).
     /// (assumption) Only the player's orders count as unprovoked (the mixin's +8 flag is not
-    /// decompiled for each task). (not ported) The aggressor flag (+0x114) is not kept: no
-    /// target is excused for it.
+    /// decompiled for each task).
     pub fn unprovoked_attack(&mut self, attacker: usize, target: usize) -> bool {
         let Some(af) = self.faction_id(attacker) else { return false };
         let t = &self.folk[target];
-        if 0 < self.bounty_with(target, &af) || self.npc_class(target) == 8 || t.crime.is_some() || self.arena.f[target].active {
+        if 0 < self.bounty_with(target, &af) || self.law_state.aggressor.contains(&target) || self.npc_class(target) == 8 || t.crime.is_some() || self.arena.f[target].active {
             return false;
         }
+        self.law_state.aggressor.insert(attacker);
         let tf = self.faction_id(target);
         self.commit_crime_on(attacker, CrimeEnum::CrimeAssault, tf.as_deref(), Some(target))
+    }
+
+    /// @fn F030787
+    /// @fn F039162
+    ///
+    /// The Unprovoked task's end clears its character's aggressor flag (the state object's
+    /// +0x114; F039162 also tells its AI, +0x648 +8 vtable 0x10 with 2, 1).
+    /// (stand-in) The task's end: no Attacking (4) left in its orders, goal or plan; the AI's
+    /// notice is not ported (nothing here reads it).
+    fn aggressors_tick(&mut self) {
+        let folk = &self.folk;
+        self.law_state.aggressor.retain(|&id| {
+            folk.get(id).is_some_and(|p| {
+                let attacking = |t: &kenshi_ai::task_system::Task<crate::sim::Target>| t.task == crate::sim::ATTACKING;
+                !p.dead && (p.ai.orders.iter().any(attacking) || p.ai.current.as_ref().is_some_and(attacking) || p.ai.queue.iter().any(attacking))
+            })
+        });
     }
 
     /// @fn F031266
@@ -731,7 +1004,20 @@ impl Sim {
 
     /// Whether `seer` sees `seen` now (the sensor's test, F046539, with `seen`'s sneaking and
     /// stealth, and the line of sight for those it is cast to, `in_sight`), or hears it.
+    /// One the seer's squad's shared sightings hold (`GroupSense`: the player's squads) is
+    /// seen within twice the vision range, untested.
     pub fn can_see(&self, seer: usize, seen: usize) -> bool {
+        let p = &self.folk[seer];
+        if p.player
+            && let Some(g) = p.platoon.and_then(|pl| self.law_state.group_sense.get(&pl))
+            && g.seen.contains_key(&seen)
+        {
+            let hour = ((self.start_hour + self.hours_gone()).rem_euclid(24.0)) as f32;
+            let range = kenshi_ai::perception::vision_range(self.vision_mult, false, daylight(hour, self.sunrise, self.sunset));
+            let (a, b) = (p.mover.position_units(), self.folk[seen].mover.position_units());
+            let d2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+            return d2 < (range * 2.0).powi(2);
+        }
         (self.visibility(seer, seen) > kenshi_ai::perception::SEEN_THRESHOLD
             && in_sight(&self.arena.obstacles, &self.noise_of(seer), self.folk[seer].mover.position_units(), &self.noise_of(seen), self.folk[seen].mover.position_units()))
             || self.heard(seer, seen)
@@ -749,7 +1035,8 @@ impl Sim {
     /// F046499 from `seer` to `seen` (`sight_line`).
     pub fn line_of_sight(&self, seer: usize, seen: usize) -> bool {
         let caged = self.folk[seen].prison.as_ref().is_some_and(|c| !c.out);
-        sight_line(&self.arena.obstacles, self.folk[seer].mover.position_units(), self.folk[seen].mover.position_units(), caged, self.folk[seer].inside.is_some())
+        let aim = self.noise_of(seer).aim;
+        sight_line(&self.arena.obstacles, self.folk[seer].mover.position_units(), self.folk[seen].mover.position_units(), caged, self.folk[seer].inside.is_some(), aim)
     }
 
     /// The weather on each one (`LawState::weather`), once a second.
@@ -785,7 +1072,7 @@ impl Sim {
             indoors: p.inside.is_some(),
             flag_1e0: false,
             out: false,
-            light: dl,
+            light: self.light_state.of(seer, dl),
             has_78: false,
         };
         let target = Seen {
@@ -794,25 +1081,35 @@ impl Sim {
             sneaking: q.sneaking,
             moving: q.mover.velocity.iter().map(|v| v * v).sum::<f32>() > 1e-4,
             stealth: (self.arena.f[seen].level(StatsEnumerated::StatStealth) * 0.01).clamp(0.0, 1.0),
-            light: dl,
+            light: self.light_state.of(seen, dl),
         };
+        // F046498 asks for both one's light (+0xdc, crate::light)
+        if kenshi_ai::perception::wants_light(&observer, &target) {
+            self.light_state.ask(&[seer, seen]);
+        }
         kenshi_ai::perception::visibility(&observer, &target, dl)
     }
 
-    /// Whether `seer` hears `seen` now (`hear_roll`, F046538): awake, neither down nor away.
+    /// Whether `seer` hears `seen` now (`hear_roll`, F046538): neither down nor away (one asleep
+    /// as `Noise::asleep`).
     pub fn heard(&self, seer: usize, seen: usize) -> bool {
         let (p, q) = (&self.folk[seer], &self.folk[seen]);
-        if seer == seen || p.down || p.dead || p.bed.is_some() || q.dead || p.away || q.away {
+        if seer == seen || p.down || p.dead || q.dead || p.away || q.away {
             return false;
         }
         let (a, b) = (p.mover.position_units(), q.mover.position_units());
         let d2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
-        hear_roll(seer, seen, self.t, &self.noise_of(seer), d2, &self.noise_of(seen), |b| self.building_open(b))
+        hear_roll(seer, seen, self.t, &self.noise_of(seer), d2, &self.noise_of(seen), self.noticed(seer, seen), |b| self.building_open(b))
+    }
+
+    /// Whether `seer`'s knowledge entry of `seen` has its notice clock running (+0x3c above 0).
+    pub fn noticed(&self, seer: usize, seen: usize) -> bool {
+        self.folk[seer].notice.iter().any(|e| e.0 == seen && 0.0 < e.1)
     }
 
     /// What the sensor reads of person `id` (`noise`).
     pub fn noise_of(&self, id: usize) -> Noise {
-        noise(&self.folk[id], &self.arena.f[id], self.law_state.weather.get(id).copied().unwrap_or_default())
+        noise(&self.folk[id], &self.arena.f[id], &self.law_state)
     }
 
     /// F042119's name tag eye (its state +0x24): 0 not sneaking (no eye); 1 hidden (no one
@@ -860,7 +1157,7 @@ impl Sim {
             indoors: p.inside.is_some(),
             flag_1e0: false,
             out: false,
-            light: dl,
+            light: self.light_state.of(seer, dl),
             has_78: false,
         };
         let target = Seen {
@@ -869,16 +1166,17 @@ impl Sim {
             sneaking: false,
             moving: q.mover.velocity.iter().map(|v| v * v).sum::<f32>() > 1e-4,
             stealth: (self.arena.f[seen].level(StatsEnumerated::StatStealth) * 0.01).clamp(0.0, 1.0),
-            light: dl,
+            light: self.light_state.of(seen, dl),
         };
         sees(&observer, &target, dl)
     }
 
     /// The light a character stands in (0 dark .. 1 full day; the name tag's sun, F042054).
-    /// (stand-in) the daylight of the hour: lamps and shade are not counted.
-    pub fn light_on(&self, _id: usize) -> f32 {
+    /// Character +0xd8 (crate::light: the daylight, or F051584's light level with the lamps
+    /// near), held to 0 .. 1.
+    pub fn light_on(&self, id: usize) -> f32 {
         let hour = ((self.start_hour + self.hours_gone()).rem_euclid(24.0)) as f32;
-        daylight(hour, self.sunrise, self.sunset).clamp(0.0, 1.0)
+        self.light_state.of(id, daylight(hour, self.sunrise, self.sunset)).clamp(0.0, 1.0)
     }
 
     /// The faction owning cage furniture `k`: the town round it.
@@ -910,9 +1208,11 @@ impl Sim {
         let at = self.furn[cage].position;
         let hours = until - self.hours_gone();
         let who = self.display_name(id);
+        let facing = self.cage_facing(cage);
         let p = &mut self.folk[id];
         p.carried_by = None;
         p.mover.position = at.map(|v| v * 0.1);
+        p.facing = facing;
         self.arena.f[id].mover.position = p.mover.position;
         p.ai.orders.clear();
         p.ai.queue.clear();
@@ -952,6 +1252,21 @@ impl Sim {
         if self.folk.get(prisoner).is_some_and(|p| p.prison.is_some()) {
             self.folk[picker].freeing = Some((prisoner, Lock { level: 0.0, progress: 0.0, next: 3.0 }));
         }
+    }
+
+    /// @fn F031340
+    /// @fn F039131
+    ///
+    /// The way one held in cage `cage` faces: Task_UseCage (F031340) and the prisoners made in
+    /// cages (F038271) teleport the character (F039131) to the cage's position (vtable 0x40)
+    /// with the cage's orientation (vtable 0xc0), its body node turned to it, so a caged one or
+    /// one on a prisoner post faces as the furniture does (its local +z), not the way it came
+    /// in. (assumption) The turn about the vertical only: the bodies are drawn upright.
+    pub fn cage_facing(&self, cage: usize) -> [f32; 3] {
+        let Some(f) = self.furn.get(cage) else { return [0.0, 0.0, 1.0] };
+        let d = kenshi_world::nodes::rotate(f.rotation, [0.0, 0.0, 1.0]);
+        let l = d[0].hypot(d[2]);
+        if l < 1e-4 { [0.0, 0.0, 1.0] } else { [d[0] / l, 0.0, d[2] / l] }
     }
 
     /// Where a cage lets out: (assumption) beside it on its front (its local +z), past half its
@@ -1070,28 +1385,67 @@ impl Sim {
         self.dialog_memory.tags.get(&(me, other)).is_some_and(|t| t & 0xc != 0)
     }
 
-    /// Once a second each, the people about who see someone committing a crime or carrying
-    /// someone (the sensor's witness call, F046520, for each one it senses).
-    /// (assumption) The sensor's reach: 1500 units, the witness seeing as `can_see` does.
-    fn witness_tick(&mut self) {
-        let tick = self.tick;
-        let suspects: Vec<usize> = (0..self.folk.len())
-            .filter(|&i| tick % 60 == (i as u64 * 7) % 60)
-            .filter(|&i| !self.folk[i].dead && (self.folk[i].crime.is_some() || self.folk[i].carrying.is_some()))
+    /// @fn F046548
+    ///
+    /// The sensor updates of tick `tick`'s thinks (F036928 -> CharSensor::tick F046551 ->
+    /// update F046548), as the think pass schedules them (once a second, staggered by person,
+    /// or asked to think at once; not for one down, getting up or away, whose sensor the pass
+    /// skips): each one's aggressors list emptied (its count +0x58 set to 0), then the witness
+    /// call (F046546 -> F046540 -> F046520) for each one about committing a crime or carrying
+    /// someone. The player's people witness too (F046520 has cases for them).
+    /// (assumption) The sensed: within 1500 units and seen as `can_see` sees; animals witness
+    /// nothing.
+    /// (stand-in) One the aggression flag makes think at once (crate::sim) thinks that tick
+    /// with its sensor as it was.
+    pub(crate) fn sensor_witness_pass(&mut self, tick: u64) {
+        let updating: Vec<usize> = (0..self.folk.len())
+            .filter(|&w| {
+                let p = &self.folk[w];
+                (tick % 60 == (w as u64 * 7) % 60 || p.rethink) && !p.down && p.getting_up <= 0.0 && !p.away
+            })
             .collect();
-        for c in suspects {
-            let at = self.folk[c].mover.position_units();
-            let seen_by: Vec<usize> = (0..self.folk.len())
-                .filter(|&w| {
-                    let p = &self.folk[w];
-                    let q = p.mover.position_units();
-                    w != c && !p.player && !p.dead && !p.away && p.race.is_none() && (q[0] - at[0]).hypot(q[2] - at[2]) < 1500.0
-                })
-                .filter(|&w| self.can_see(w, c))
-                .collect();
-            for w in seen_by {
-                self.witness(w, c);
+        if updating.is_empty() {
+            return;
+        }
+        let suspects: Vec<usize> = (0..self.folk.len()).filter(|&i| !self.folk[i].dead && (self.folk[i].crime.is_some() || self.folk[i].carrying.is_some())).collect();
+        for w in updating {
+            self.folk[w].aggressors.clear();
+            if self.folk[w].dead || self.folk[w].race.is_some() {
+                continue;
             }
+            for &c in &suspects {
+                let (q, at) = (self.folk[w].mover.position_units(), self.folk[c].mover.position_units());
+                if c != w && !self.folk[c].dead && (q[0] - at[0]).hypot(q[2] - at[2]) < 1500.0 && self.can_see(w, c) {
+                    self.witness(w, c);
+                }
+            }
+        }
+    }
+
+    /// @fn F039340
+    ///
+    /// `c` put on `w`'s aggressors list (`Person::aggressors`, CharSensor +0x50: F036320, each
+    /// once).
+    pub(crate) fn aggressor_push(&mut self, w: usize, c: usize) {
+        if !self.folk[w].aggressors.contains(&c) {
+            self.folk[w].aggressors.push(c);
+        }
+    }
+
+    /// @fn F039209
+    ///
+    /// `me` turns on `other`: `other` put on its aggressors list (AI +0x78, F036320), its
+    /// sensor told of it (F046543 with 1), `me` tags it a temporary enemy (F040863 with 4) and
+    /// asks to think at once (F044451 with 0 -> F030305: the character manager's list +0x170, up
+    /// to 0x97, each once). Called by the witness who is its crime's victim (F046520), a failed
+    /// stealth knockout's target (Task_StealthKO F031279), a kidnap's victim lying in a bed
+    /// (F031292), one investigating an alarm (F031313) and DA_MASSIVE_ALARM (F040912 0x38).
+    pub(crate) fn aggressor_notice(&mut self, me: usize, other: usize) {
+        self.aggressor_push(me, other);
+        self.sensor_notice(me, other, true);
+        self.tag_short(me, other, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
+        if self.rethinks.len() < 0x97 && !self.rethinks.contains(&me) {
+            self.rethinks.push_back(me);
         }
     }
 
@@ -1128,8 +1482,15 @@ impl Sim {
     /// ST_CRIMINAL, the crime lasts 20 s more and its disguise is blown (F046479), `w` raises
     /// the event and, a town's guard of a faction that "offers bounties", catches the crime
     /// (F046511: the bounty with its faction).
-    /// (not ported) What the player's own people make of a crime against the player (F039340),
-    /// the relation lost for a friend's crime, and the victim's own reaction (F039209).
+    ///
+    /// The aggressors list (`Person::aggressors`, F039340): a witness of the player's, not the
+    /// criminal's friend, puts a criminal not lying down (its stance, vtable 0x368, under 3)
+    /// of a crime against the player's faction on it; so does one of the player's not in the
+    /// passive stance (CharStats +0x12c) seeing its crops eaten. A friend of both whose squad
+    /// is on no contract (AI +0x210), or on one its crime leaves unbroken (vtable 0x40:
+    /// `contract_crime_seen`), loses 20 relation (0x1416b1860, x 1.0: F041503) with the
+    /// criminal's faction. The victim who sees it turns on the criminal (`aggressor_notice`,
+    /// F039209) once the crime is seen.
     fn witness(&mut self, w: usize, c: usize) {
         use CrimeEnum::*;
         use kenshi_ai::PerceptionShortTerm::*;
@@ -1172,6 +1533,10 @@ impl Sim {
                 return;
             }
             victim_friend = true;
+        }
+        // F039340: the player's own people of a crime against the player's faction
+        if wf == crate::sim::PLAYER_FACTION && !friend && !self.folk[c].down && f == wf {
+            self.aggressor_push(w, c);
         }
         let same_squad = |sim: &Sim, v: usize| sim.folk[v].platoon.is_some() && sim.folk[v].platoon == sim.folk[w].platoon;
         let mut tail = false;
@@ -1261,6 +1626,10 @@ impl Sim {
                     return;
                 }
                 self.tag_short(w, c, StTemporaryEnemy);
+                // F039340: one of the player's not passive (CharStats +0x12c)
+                if wf == crate::sim::PLAYER_FACTION && !self.folk[w].stance.passive {
+                    self.aggressor_push(w, c);
+                }
                 if self.folk[c].ai.current.as_ref().is_none_or(|t| t.task != 231) {
                     return;
                 }
@@ -1278,9 +1647,19 @@ impl Sim {
         };
         if !tail && friend && victim_friend {
             self.tag_short(w, c, StTemporaryEnemy);
+            // the squad's contract told (F044452 -> +0x210, vtable 0x40); with none, or one not
+            // broken, 20 relation lost with the criminal's faction
+            let broken = self.contract_crime_seen(w, c);
+            if !broken && let Some(cf) = cf.as_deref() {
+                self.affect_relation_between(&wf, cf, -20.0);
+            }
         }
         self.tag_short(w, c, StCriminal);
         self.crime_seen(c);
+        // the victim seeing it turns on the criminal (F039209)
+        if victim == Some(w) {
+            self.aggressor_notice(w, c);
+        }
         if !self.folk[c].down {
             self.bark(w, c, event);
         }
@@ -1290,6 +1669,38 @@ impl Sim {
         if self.guards_town(w) && self.offers_bounties(&wf) {
             self.add_bounty(c, &wf, crime.kind);
         }
+    }
+
+    /// @fn F028927
+    /// @fn F029019
+    ///
+    /// The contract (AI +0x210) of `w`'s squad told `w` saw `c`'s crime (vtable 0x40): broken
+    /// (+0xa8) when `c`'s faction is its employer's (+0x48, the hirer: `Contract::hirer`);
+    /// Contract_HiredAlly and Contract_DefendPlayerBase ("signal func" 12 / 15, F029019) do
+    /// nothing for one down and, broken, `w` says EV_BETRAYAL at `c`. Whether it is broken
+    /// (false with no contract). A broken one of those two is over (their isFinished,
+    /// vtable 0x68 F029021: `contract_tick`).
+    fn contract_crime_seen(&mut self, w: usize, c: usize) -> bool {
+        let Some(k) = self.contracts.iter().position(|ct| ct.members.contains(&w)) else { return false };
+        let hired = self.contract_hired_ally(k);
+        if hired && self.folk[w].down {
+            return self.contracts[k].broken;
+        }
+        let hirer = self.contracts[k].hirer;
+        if self.faction_id(c).is_some() && self.faction_id(c) == self.faction_id(hirer) {
+            self.contracts[k].broken = true;
+        }
+        if hired && self.contracts[k].broken && !self.folk[w].down {
+            self.bark(w, c, crate::speech::EV_BETRAYAL);
+        }
+        self.contracts[k].broken
+    }
+
+    /// Whether contract `k`'s package is a Contract_HiredAlly or Contract_DefendPlayerBase
+    /// (AIPackage::createHandler F028935: "signal func" 12 / 15).
+    pub(crate) fn contract_hired_ally(&self, k: usize) -> bool {
+        let sig = self.data.get(&self.contracts[k].package).and_then(|p| p.ints.get("signal func").copied());
+        matches!(sig, Some(12) | Some(15))
     }
 
     /// @fn F046519
@@ -1340,10 +1751,11 @@ impl Sim {
         }
         self.folk[c].disguise_blown = crate::disguise::BLOWN_SECONDS;
         self.folk[c].disguised = None;
-        if self.commit_crime_on(c, CrimeEnum::CrimeKidnapping, kf.as_deref(), Some(k))
-            && let Some(cr) = self.folk[c].crime.as_mut()
-        {
-            cr.left = CRIME_SECONDS;
+        if self.commit_crime_on(c, CrimeEnum::CrimeKidnapping, kf.as_deref(), Some(k)) {
+            self.law_state.freed.remove(&c);
+            if let Some(cr) = self.folk[c].crime.as_mut() {
+                cr.left = CRIME_SECONDS;
+            }
         }
     }
 
@@ -1435,31 +1847,49 @@ impl Sim {
     /// state object +0xea) with its bounty with the cage's faction cleared; one of that faction
     /// near (the releaser) tells it it is free to go (EV_PRISONER_FREE_TO_GO); for an hour it is
     /// taken for no trespasser or intruder (+0x138 / +0x140: now + 1.0000002 hours).
-    /// (assumption) The releaser is the nearest of the cage's faction within 1500 units, who
-    /// does not walk to the cage; with none the prisoner just leaves.
+    /// (stand-in, with no one loaded who frees prisoners there: crate::freeing) The releaser is
+    /// the nearest of the cage's faction within 1500 units, who does not walk to the cage; with
+    /// none the prisoner just leaves.
     pub fn release_prisoner(&mut self, id: usize) {
+        self.release_by(id, None);
+    }
+
+    /// Task_ReleasePrisoner's start (F031336) by `releaser` (Freeing prisoner, Liberating
+    /// prisoners: crate::freeing), else by the nearest as `release_prisoner`. Only the player's
+    /// own, not a slave, are told "has been released from prison." (the prisoner's faction
+    /// +0x250, F00880a 0). (assumption) The bounty with the cage's faction is cleared only for a
+    /// sentence served: one liberated keeps it.
+    pub fn release_by(&mut self, id: usize, releaser: Option<usize>) {
+        let served = self.sentence_served(id);
+        let slave = self.slave_state(id) > 0;
         let Some(pr) = self.folk[id].prison.take() else { return };
         self.leave_cage(id, pr.cage);
-        self.folk[id].bounties.retain(|b| b.faction != pr.faction);
+        if served {
+            self.folk[id].bounties.retain(|b| b.faction != pr.faction);
+        }
         self.folk[id].escaped = None;
         let now = self.now_hours();
         self.law_state.released.insert(id, now + 1.000_000_163_9);
+        self.law_state.freed.insert(id);
         let at = self.folk[id].mover.position_units();
-        let releaser = self
-            .folk
-            .iter()
-            .filter(|q| q.id != id && !q.player && !q.dead && !q.down && q.faction.as_deref() == Some(pr.faction.as_str()))
-            .map(|q| {
-                let r = q.mover.position_units();
-                (q.id, (r[0] - at[0]).hypot(r[2] - at[2]))
-            })
-            .filter(|x| x.1 < 1500.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|x| x.0);
+        let releaser = releaser.or_else(|| {
+            self.folk
+                .iter()
+                .filter(|q| q.id != id && !q.player && !q.dead && !q.down && q.faction.as_deref() == Some(pr.faction.as_str()))
+                .map(|q| {
+                    let r = q.mover.position_units();
+                    (q.id, (r[0] - at[0]).hypot(r[2] - at[2]))
+                })
+                .filter(|x| x.1 < 1500.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|x| x.0)
+        });
         if let Some(r) = releaser {
             self.bark(r, id, EV_PRISONER_FREE_TO_GO);
         }
-        self.messages.push(format!("{} has been released from prison.", self.display_name(id)));
+        if self.folk[id].player && !slave {
+            self.messages.push(format!("{} has been released from prison.", self.display_name(id)));
+        }
     }
 
     /// Whether `id` was released from prison within the hour (Task_ReleasePrisoner's grace).
@@ -1506,6 +1936,63 @@ impl Sim {
     }
 
     /// Crime and law each tick (see the module notes).
+    /// @fn F039112
+    /// @fn F040652
+    ///
+    /// Every one's floor, as CharacterHuman's render-time update (vtable 0xd8, F039112, from
+    /// F044300 each frame) sets it (vtable 0x128) to F040652's: one carried (Character +0x3d4,
+    /// its +0x380 handle a character) takes its carrier's, up the chain; one in a bed or a cage
+    /// (Character +0x2f8 / +0x300: the furniture used) the furniture's floor; else the floor of
+    /// the ground its movement stands on (CharMovement +0x334, F050489). The ground is F040642's
+    /// ray (`ground_group`), cast as CharMovement::update F040650 moves it: here for each one
+    /// not down, dead or off the map, while the buildings' solids are loaded (none headless,
+    /// where every one stays on floor 0).
+    /// (assumption) The ray is cast every tick (F040650 casts it in each of its movement
+    /// branches). CharMovement +0x320 (the physics proxy F040657 makes) is always there, and
+    /// Character +0x308 (F040652: the furniture's floor not taken when set) never set. The
+    /// floors are not saved (Kenshi saves "floor" for one in a building, F040039): the next tick
+    /// casts them again.
+    pub fn floors_tick(&mut self) {
+        let n = self.folk.len();
+        self.law_state.grounds.resize(n, GROUND_GROUP);
+        self.law_state.floors.resize(n, 0);
+        let caverns: Vec<bool> = (0..n).map(|i| self.folk[i].inside.is_some_and(|b| self.cavernous(b))).collect();
+        self.law_state.caverns = caverns;
+        let manning: Vec<bool> = (0..n)
+            .map(|i| self.folk[i].operating.is_some_and(|f| self.furn.get(f).is_some_and(|u| u.function == crate::turrets::BF_TURRET)))
+            .collect();
+        self.law_state.manning = manning;
+        if self.arena.obstacles.is_some() {
+            for i in 0..n {
+                let p = &self.folk[i];
+                if p.down || p.dead || p.away || p.carried_by.is_some() {
+                    continue;
+                }
+                let at = p.mover.position_units();
+                let inside = p.inside.is_some();
+                let terrain = if inside { None } else { self.terrain.height_at(at[0], at[2]).ok() };
+                if let Some(g) = ground_group(&self.arena.obstacles, at, inside, terrain, p.on_screen) {
+                    self.law_state.grounds[i] = g;
+                }
+            }
+        }
+        for i in 0..n {
+            let mut c = i;
+            for _ in 0..n {
+                match self.folk[c].carried_by {
+                    Some(k) if k < n && k != i => c = k,
+                    _ => break,
+                }
+            }
+            let p = &self.folk[c];
+            let used = p.bed.or_else(|| p.prison.as_ref().filter(|pr| !pr.out).map(|pr| pr.cage));
+            self.law_state.floors[i] = match used.and_then(|f| self.furn.get(f)) {
+                Some(f) => furniture_floor(&self.arena.obstacles, f.position),
+                None => group_floor(self.law_state.grounds[c]),
+            };
+        }
+    }
+
     pub fn law_tick(&mut self, dt: f32) {
         let now = self.now_hours();
         let tick = self.tick;
@@ -1520,7 +2007,12 @@ impl Sim {
                 }
             }
         }
+        self.floors_tick();
+        for (sleeper, sneaker) in std::mem::take(&mut self.law_state.woke) {
+            self.trigger_event(sleeper, Some(sneaker), EV_ALMOST_WOKE_UP);
+        }
         self.fight_crimes();
+        self.aggressors_tick();
         self.weather_tick();
         self.kidnaps_tick();
         self.alarms_tick(dt);
@@ -1530,14 +2022,14 @@ impl Sim {
         self.door_tasks_tick(dt);
         self.locked_up_tick();
         self.kidnapped_tick();
-        self.witness_tick();
+        // (the witness calls are the sensor updates': `sensor_witness_pass`, before the thinks)
         // (the guards' goals, Law enforcer 34 and Bounty hunting 204, run on the planner:
         // `LawView`, `law_tasks_tick`)
         // slavers carrying someone take them in
         for s in 0..self.folk.len() {
             let p = &self.folk[s];
-            // (a won raid's catch is taken home: crate::raid)
-            let raiding = p.world_squad.is_some_and(|k| self.world.squads.get(k).is_some_and(|w| w.won.is_some()));
+            // (a campaign's catch is taken home: crate::raid)
+            let raiding = p.world_squad.is_some_and(|k| self.world.squads.get(k).is_some_and(|w| w.campaign.is_some()));
             if p.captures && p.arrest.is_none() && !raiding && let Some(c) = p.carrying {
                 self.folk[s].arrest = Some(Arrest { target: c, slaver: true, to: None });
             }
@@ -1605,8 +2097,13 @@ impl Sim {
         // released; picking their way out (Task_PickLock F031344, Task_PickLock_Shackles F031345)
         for id in 0..self.folk.len() {
             let Some(pr) = self.folk[id].prison.clone() else { continue };
+            // a dead one lies on in its cage, the cage's occupant (the machine keeps its user:
+            // MACHINE_OCCUPANT_IS_ALIVE F038659 tests it, Find corpses F047585 and the
+            // cannibals' F047590 take it from the cage), till its body is lifted out
             if self.folk[id].dead {
-                self.folk[id].prison = None;
+                if self.folk[id].carried_by.is_some() {
+                    self.folk[id].prison = None;
+                }
                 continue;
             }
             if let Some(lifter) = self.folk[id].carried_by
@@ -1624,7 +2121,9 @@ impl Sim {
                 p.mover.position = cp.map(|v| v * 0.1);
                 self.arena.f[id].mover.position = p.mover.position;
             }
-            if now >= pr.until {
+            // the sentence served: let out by one with Freeing prisoner (crate::freeing);
+            // (stand-in) with none loaded working that town, released as before
+            if now >= pr.until && !self.freer_about(id) {
                 self.release_prisoner(id);
                 continue;
             }
@@ -1721,12 +2220,15 @@ impl Sim {
             }
             self.folk[id].freeing = Some((c, lock));
         }
-        // F038706: an escaped prisoner's status lasts until it is out of town
+        // F038706: an escaped prisoner's status, and a released one's (+0xea), last until it
+        // is out of town
         for p in self.folk.iter_mut() {
             if p.escaped.is_some() && p.town.is_none() {
                 p.escaped = None;
             }
         }
+        let folk = &self.folk;
+        self.law_state.freed.retain(|&id| folk.get(id).is_some_and(|p| p.town.is_some()));
         // stealth knockouts: at the target's back, the roll
         for id in 0..self.folk.len() {
             let Some(t) = self.folk[id].ko_target else { continue };
@@ -1759,6 +2261,11 @@ impl Sim {
                 self.order_attack(&[t], id);
                 // Task_StealthKO (F031279): the target says EV_ASSASSINATION_FAILED at the assassin
                 self.assassination_failed(t, id);
+                // then its sensor told of the assassin (F046543), each tags the other a
+                // temporary enemy (F040863 with 4) and the target turns on it (F039209)
+                self.sensor_notice(t, id, true);
+                self.tag_short(id, t, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
+                self.aggressor_notice(t, id);
                 self.messages.push(format!("{} failed to knock {} out!", self.display_name(id), self.display_name(t)));
             }
         }
@@ -1802,6 +2309,11 @@ impl Sim {
         building_open_in(&self.door_states, b)
     }
 
+    /// F037841: whether placed building `b` is "cavernous" (Building +0xc2: floors heard apart).
+    pub(crate) fn cavernous(&self, b: usize) -> bool {
+        self.placed.get(b).and_then(|pl| self.data.get(&pl.building)).is_some_and(|r| r.bools.get("cavernous").copied().unwrap_or(false))
+    }
+
     /// @fn F048892
     ///
     /// Town `town`'s alarm for `crime` at `at` (AlarmManager::raise): an alarm of that crime with
@@ -1809,19 +2321,21 @@ impl Sim {
     /// building and floor of the one raising it, else of the criminal), its time left as it
     /// is; else a new one, for 8 s, about `criminal`, in its building (else the raiser's). A
     /// new one about one of the player's people says so ("Alarm raised", once in 30 s).
-    /// (assumption) The floors (Character vtable +0x60) are all 0 here.
+    /// The floor: `LawState::floor` the one whose building it takes.
     pub fn raise_alarm(&mut self, town: usize, crime: CrimeEnum, at: [f32; 3], criminal: Option<usize>, owner: Option<String>, raiser: usize) {
         if crime == CrimeEnum::CrimeNone {
             return;
         }
         let building = criminal.and_then(|c| self.folk[c].inside).or(self.folk[raiser].inside);
+        let floor = self.law_state.floor(criminal.filter(|&c| self.folk[c].inside.is_some()).unwrap_or(raiser));
         let alarms = self.law_state.alarms.entry(town).or_default();
         if let Some(a) = alarms.iter_mut().find(|a| a.crime == crime && a.owner == owner && a.criminal.is_none_or(|c| c < self.folk.len() && !self.folk[c].dead)) {
             a.position = at;
             a.building = building;
+            a.floor = floor;
             return;
         }
-        alarms.push(Alarm { crime, owner, position: at, building, floor: 0, left: ALARM_SECONDS, criminal });
+        alarms.push(Alarm { crime, owner, position: at, building, floor, left: ALARM_SECONDS, criminal });
         if criminal.is_some_and(|c| self.folk[c].player) && self.law_state.alarm_message_at.is_none_or(|t| ALARM_MESSAGE_GAP < self.t - t) {
             self.law_state.alarm_message_at = Some(self.t);
             self.messages.push("Alarm raised".to_string());
@@ -1836,9 +2350,9 @@ impl Sim {
     /// The nearest alarm of town `town` to `id` within `range` (squared distance, all three
     /// axes), of the crimes in `mask` (bits by CrimeEnum; 0 any) and of owner key `owner` (none:
     /// any). One in a building is heard at half the range, and in a building shut up only by
-    /// those inside it, at a quarter.
-    /// (not ported) The floors' test (another floor not heard when the building has its +0xc2
-    /// flag, or two or more floors apart).
+    /// those inside it, at a quarter; one in a building on another floor than `id`'s (vtable
+    /// 0x60, `LawState::floor`) not heard when the building is "cavernous" (+0xc2) or two or more
+    /// floors apart.
     pub fn nearest_alarm(&self, town: usize, id: usize, mask: u32, range: f32, owner: Option<&str>) -> Option<usize> {
         let alarms = self.law_state.alarms.get(&town)?;
         let at = self.folk[id].mover.position_units();
@@ -1858,6 +2372,10 @@ impl Sim {
                         continue;
                     }
                     r *= 0.5;
+                }
+                let floor = self.law_state.floor(id);
+                if a.floor != floor && (self.cavernous(b) || 1 < (a.floor - floor).abs()) {
+                    continue;
                 }
             }
             let d2 = (a.position[0] - at[0]).powi(2) + (a.position[1] - at[1]).powi(2) + (a.position[2] - at[2]).powi(2);
@@ -1889,14 +2407,49 @@ impl Sim {
         self.law_state.alarm_near = near;
     }
 
+    /// @fn F038654
+    ///
+    /// Find and put in cage's score for `me`: none carrying no one (Character +0x348 / +0x380);
+    /// 0.1 out of town (+0x88); none when its squad's package targets the town it is in (the
+    /// squad AI's +0x48 package, F036793, its handle +0x08 against +0x88, F038475); an animal
+    /// carried 0; else, a town's guard (F038593) carrying a slave of any state (F039148) with
+    /// no bounty with its faction (F046513) 1.4; one it takes for no friend (vtable 0x3f0) 0.5
+    /// dead (+0x5bc, F040010), else 2; a friend 0.
+    /// (assumption) The package's target: the wandering trader's target town (F028938 makes it
+    /// the platoon's target), the squad's caravan's here; no other package's target is traced.
+    pub fn cage_score(&self, me: usize) -> f32 {
+        let Some(c) = self.folk[me].carrying else { return 0.0 };
+        let Some(town) = self.folk[me].town else { return 0.1 };
+        let pl = self.folk[me].platoon;
+        if pl.is_some() && self.folk.iter().filter(|q| q.platoon == pl).find_map(|q| q.caravan.as_ref().and_then(|cv| cv.target)) == Some(town) {
+            return 0.0;
+        }
+        if self.folk[c].race.is_some() {
+            return 0.0;
+        }
+        if self.guards_town(me) && self.slave_state(c) != 0 && self.faction_id(me).is_none_or(|f| self.bounty_with(c, &f) < 1) {
+            return 1.4;
+        }
+        if self.takes_for_friend(me, c, true) {
+            return 0.0;
+        }
+        if self.folk[c].dead { 0.5 } else { 2.0 }
+    }
+
     /// @fn F040912
     ///
     /// DA_CRIME_ALARM (F040912 case 0x21), the crime alarm `npc` raises about `target`: its crime
     /// seen (F046479) and, in a town with alarms whose faction `npc`'s is not at war with, an
     /// alarm of the target's crime at the target (F048892; the owner key the crime's faction):
     /// one with no crime inside `npc`'s private home is trespassing. Whether an alarm went up.
-    /// (not ported) F046543 on `npc`'s AI and the run its AI's +0x70 flag sends it on.
+    /// First `npc`'s sensor is told of the target (F046543). The alarm up, `npc` with no task
+    /// running (CharBody +0x70: Character +0x648 is the CharBody, F039996; the flag is set
+    /// by CharBody's update F039101 each frame, 1 with no running task +0x68, 0 with one, kept
+    /// while down) is ordered to run at the target (giveOrder F039263: task 0x43 RUNNING, the
+    /// target's building, its vtable 0x1d8, picked: `order_task`'s destination).
+    /// (assumption) The flag read as the body's running step now (`TaskSystem::running`).
     pub fn crime_alarm(&mut self, npc: usize, target: usize) -> bool {
+        self.sensor_notice(npc, target, true);
         self.crime_seen(target);
         let Some(town) = self.folk[npc].town else { return false };
         let theirs = self.towns.get(town).and_then(|t| t.faction.clone());
@@ -1916,7 +2469,46 @@ impl Sim {
         let (kind, owner) = self.folk[target].crime.as_ref().map_or((CrimeEnum::CrimeNone, None), |c| (c.kind, Some(c.faction.clone()).filter(|f| !f.is_empty())));
         let at = self.folk[target].mover.position_units();
         self.raise_alarm(town, kind, at, Some(target), owner, npc);
+        if self.folk[npc].ai.running.is_none() {
+            self.order_task(&[npc], crate::sim::RUNNING, crate::sim::Target::Person(target), [0.0; 3]);
+        }
         kind != CrimeEnum::CrimeNone
+    }
+
+    /// @fn F046543
+    ///
+    /// `who`'s sensor is told of `of`: its knowledge entry of it (F046521, else made, F046540)
+    /// where it is now and sensed now, its seen flag +0x38 set and, with `flag`, its notice
+    /// clock +0x3c set to 5 s (`Person::notice`: doubling the hearing chance, F046538, run
+    /// down by each perceive, F046546). Then `who`'s squad's shared sightings, when it has
+    /// them (F044450: Character +0x658, the platoon; its +0x68 GroupSense, the player's
+    /// squads only), take `of` seen (vtable 0x10). Every caller here passes 1 (F031279,
+    /// F031292, F039209, F040912 0x21; 0 only in F040912 0x37 / 6 and F050284).
+    /// (stand-in) The seen flag: an entry here is sensed, seen or heard, with no flag apart
+    /// (its readers F046523 / F046525 are answered by `sensed` itself).
+    /// (not ported) First F046529 records on `of` (its +0x1f0 map, keyed by `who`) state 1 at
+    /// the game time: the watchers map F046536 also writes, whose reader (the name tag's
+    /// eye, F042119) is `stealth_state`'s assumption.
+    pub(crate) fn sensor_notice(&mut self, who: usize, of: usize, flag: bool) {
+        let (at, now) = (self.folk[of].mover.position_units(), self.t);
+        match self.folk[who].sensed.iter_mut().find(|e| e.0 == of) {
+            Some(e) => {
+                e.1 = at;
+                e.2 = now;
+            }
+            None => self.folk[who].sensed.push((of, at, now)),
+        }
+        if flag {
+            match self.folk[who].notice.iter_mut().find(|e| e.0 == of) {
+                Some(e) => e.1 = 5.0,
+                None => self.folk[who].notice.push((of, 5.0)),
+            }
+        }
+        if self.folk[who].player
+            && let Some(pl) = self.folk[who].platoon
+        {
+            self.law_state.group_sense.entry(pl).or_default().seen.insert(of, 2);
+        }
     }
 
     /// The kidnappings under way: each begins (`kidnap_start`) once its kidnapper carries its
@@ -1943,34 +2535,46 @@ impl Sim {
     /// Task_Kidnapping::start, `kidnapper` lifting `victim`: the victim tags it a temporary
     /// enemy (F040863), the crime of kidnapping against the victim's faction (F046495, on the
     /// victim), then the victim's notice: the kidnap's stealth chance (F047051: 100 on one
-    /// knocked out, else the stealth knockout chance F047050 x 100) under a roll of 0 .. 100 is
-    /// noticed: the victim's sensor told of the kidnapper (F046543) and `kidnap_alarm`.
-    /// (not ported) Character +0x278 (no sure 100 on the knocked out while set), the noticing
-    /// victim's own reactions (task 0x74 while its +0x2f8 is 1, F0319d0, F02ca98) and the
-    /// kidnapper's assassination training (F009769).
+    /// knocked out and not getting up, Character +0x278, else the stealth knockout chance
+    /// F047050 x 100) under a roll of 0 .. 100 is noticed: the victim's sensor told of the
+    /// kidnapper (F046543), `kidnap_alarm`, the victim tags it a temporary enemy again
+    /// (F040863) and an intruder (F040854 with 1), says event 8 at it (F040926 -> F040925,
+    /// EV_THIEF_CAUGHT_STEALING_FROM_ME) and the kidnapper's assassination is trained x 300
+    /// (F047469 -> F047460); unnoticed it is trained x 100, and the victim (unless its
+    /// Character +0x5b9 or +0x5bc is set) is out for lerp(the kidnapper's assassination x 0.01,
+    /// 2, 300) seconds (F050479 into Character +0x4f8).
+    /// (assumption) F040854's tag 1 as ST_INTRUDER, as `intruders` takes it.
+    /// (assumption) Character +0x4f8 is the knockout clock (`Medical::knockout_time`), as
+    /// DA_KNOCKOUT's port takes it (F040912 case 0x3a writes it; CharacterHuman F039115 starts
+    /// it at 3, CombatTask::engage2 F050267 sets 10, F040440 clears it); no plain read of it is
+    /// found (a scan of every [r + 0x4f8] operand). +0x5b9 / +0x5bc are taken as dead.
+    /// (not ported) The noticing victim in a bed (+0x2f8 1) ordered out of it (task 0x74, its
+    /// bed's place let go): one carried is in no bed here.
     pub fn kidnap_start(&mut self, kidnapper: usize, victim: usize) {
         // Task_Kidnapping (F031325): the victim is being kidnapped (+0xe9)
         self.law_state.kidnapped.insert(victim);
         self.tag_short(victim, kidnapper, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
         let faction = self.faction_id(victim);
         self.commit_crime_on(kidnapper, CrimeEnum::CrimeKidnapping, faction.as_deref(), Some(victim));
-        let chance = if self.folk[victim].down {
+        let chance = if self.folk[victim].down && self.folk[victim].getting_up <= 0.0 {
             100.0
         } else {
             stealth_ko_chance(self.arena.f[kidnapper].level(StatsEnumerated::StatAssassination), self.ko_guard(victim)) * 100.0
         };
         let roll = self.rng.uniform() * 100.0;
         if chance < roll {
-            // F046543: the victim's sensor knows the kidnapper, where it is now
-            let (at, now) = (self.folk[kidnapper].mover.position_units(), self.t);
-            match self.folk[victim].sensed.iter_mut().find(|e| e.0 == kidnapper) {
-                Some(e) => {
-                    e.1 = at;
-                    e.2 = now;
-                }
-                None => self.folk[victim].sensed.push((kidnapper, at, now)),
-            }
+            self.sensor_notice(victim, kidnapper, true);
             self.kidnap_alarm(kidnapper, victim);
+            self.tag_short(victim, kidnapper, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
+            self.tag_short(victim, kidnapper, kenshi_ai::PerceptionShortTerm::StIntruder);
+            self.bark(victim, kidnapper, EV_THIEF_CAUGHT_STEALING_FROM_ME);
+            self.arena.f[kidnapper].skills.train(StatsEnumerated::StatAssassination, 1.0, 300.0);
+        } else {
+            if !self.folk[victim].dead {
+                let a = self.arena.f[kidnapper].level(StatsEnumerated::StatAssassination);
+                self.arena.f[victim].medical.knockout_time = lerp(a * 0.01, 2.0, 300.0);
+            }
+            self.arena.f[kidnapper].skills.train(StatsEnumerated::StatAssassination, 1.0, 100.0);
         }
     }
 
@@ -1989,15 +2593,15 @@ impl Sim {
     ///
     /// Task_InvestigateAlarms (209; 210 "allies only": the alarms its faction owns), for whoever
     /// has it in hand: done out of town or with no alarm within 375 units; else running to 30
-    /// units short of the nearest, sizing up the criminals about (one with a crime against an
-    /// ally of its faction tagged a temporary enemy and attacked); there (within 100 units) it
+    /// units short of the nearest, sizing up the criminals about (each with a crime against an
+    /// ally of its faction tagged a temporary enemy and turned on, F039209); there (within 100 units) it
     /// faces the alarm for 10 s, then calls it off (the alarm gone) and is done.
     pub fn investigate_tick(&mut self, dt: f32) {
         let ids: Vec<usize> = self.folk.iter().filter(|p| !p.dead && !p.down && p.ai.queue.first().is_some_and(|s| s.task == INVESTIGATING || s.task == INVESTIGATING_ALLIES)).map(|p| p.id).collect();
         for id in ids {
             let allies = self.folk[id].ai.queue.first().is_some_and(|s| s.task == INVESTIGATING_ALLIES);
             let done = |sim: &mut Sim| {
-                sim.folk[id].ai.queue.remove(0);
+                sim.folk[id].ai.pop_front_task();
                 sim.folk[id].started = false;
                 sim.law_state.investigating.remove(&id);
             };
@@ -2041,18 +2645,21 @@ impl Sim {
                 p.mover.set_max_speed(kenshi_char::movement::speed_limit(p.own_speed, kenshi_char::movement::MoveSpeed::Run.cap(15.0).unwrap(), None));
                 p.pathing.go_to(p.id, &p.mover, goal, false, manager);
             }
-            // the criminals about of a crime against its faction's allies
+            // the criminals about of a crime against its faction's allies: each tagged a
+            // temporary enemy (F040863 with 4) and turned on (F039209)
             if self.tick.is_multiple_of(60)
                 && let Some(mine) = self.folk[id].faction.clone()
             {
-                let c = (0..self.folk.len()).find(|&c| {
-                    let q = &self.folk[c];
-                    let r = q.mover.position_units();
-                    c != id && !q.dead && (r[0] - at[0]).hypot(r[2] - at[2]) < 1500.0 && q.crime.as_ref().is_some_and(|cr| !cr.faction.is_empty() && self.allied(&mine, &cr.faction)) && self.can_see(id, c)
-                });
-                if let Some(c) = c {
+                let found: Vec<usize> = (0..self.folk.len())
+                    .filter(|&c| {
+                        let q = &self.folk[c];
+                        let r = q.mover.position_units();
+                        c != id && !q.dead && (r[0] - at[0]).hypot(r[2] - at[2]) < 1500.0 && q.crime.as_ref().is_some_and(|cr| !cr.faction.is_empty() && self.allied(&mine, &cr.faction)) && self.can_see(id, c)
+                    })
+                    .collect();
+                for c in found {
                     self.tag_short(id, c, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
-                    self.order_attack(&[id], c);
+                    self.aggressor_notice(id, c);
                 }
             }
         }
@@ -2084,7 +2691,10 @@ pub const INTRUDER_OUT: u16 = 224;
 /// F050304, treated by `Sim::first_aid_tick`.
 pub const MEDIC: u16 = 58;
 pub const FIRST_AID: u16 = 25;
-pub const LAW_RUNNABLE: [u16; 11] = [STRIPPING_WEAPONS, LIFTING, PUTTING_DOWN, PUT_IN_PRISON, RESTRAINING, PROCESSING_SLAVE, STAND_STILL_DAMMIT, LIFTING_SNATCHING, CAPTURE_TARGET, INTRUDER_OUT, FIRST_AID];
+pub const LAW_RUNNABLE: [u16; 13] = [STRIPPING_WEAPONS, LIFTING, PUTTING_DOWN, PUT_IN_PRISON, RESTRAINING, PROCESSING_SLAVE, STAND_STILL_DAMMIT, LIFTING_SNATCHING, CAPTURE_TARGET, INTRUDER_OUT, FIRST_AID, SLEEPING_ON_GROUND, HIDING];
+/// Task_SleepOnFloor's tasks (the factory F030716: 175 makes it with +0xa3 0, 261 with 1).
+pub const SLEEPING_ON_GROUND: u16 = 175;
+pub const HIDING: u16 = 261;
 /// Task_TakeIntruderOutside: the way out runs to the home's door's outside point and 1.1 of
 /// the door's depth beyond it (F030841 -> F029254); the task gives up (the carried put down)
 /// after 5 game minutes (F030843).
@@ -2101,6 +2711,8 @@ pub struct LawView {
     /// Each one's first aid need (F040427, flesh and robotic) and each medic's patient
     /// (F050304), once a second.
     pub aid_need: Vec<f32>,
+    /// Each one's race "is robot" (RaceData +0x7c).
+    pub robot: Vec<bool>,
     pub medic: std::collections::HashMap<usize, usize>,
     pub caged: Vec<bool>,
     pub dead: Vec<bool>,
@@ -2121,6 +2733,8 @@ pub struct LawView {
     /// one's INTRUDER_IS_OUTSIDE of whom it carries (F038580).
     pub in_building: Vec<bool>,
     pub friends: std::collections::HashSet<(usize, usize)>,
+    /// Each carrier's Find and put in cage score (F038654, `Sim::cage_score`).
+    pub cage_score: Vec<f32>,
     pub intruder_out: Vec<bool>,
     pub faction: Vec<Option<String>>,
     /// (person, finder's task) -> the character found.
@@ -2166,6 +2780,9 @@ impl LawView {
             // FINAL_FOUND_AND_PUT_CARRIED_IN_A_CAGE (Character +0x380's handle empty),
             // CARRIED_DUDE_NOW_IN_CAGE (F039855): (assumption) carrying no one
             154 | 81 => self.carrying.get(me).copied().flatten().is_none(),
+            // FINAL_GOT_A_KIDNAP_VICTIM (F038689): Find and put in cage's score (F038654) for
+            // the carried (Character +0x380) above 0
+            153 => 0.0 < self.cage_score.get(me).copied().unwrap_or(0.0),
             // TARGET_LOOKS_LIKE_A_SLAVE (F038711), isChained (F038662, Character +0x320),
             // targetStandingStill (F044567), isTargetEscapee (F038664),
             // isWearingShackles_locked (F038663)
@@ -2176,15 +2793,29 @@ impl LawView {
             114 => x.is_some_and(|x| at(&self.shackled, x)),
             // INTRUDER_IS_OUTSIDE (F038580): the target, else the one carried: none, a friend,
             // or out of every building and no longer carried by me
-            // "I need a medkit." (F050288): the target needs first aid (F03ded3 over 0.01).
-            // (not ported) Its Character +0x2e0 +0x7c test
-            22 => x.is_some_and(|x| 0.01 < self.aid_need.get(x).copied().unwrap_or(0.0)),
+            // "I need a medkit." (F050288): the target, not of a robot race (Character +0x2e0
+            // +0x7c, RaceData "is robot"), needs first aid (F03ded3 over 0.01)
+            22 => x.is_some_and(|x| !at(&self.robot, x) && 0.01 < self.aid_need.get(x).copied().unwrap_or(0.0)),
             137 => match x {
                 Some(x) => !at(&self.in_building, x) && self.carrying.get(me).copied().flatten() != Some(x) || self.friends.contains(&(me, x)),
                 None => at(&self.intruder_out, me),
             },
             _ => return None,
         })
+    }
+
+    /// @fn F038637
+    ///
+    /// Lifting's score (AI vtable 0x1d8): none carrying; 1 for a character not carried by me,
+    /// 0.5 for anything else.
+    fn lift_score(&self, me: usize, t: &crate::sim::Target) -> f32 {
+        match (self.carrying.get(me).copied().flatten(), Self::person(t)) {
+            (Some(_), _) => 0.0,
+            (None, Some(x)) => {
+                if self.carried_by.get(x).copied().flatten() == Some(me) { 0.0 } else { 1.0 }
+            }
+            (None, None) => 0.5,
+        }
     }
 
     /// The law's scores (AI methods by vtable slot, functions by address).
@@ -2200,25 +2831,16 @@ impl LawView {
             Score::Method(33) => {
                 if self.cages.contains_key(&me) { 1.0 } else { 0.0 }
             }
-            // Lifting (F038637): none carrying; 1 for a character not carried by me, 0.5 for
-            // anything else
-            Score::Method(59) => match (carrying, Self::person(t)) {
-                (Some(_), _) => 0.0,
-                (None, Some(x)) => {
-                    if self.carried_by.get(x).copied().flatten() == Some(me) { 0.0 } else { 1.0 }
-                }
-                (None, None) => 0.5,
-            },
+            Score::Method(59) => self.lift_score(me, t),
             // Watching slaves, Capturing slave (F038543): with no target 1 while carrying no one
-            // and standing; (assumption) 1 with one (the AI's +0x1d8 score not ported)
+            // and standing (vtable 0x368 0); with one, the AI's vtable 0x1d8 (slot 59: the
+            // lifting score F038637)
             Score::Method(61) => match t {
                 crate::sim::Target::None => {
                     if carrying.is_none() && !self.crouching.get(me).copied().unwrap_or(false) { 1.0 } else { 0.0 }
                 }
-                _ => 1.0,
+                _ => self.lift_score(me, t),
             },
-            // Find and put in cage (F038654): none carrying no one, 0.1 out of town, else 1
-            // ((not ported) its tests of the town's cages held by the AI's +0x48)
             // First aid (F050293): (assumption) the target's need (F050304 weighs it by
             // nearness and relation in finding the patient)
             Score::Function(0x14099e0a0) => Self::person(t).map_or(0.0, |x| self.aid_need.get(x).copied().unwrap_or(0.0)),
@@ -2227,12 +2849,8 @@ impl LawView {
                 Some(c) if !self.friends.contains(&(me, c)) => 2.0,
                 _ => 0.0,
             },
-            Score::Function(0x1405a1140) => match carrying {
-                None => 0.0,
-                Some(_) => {
-                    if self.in_town.get(me).copied().unwrap_or(false) { 1.0 } else { 0.1 }
-                }
-            },
+            // Find and put in cage (F038654, `Sim::cage_score`)
+            Score::Function(0x1405a1140) => self.cage_score.get(me).copied().unwrap_or(0.0),
             _ => 0.0,
         }
     }
@@ -2455,58 +3073,93 @@ impl Sim {
 
     /// @fn F047571
     /// @fn F047535
+    /// @fn F028562
     ///
     /// Watching slaves' target finder: none while `me` is held; the first slave (any state) it
-    /// senses still to be processed (F047535: with an owner of a faction allied to `me`'s, not
-    /// carried, not an animal; not one already shaved and a slave (state 1)); else one held in a
-    /// cage in the building `me` is in, within 180 units, still to be processed.
-    /// (assumption) The sensed: within 1500 units and seen; (not ported) F047535's
-    /// reservation count (F052a3b) and F03a355.
+    /// senses still to be processed; else one held in a cage in the building `me` is in, on its
+    /// floor, within 180 units, still to be processed.
+    /// To be processed (F047535): one with no owner, always; one with an owner (Character
+    /// +0x330 a handle, its state +0xe0 a faction) only when not carried, not dead, not an
+    /// animal, the owner allied to `me`'s faction (F041495), none other of `me`'s squad having
+    /// it as its plan's target (F028562's reservation count, F052a3b) and, unless it is
+    /// escaping or freed (state 2 / 3), not both shaved (vtable 0x3e0) and looking a slave to
+    /// `me` (F038710, `looks_slave_to`).
+    /// (assumption) The owner: the slave's owner faction, else a prisoner's cage's faction.
+    /// The reservation: another of `me`'s platoon whose orders, plan or queue targets it. The
+    /// sensed (F046505 over the sensor's entries with flags 0x60 and none of 0x110): within
+    /// 1500 units and seen.
     fn slave_watch_target(&self, me: usize) -> Option<usize> {
         if self.folk[me].prison.is_some() {
             return None;
         }
         let mine = self.folk[me].faction.clone()?;
         let at = self.folk[me].mover.position_units();
+        let squad = self.folk[me].platoon;
+        let reserved = |x: usize| {
+            let aims = |t: &kenshi_ai::task_system::Task<crate::sim::Target>| t.target == crate::sim::Target::Person(x);
+            squad.is_some()
+                && self.folk.iter().enumerate().any(|(o, q)| {
+                    o != me && o != x && q.platoon == squad && (q.ai.orders.iter().any(aims) || q.ai.current.as_ref().is_some_and(aims) || q.ai.queue.iter().any(aims))
+                })
+        };
         let to_process = |c: usize| {
             let p = &self.folk[c];
-            let Some(s) = p.slave.as_ref() else { return false };
-            if p.carried_by.is_some() || p.race.is_some() || p.dead || !self.allied(&mine, &s.faction) {
+            let owner = p.slave.as_ref().map(|s| s.faction.clone()).or_else(|| p.prison.as_ref().map(|pr| pr.faction.clone()));
+            let Some(owner) = owner else { return true };
+            if p.carried_by.is_some() || p.dead || p.race.is_some() || !self.allied(&mine, &owner) || reserved(c) {
                 return false;
             }
-            !(s.state == crate::slavery::IS_SLAVE && p.shaved)
+            let state = self.slave_state(c);
+            state == crate::slavery::ESCAPING_SLAVE || state == crate::slavery::EX_SLAVE || !(p.shaved && self.looks_slave_to(me, c))
         };
         let sensed = (0..self.folk.len()).find(|&c| {
             let q = self.folk[c].mover.position_units();
-            c != me && self.folk[c].slave.is_some() && (q[0] - at[0]).hypot(q[2] - at[2]) < 1500.0 && to_process(c) && self.can_see(me, c)
+            c != me && self.slave_state(c) != 0 && (q[0] - at[0]).hypot(q[2] - at[2]) < 1500.0 && to_process(c) && self.can_see(me, c)
         });
         sensed.or_else(|| {
             let inside = self.folk[me].inside?;
+            let floor = self.law_state.floor(me);
             (0..self.folk.len()).find(|&c| {
                 let p = &self.folk[c];
                 let q = p.mover.position_units();
-                c != me && p.prison.as_ref().is_some_and(|pr| !pr.out) && p.inside == Some(inside) && (q[0] - at[0]).powi(2) + (q[1] - at[1]).powi(2) + (q[2] - at[2]).powi(2) <= 32400.0 && to_process(c)
+                c != me
+                    && p.prison.as_ref().is_some_and(|pr| !pr.out)
+                    && p.inside == Some(inside)
+                    && self.law_state.floor(c) == floor
+                    && (q[0] - at[0]).powi(2) + (q[1] - at[1]).powi(2) + (q[2] - at[2]).powi(2) <= 32400.0
+                    && to_process(c)
             })
         })
     }
 
     /// F038711: whether `x` looks like a slave to `me`'s faction: no animal, no diplomat or law
     /// enforcer; unless the faction "allow slaves weapons" no weapon in hand or worn; its body
-    /// armour and trousers none or slave things ("stigma" 6) and locked shackles worn.
-    /// (assumption) The rest of F038711's tests (the faction's "slave clothing" list
-    /// otherwise) are not ported.
+    /// armour (slot 5) and trousers (slot 6) none, slave things ("stigma" 6) or of the
+    /// faction's "slave clothing" (FACTION +0x240's list, F038710); then locked shackles worn
+    /// (slot 9, the item's vtable 0x2f0: its lock).
+    /// With no shackles, a shaved one (vtable 0x3e0) whose body armour is a locked one (its
+    /// vtable 0x2f0: plain Armour's F022618 answers none, LockedArmour's its lock) looks a slave.
+    /// (assumption) The weapons test as F038666's (F038710 asks vtable 0x3c0 and F0156c2 of
+    /// each item F048833 lists). A locked item ("is locked") as LockedArmour, and any locked
+    /// item worn as the shackles (`shackles_lock`).
     fn looks_slave_to(&self, me: usize, x: usize) -> bool {
         let p = &self.folk[x];
         if p.race.is_some() || matches!(self.npc_class(x), 1 | 5) {
             return false;
         }
-        let allowed = self.folk[me].faction.as_deref().and_then(|f| self.data.get(f)).is_some_and(|f| f.bools.get("allow slaves weapons").copied().unwrap_or(false));
+        let faction = self.folk[me].faction.as_deref().and_then(|f| self.data.get(f));
+        let allowed = faction.is_some_and(|f| f.bools.get("allow slaves weapons").copied().unwrap_or(false));
         if !allowed && self.armed(x) {
             return false;
         }
         let worn = |slot: i32| p.inventory.sections.iter().find(|s| s.slot == slot && s.is_equipment()).and_then(|s| s.items.first()).map(|pl| pl.item.record.clone());
-        let slave_thing = |r: &String| self.data.get(r).and_then(|d| d.ints.get("stigma").copied()) == Some(6);
-        worn(5).is_none_or(|r| slave_thing(&r)) && worn(6).is_none_or(|r| slave_thing(&r)) && self.shackles_lock(x).is_some()
+        let clothing = faction.map_or(&[][..], |f| f.refs("slave clothing"));
+        let slave_thing = |r: &String| self.data.get(r).and_then(|d| d.ints.get("stigma").copied()) == Some(6) || clothing.iter().any(|c| &c.0 == r);
+        if !(worn(5).is_none_or(|r| slave_thing(&r)) && worn(6).is_none_or(|r| slave_thing(&r))) {
+            return false;
+        }
+        let locked = |r: &String| self.data.get(r).is_some_and(|d| d.bools.get("is locked").copied().unwrap_or(false));
+        self.shackles_lock(x).is_some() || (p.shaved && worn(5).is_some_and(|r| locked(&r)))
     }
 
     /// Whether `id` has a weapon in hand or worn (F038666's test).
@@ -2535,9 +3188,11 @@ impl Sim {
         v.arms_lost = (0..n).map(|i| self.limb_lost(i, 0) && self.limb_lost(i, 1)).collect();
         v.faction = (0..n).map(|i| self.faction_id(i)).collect();
         v.in_building = self.folk.iter().map(|p| p.inside.is_some()).collect();
+        v.robot = (0..n).map(|i| self.arena.f[i].body.robot).collect();
         // the carriers' take on whom they carry (F044470), and F038580 of it
         v.friends.clear();
         v.intruder_out = vec![true; n];
+        v.cage_score = (0..n).map(|i| if self.folk[i].carrying.is_some() { self.cage_score(i) } else { 0.0 }).collect();
         for me in 0..n {
             if let Some(c) = self.folk[me].carrying {
                 let friend = self.takes_for_friend(me, c, true);
@@ -2627,10 +3282,61 @@ impl Sim {
     /// - Processing slave (182, Task_ProcessNewSlave): `begin_processing`, done once processed;
     /// - Stand still dammit! (64, Task_MakeTargetStandStill): the target stops.
     ///
-    /// A step whose target is gone (dead, or carried by another) is given up.
+    /// A step whose target is gone (dead, or carried by another) is given up. One still lifting
+    /// the body it took (`Person::lifting`, the clip under 0.95) runs none yet: Kenshi's
+    /// Task_LiftSomething is its task until then (F031324 ends it at 0.95, F036886), and the
+    /// lift holds it still each update (movement vtable 0x98), so a step started under it would
+    /// have its path stopped (Take intruder outside then found no path and put the body down).
+    /// @fn F031231
+    /// @fn F031229
+    /// @fn F031230
+    ///
+    /// Task_SleepOnFloor (Sleeping on ground 175, Hiding 261), which never ends on its own:
+    /// its start (F031231) faces the sleeper a random way (two rand01 draws over -1 .. 1, x and
+    /// z, normalised) and sets the state object's +0xb4 to 1, or 2 for Hiding (+0xa3); each
+    /// update (F031229) holds it still and takes it out of any bed it lies in (its place let
+    /// go); its end (F031230, and the stop F031226) sets +0xb4 back to 0.
+    /// (not ported) The clip's random start (+0xa4) and the state's +0xc0 time stamp (also
+    /// written by Task_UseBed F031221; no reader found by a scan of the state's +0xc0): the
+    /// sim plays no clip time here.
+    fn floor_sleep_tick(&mut self) {
+        for me in 0..self.folk.len() {
+            let task = self.folk[me].ai.queue.first().map(|s| s.task).filter(|&t| t == SLEEPING_ON_GROUND || t == HIDING);
+            let p = &self.folk[me];
+            let Some(task) = task.filter(|_| !p.dead && !p.down) else {
+                if p.floor_sleep != 0 {
+                    self.folk[me].floor_sleep = 0;
+                }
+                continue;
+            };
+            if p.floor_sleep == 0 {
+                let (x, z) = (self.rng.uniform() * 2.0 - 1.0, self.rng.uniform() * 2.0 - 1.0);
+                let l = x.hypot(z);
+                let p = &mut self.folk[me];
+                if l > 0.0 {
+                    p.facing = [x / l, 0.0, z / l];
+                }
+                p.floor_sleep = if task == HIDING { 2 } else { 1 };
+                p.started = true;
+            }
+            if self.folk[me].bed.is_some() {
+                self.get_out_of_bed(me);
+            }
+            let p = &mut self.folk[me];
+            kenshi_char::movement::stop(&mut p.mover, &mut p.pathing);
+            p.straight = None;
+        }
+    }
+
     pub fn law_tasks_tick(&mut self, dt: f32) {
         use crate::sim::Target;
-        let ids: Vec<usize> = self.folk.iter().filter(|p| !p.dead && !p.down && p.ai.queue.first().is_some_and(|s| LAW_RUNNABLE.contains(&s.task))).map(|p| p.id).collect();
+        self.floor_sleep_tick();
+        let ids: Vec<usize> = self
+            .folk
+            .iter()
+            .filter(|p| !p.dead && !p.down && !(p.lifting > 0.0 && p.carrying.is_some()) && p.ai.queue.first().is_some_and(|s| LAW_RUNNABLE.contains(&s.task)))
+            .map(|p| p.id)
+            .collect();
         for me in ids {
             let Some(step) = self.folk[me].ai.queue.first().cloned() else { continue };
             if std::env::var("KENSHI_LAW_DEBUG").is_ok() && !self.law_state.task_time.contains_key(&me) {
@@ -2639,7 +3345,7 @@ impl Sim {
             let done = |sim: &mut Sim| {
                 // the step may already be gone (the plan cleared while it ran)
                 if !sim.folk[me].ai.queue.is_empty() {
-                    sim.folk[me].ai.queue.remove(0);
+                    sim.folk[me].ai.pop_front_task();
                 }
                 sim.folk[me].started = false;
                 sim.law_state.task_time.remove(&me);
@@ -2900,7 +3606,7 @@ mod tests {
     fn noise() {
         let n = |speed: f32, stealth: f32| Noise { sneaking: true, speed, own_speed: 30.0, stealth, ..Default::default() };
         let me = Noise::default();
-        let heard = |n: &Noise, d: f32| (0..2000).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &me, d * d, n, |_| true)).count();
+        let heard = |n: &Noise, d: f32| (0..2000).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &me, d * d, n, false, |_| true)).count();
         // sneaking: lerp(stealth, 450, 80), halved for the awake: 225 at no stealth
         assert_eq!(n(0.0, 0.0).radius(), 450.0);
         assert!(heard(&n(0.0, 0.0), 200.0) > 0);
@@ -2908,6 +3614,9 @@ mod tests {
         // the stealthier, the less
         assert!(heard(&n(30.0, 0.8), 20.0) < heard(&n(30.0, 0.0), 20.0));
         assert_eq!(heard(&n(30.0, 1.0), 20.0), 0);
+        // noticed (the entry's +0x3c running, F046543's 5 s): the chance doubled
+        let noticed = (0..2000).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &me, 100.0 * 100.0, &n(0.0, 0.0), true, |_| true)).count();
+        assert!(noticed > heard(&n(0.0, 0.0), 100.0) * 3 / 2);
         // a dust storm at full strength: a quarter
         assert_eq!(Noise { weather: (crate::hazards::WA_DUST, 1.0), ..n(0.0, 0.0) }.radius(), 112.5);
         // fighting: lerp(speed / own speed, 350, 600), heard at once in the same building
@@ -2917,19 +3626,51 @@ mod tests {
         assert_eq!(heard(&f, 240.0), 0);
         // in another building: only fighting, one of the two outdoors, a quarter (shut: an eighth)
         let inside = Noise { inside: Some(3), ..f };
-        let roll = |shut: bool, d: f32| (0..200).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &me, d * d, &inside, |_| !shut)).count();
+        let roll = |shut: bool, d: f32| (0..200).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &me, d * d, &inside, false, |_| !shut)).count();
         assert!(roll(false, 100.0) > 0);
         assert_eq!(roll(false, 120.0), 0);
         assert_eq!(roll(true, 60.0), 0);
-        assert_eq!(hear_roll(1, 2, 0.0, &Noise { inside: Some(4), ..me }, 1.0, &inside, |_| true), false);
+        assert_eq!(hear_roll(1, 2, 0.0, &Noise { inside: Some(4), ..me }, 1.0, &inside, false, |_| true), false);
         // neither sneaking nor fighting: not by noise; two of the player's: within 1000
         assert_eq!(heard(&Noise { sneaking: false, ..n(30.0, 0.0) }, 20.0), 0);
         let pl = Noise { player: true, ..Default::default() };
-        assert!(hear_roll(1, 2, 0.0, &pl, 999.0 * 999.0, &pl, |_| true));
+        assert!(hear_roll(1, 2, 0.0, &pl, 999.0 * 999.0, &pl, false, |_| true));
         // the line of sight: clear with no solids
-        assert!(sight_line(&None, [0.0; 3], [100.0, 0.0, 0.0], false, false));
+        assert!(sight_line(&None, [0.0; 3], [100.0, 0.0, 0.0], false, false, None));
         assert!(!sight_cast(&me, &Noise::default()));
         assert!(sight_cast(&me, &pl));
+        // F044452 / F028552: an observer whose squad is in no town sees one whose squad is in a
+        // town without the line
+        assert!(!sight_cast(&me, &Noise { in_town: true, ..pl }));
+        assert!(sight_cast(&Noise { in_town: true, ..me }, &Noise { in_town: true, ..pl }));
+        // the floors (F046538): another floor only fighting, at most one apart, not in a
+        // cavernous building; fighting on another floor is rolled, not heard at once
+        assert_eq!(heard(&Noise { floor: 1, ..n(0.0, 0.0) }, 20.0), 0);
+        assert!(heard(&Noise { floor: 1, ..f }, 100.0) > 0);
+        assert!(heard(&Noise { floor: 1, ..f }, 100.0) < 2000);
+        assert_eq!(heard(&Noise { floor: 2, ..f }, 20.0), 0);
+        let cave = Noise { inside: Some(3), cavernous: true, ..me };
+        let fin = Noise { inside: Some(3), ..f };
+        let roll_in = |o: &Noise, n: &Noise| (0..200).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, o, 100.0, n, false, |_| true)).count();
+        assert_eq!(roll_in(&cave, &Noise { floor: 1, ..fin }), 0);
+        assert!(roll_in(&Noise { cavernous: false, ..cave }, &Noise { floor: 1, ..fin }) > 0);
+        assert_eq!(roll_in(&cave, &fin), 200);
+        // asleep (F046538): the whole radius, half of what it hears not heard after all, the
+        // player's sneakers almost waking it; a fight beside it heard at once
+        let bed = Noise { asleep: true, lying: true, ..me };
+        let sleep = |n: &Noise, d: f32| (0..2000).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &bed, d * d, n, false, |_| true)).count();
+        assert_eq!(heard(&n(0.0, 0.0), 230.0), 0);
+        assert!(sleep(&n(0.0, 0.0), 230.0) > 0);
+        assert!(sleep(&n(0.0, 0.0), 100.0) < heard(&n(0.0, 0.0), 100.0) * 3 / 4);
+        let woke = (0..2000).filter(|&w| hear(1, 2, w as f32 * 2.0, &bed, 100.0, &Noise { player: true, ..n(0.0, 0.0) }, false, |_| true).1).count();
+        assert!(woke > 0);
+        assert!((0..2000).all(|w| !hear(1, 2, w as f32 * 2.0, &bed, 100.0, &n(0.0, 0.0), false, |_| true).1));
+        assert_eq!(sleep(&f, 100.0), 2000);
+        // hiding (Task_SleepOnFloor's +0xb4 2): the whole radius, every roll that hears kept
+        let hide = Noise { lying: true, ..me };
+        let hid = |n: &Noise, d: f32| (0..2000).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &hide, d * d, n, false, |_| true)).count();
+        assert!(hid(&n(0.0, 0.0), 230.0) > 0);
+        assert!(hid(&n(0.0, 0.0), 230.0) > sleep(&n(0.0, 0.0), 230.0));
     }
 
     #[test]
@@ -2941,11 +3682,77 @@ mod tests {
         let o = [1000.0, 0.0, 0.0];
         let obs: Obstacles = Some((std::sync::Arc::new(w), o));
         let at = |x: f32| [x + 1000.0, 0.0, 0.0];
-        assert!(sight_line(&obs, at(0.0), at(40.0), false, false));
-        assert!(!sight_line(&obs, at(0.0), at(100.0), false, false));
+        assert!(sight_line(&obs, at(0.0), at(40.0), false, false, None));
+        assert!(!sight_line(&obs, at(0.0), at(100.0), false, false, None));
         // the hit within 2 of the target does not block; nor the cage of a caged one
-        assert!(sight_line(&obs, at(0.0), at(49.0), false, false));
-        assert!(sight_line(&obs, at(0.0), at(60.0), true, false));
-        assert!(!sight_line(&obs, at(0.0), at(100.0), true, false));
+        assert!(sight_line(&obs, at(0.0), at(49.0), false, false, None));
+        assert!(sight_line(&obs, at(0.0), at(60.0), true, false, None));
+        assert!(!sight_line(&obs, at(0.0), at(100.0), true, false, None));
+        // manning a turret (F046499, Character +0x258 set): none within 40 seen; the eye 40
+        // along the facing, past a wall between it and the target
+        let east = Some([1.0, 0.0, 0.0]);
+        assert!(!sight_line(&None, at(0.0), at(30.0), false, false, east));
+        assert!(sight_line(&None, at(0.0), at(45.0), false, false, east));
+        assert!(sight_line(&obs, at(60.0), at(0.0), false, false, Some([-1.0, 0.0, 0.0])));
+        assert!(sight_line(&obs, at(45.0), at(100.0), false, false, east));
+        // the query's groups: foliage (14) blocks one in a building (0x87fde44), not one outdoors
+        // (0x87f9e04, its building handle NULL_ITEM)
+        let s = kenshi_physics::world::Solids::new(&[Shape { pose: Pose { rows: Pose::IDENTITY.rows, pos: [50.0, 0.0, 0.0] }, kind: ShapeKind::Box([2.0, 100.0, 100.0]) }]);
+        let w = kenshi_physics::world::StaticWorld::grouped([(bevy::math::Affine3A::IDENTITY, &s, 14)]);
+        let bush: Obstacles = Some((std::sync::Arc::new(w), o));
+        assert!(sight_line(&bush, at(0.0), at(100.0), false, false, None));
+        assert!(!sight_line(&bush, at(0.0), at(100.0), false, true, None));
+    }
+
+    #[test]
+    fn floors() {
+        use kenshi_io::nxu::{Pose, Shape, ShapeKind};
+        // F050489: the floors', stairs', furniture's and passable parts' groups
+        assert_eq!([2, 9, 10, 11, 12, 14, 15, 16, 18, 19, 22, 23, 26, 27, 28, 31].map(group_floor), [0, 0, 1, 2, 3, 0, 0, 1, 3, 0, 3, 0, 3, 4, 0, 3]);
+        // a building's ground floor (group 9, top at y 0) and first floor (group 10, top at
+        // y 40) over x, z -100 .. 100; stairs (group 16) at x 150, top at y 20 (origin 1000 off)
+        let slab = |y: f32, x: f32| kenshi_physics::world::Solids::new(&[Shape { pose: Pose { rows: Pose::IDENTITY.rows, pos: [x, y - 1.0, 0.0] }, kind: ShapeKind::Box([100.0, 1.0, 100.0]) }]);
+        let (ground, upper, stairs) = (slab(0.0, 0.0), slab(40.0, 0.0), slab(20.0, 250.0));
+        let id = bevy::math::Affine3A::IDENTITY;
+        let w = kenshi_physics::world::StaticWorld::grouped([(id, &ground, 9), (id, &upper, 10), (id, &stairs, 16)]);
+        let obs: Obstacles = Some((std::sync::Arc::new(w), [1000.0, 0.0, 0.0]));
+        let at = |x: f32, y: f32| [x + 1000.0, y, 0.0];
+        // F040642: the first solid under the feet (the ray starts 20 over them)
+        assert_eq!(ground_group(&obs, at(0.0, 0.0), true, None, true), Some(9));
+        assert_eq!(ground_group(&obs, at(0.0, 40.0), true, None, true), Some(10));
+        assert_eq!(ground_group(&obs, at(250.0, 20.0), true, None, true), Some(16));
+        assert_eq!(ground_group(&obs, at(500.0, 0.0), true, None, true), None);
+        // outdoors the ground is met first when over the solid
+        assert_eq!(ground_group(&obs, at(0.0, 40.0), false, Some(30.0), true), Some(10));
+        assert_eq!(ground_group(&obs, at(0.0, 0.0), false, Some(10.0), true), Some(GROUND_GROUP));
+        assert_eq!(ground_group(&obs, at(500.0, 0.0), false, Some(0.0), true), Some(GROUND_GROUP));
+        // the body's height (CharMovement +0xc8): the hit's, from a mover up to 20 under it (a
+        // stair's navmesh slope under its steps) as from one over it
+        assert_eq!(ground_ray(&obs, at(250.0, 5.0), false, Some(0.0), true), Some((20.0, 16)));
+        assert_eq!(ground_ray(&obs, at(250.0, 25.0), false, Some(0.0), true), Some((20.0, 16)));
+        // a solid under the ground's height outdoors gives way to the ground for one on screen
+        // (+0x1a9), even with the ground over the ray's start; off screen the solid's group
+        // stands; inside the ground is not met
+        assert_eq!(ground_ray(&obs, at(0.0, 5.0), false, Some(30.0), true), Some((30.0, GROUND_GROUP)));
+        assert_eq!(ground_group(&obs, at(0.0, 5.0), false, Some(30.0), false), Some(9));
+        assert_eq!(ground_group(&obs, at(0.0, 5.0), true, Some(30.0), true), Some(9));
+        // none headless
+        assert_eq!(ground_group(&None, at(0.0, 40.0), true, None, true), None);
+        // F044084: furniture on the first floor, on the stairs
+        assert_eq!(furniture_floor(&obs, at(0.0, 40.0)), 1);
+        assert_eq!(furniture_floor(&obs, at(250.0, 20.0)), 1);
+        assert_eq!(furniture_floor(&obs, at(0.0, 0.0)), 0);
+        // one upstairs does not hear one sneaking downstairs right under it; one fighting there
+        // it hears on a roll (F046538)
+        let floor = |y: f32| group_floor(ground_group(&obs, at(0.0, y), true, None, true).unwrap());
+        let up = Noise { inside: Some(3), floor: floor(40.0), ..Default::default() };
+        let sneak = Noise { inside: Some(3), floor: floor(0.0), sneaking: true, own_speed: 30.0, ..Default::default() };
+        let fight = Noise { fighting: true, speed: 30.0, ..sneak };
+        assert_eq!((up.floor, sneak.floor), (1, 0));
+        let heard = |n: &Noise| (0..400).filter(|&w| hear_roll(1, 2, w as f32 * 2.0, &up, 40.0 * 40.0, n, false, |_| true)).count();
+        assert_eq!(heard(&sneak), 0);
+        assert!(heard(&Noise { floor: 1, ..sneak }) > 0);
+        assert!(heard(&fight) > 0 && heard(&fight) < 400);
+        assert_eq!(heard(&Noise { floor: 1, ..fight }), 400);
     }
 }

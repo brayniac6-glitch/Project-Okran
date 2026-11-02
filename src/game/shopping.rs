@@ -168,7 +168,7 @@ pub fn item_function(data: &GameDataContainer, record: &str) -> i32 {
 impl Sim {
     /// Whether container `k` is a shop counter (its record's functionality BF_SHOP).
     pub fn is_counter(&self, k: usize) -> bool {
-        self.boxes.get(k).and_then(|b| self.data.get(&b.at.record)).and_then(|r| kenshi_world::furniture::functionality(&self.data, r)).is_some_and(|f| f.0 == BF_SHOP)
+        self.boxes.get(k).filter(|b| !b.gone).and_then(|b| self.data.get(&b.at.record)).and_then(|r| kenshi_world::furniture::functionality(&self.data, r)).is_some_and(|f| f.0 == BF_SHOP)
     }
 
     /// The towns' shop counters with what their stock sells (F051401's candidates: a shop
@@ -387,7 +387,7 @@ impl Sim {
             }
             // done (+0x26c) after a purchase, else ended (F036890)
             if visit.bought {
-                p.ai.queue.remove(0);
+                p.ai.pop_front_task();
             } else {
                 p.ai.queue.clear();
             }

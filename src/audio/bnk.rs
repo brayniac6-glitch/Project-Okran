@@ -25,6 +25,8 @@ pub struct Bank {
     pub objects: Vec<Object>,
     /// Object id -> its index in `objects`.
     pub by_id: HashMap<u32, usize>,
+    /// The STMG chunk's bytes (Init.bnk: state and switch groups, game parameters).
+    pub stmg: Option<Range<usize>>,
 }
 
 fn u32le(d: &[u8], o: usize) -> Option<u32> {
@@ -48,6 +50,7 @@ impl Bank {
                 b"DIDX" => didx = Some(body),
                 b"DATA" => data = Some(body),
                 b"HIRC" => hirc = Some(body),
+                b"STMG" => b.stmg = Some(body),
                 _ => {}
             }
             o += 8 + size;

@@ -5,6 +5,7 @@
 //!   has mounted buildings." / "There are still items in the inventory, they will be lost. Are
 //!   you sure you want to destroy this building?" / "Dismantling this building will destroy all
 //!   furniture. Do you want to continue?" / "Are you sure?";
+//! - buying a town's building for sale (F044618): "Do you want to buy this building for c.n?";
 //! - notes the game gives (a save that failed, F034848).
 //!
 //! (assumption) The buttons' captions (Yes, No, OK) and which of the three buttons a question
@@ -22,6 +23,8 @@ pub enum Question {
     Dismantle { ids: Vec<usize>, building: usize, furniture: bool },
     /// Person `id` dismissed from the faction (F035103).
     Dismiss(usize),
+    /// Town building (placement) `p` bought (F044619).
+    BuyBuilding(usize),
     /// Nothing (a note, OK alone).
     Note,
 }
@@ -73,7 +76,7 @@ pub fn ask_dismantle(boxes: &mut MessageBoxes, game: &Game, ids: Vec<usize>, b: 
 }
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,6 +143,11 @@ pub fn update(
                         if let Some(g) = game.as_mut() {
                             g.sim.dismiss(id);
                             g.selected.retain(|&s| s != id);
+                        }
+                    }
+                    Question::BuyBuilding(p) => {
+                        if let Some(g) = game.as_mut() {
+                            g.sim.buy_building(p);
                         }
                     }
                     Question::Note => {}

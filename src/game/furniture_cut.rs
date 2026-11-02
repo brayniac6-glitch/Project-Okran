@@ -1,7 +1,8 @@
 //! The navmesh cut round the towns' furniture: Kenshi gives each furniture BUILDING a "path
 //! mode" (0 NAVMESH_IGNORE, 1 NAVMESH_PROJECTED, 2 NAVMESH_OBSTACLE, 3 NAVMESH_WALKABLE); those of
-//! 1 and 2 (beds, tables, counters, storage, machines) are cut out of the navmesh, so characters
-//! walk round them, inside buildings too ([`kenshi_world::navcut`]).
+//! 1 and 2 (beds, tables, counters, storage, machines) are left out of the navmesh, so characters
+//! walk round them: the shipped tiles were made without them ([`in_tiles`]); the others are cut
+//! out, inside buildings too ([`kenshi_world::navcut`]).
 //! (stand-in) Cut by their parts' collision as [`kenshi_render::zone::building_footprints`]
 //! gives it (the meshes' bounds for a part without one), not Havok's projection.
 
@@ -26,24 +27,39 @@ pub fn furniture_key(k: usize) -> (i64, i64) {
     (-3, k as i64)
 }
 
-/// How many faces a spot must reach to count as open (not shut in).
+/// How many faces a spot must reach to count as open (not shut in): the debug report's test.
 const OPEN_FACES: usize = 300;
 
-/// Cut the navmesh round the sim's furniture, each piece under its own key
-/// ([`furniture_key`]). (stand-in for the Havok character squeezing through) A spot people go to
-/// (a node, a piece of furniture's place to use it) that the cut shuts in (tightly packed
-/// furniture: a shopkeeper behind the counter) has the furniture round it left uncut. Returns
-/// (pieces cut, pieces left uncut).
+/// Whether the shipped navmesh tiles already leave a piece out: no face straight under its
+/// middle (a ray from 0.5 m above it, 1 m each way; `NavWorld::vertical_face`). Kenshi made the
+/// tiles with the towns' furniture in them: its NavMeshGenerator takes every object of "path
+/// mode" 1 / 2 as an obstacle (F032552 / F032553, 3 NAVMESH_WALKABLE as ground), and at a
+/// zone's load it only streams the tiles in (F032233 / F032234): the furniture of the towns'
+/// buildings matched in the tile is never cut again. (Checked: in the Hub 33 of its 34 pieces
+/// of path mode 1 / 2 stand over no face of the tiles, the furn_baked example.)
+pub fn in_tiles(nav: &kenshi_world::navmesh::NavWorld, position: [f32; 3]) -> bool {
+    let p = position.map(|v| v * METRES);
+    nav.vertical_face([p[0], p[1] + 0.5, p[2]], 1.0).is_none()
+}
+
+/// Cut the navmesh round the sim's furniture the tiles do not hold already ([`in_tiles`]),
+/// each piece under its own key ([`furniture_key`]). (stand-in) A piece standing on a face of
+/// the tiles (a building the tile lacks or holds otherwise, whose navmesh Kenshi makes as it
+/// loads, F032233 -> NavMeshGenerator F032563 with F032552's obstacles) is cut by its parts'
+/// collision; (stand-in for that generation round the Havok character) a spot people go to
+/// (a node, a piece of furniture's place to use it) that this cut shuts in has the cut
+/// furniture round it left uncut. Returns (pieces cut, pieces the tiles hold).
 pub fn cut_furniture(sim: &mut Sim, res: &Resources, root: &Path, next: &mut u32, only_cages: bool) -> (usize, usize) {
     let t0 = std::time::Instant::now();
-    let each = furniture_cutters_each(sim, res, root, next, only_cages);
-    let t_shapes = t0.elapsed().as_secs_f64();
-    // the spots, and whether each was open before
+    let mut each = furniture_cutters_each(sim, res, root, next, only_cages);
+    let all = each.len();
+    each.retain(|(k, _)| !in_tiles(&sim.nav, sim.furn[*k].position));
+    let held = all - each.len();
+    // the spots, and whether each was open before (reached by a person: no gap narrower than
+    // one, 0.4 m of radius, the path search's rule)
     let spots: Vec<[f32; 3]> = sim.approach.iter().chain(sim.furniture_approach.iter()).map(|p| p.map(|v| v * METRES)).collect();
-    // (reached by a person: no gap narrower than one, 0.4 m of radius, the path search's rule)
     let open = |nav: &kenshi_world::navmesh::NavWorld, p: [f32; 3]| nav.closest_point(p, 1.0).is_none_or(|(f, _)| nav.flood_wide(f, OPEN_FACES, 0.4) >= OPEN_FACES);
-    let before: Vec<bool> = spots.iter().map(|p| open(&sim.nav, *p)).collect();
-    let t_before = t0.elapsed().as_secs_f64();
+    let before: Vec<bool> = if each.is_empty() { vec![] } else { spots.iter().map(|p| open(&sim.nav, *p)).collect() };
     // each piece's box (x, z metres) for finding those round a spot
     let boxes: Vec<(usize, [f32; 4])> = each
         .iter()
@@ -59,7 +75,6 @@ pub fn cut_furniture(sim: &mut Sim, res: &Resources, root: &Path, next: &mut u32
         .collect();
     let n = each.len();
     sim.nav.add_cutters_many(each.into_iter().map(|(k, c)| (furniture_key(k), c)).collect());
-    let t_cut = t0.elapsed().as_secs_f64();
     let mut freed: HashSet<usize> = HashSet::new();
     let gap = |b: &[f32; 4], p: &[f32; 3]| {
         let dx = (b[0] - p[0]).max(p[0] - b[2]).max(0.0);
@@ -69,6 +84,9 @@ pub fn cut_furniture(sim: &mut Sim, res: &Resources, root: &Path, next: &mut u32
     // a few rounds freeing the piece nearest each spot still shut in, then (the last) every
     // piece within 2 m of one
     for round in 0..5 {
+        if before.is_empty() {
+            break;
+        }
         let mut free = Vec::new();
         for (i, p) in spots.iter().enumerate() {
             if !before[i] || open(&sim.nav, *p) {
@@ -89,16 +107,16 @@ pub fn cut_furniture(sim: &mut Sim, res: &Resources, root: &Path, next: &mut u32
         sim.nav.remove_cutters_many(&free);
     }
     if std::env::var("KENSHI_NAV_DEBUG").is_ok() {
+        let shut = spots.iter().filter(|p| !open(&sim.nav, **p)).count();
         eprintln!(
-            "furniture cut: {n} pieces, {} left uncut to keep spots open; {} spots; shapes {t_shapes:.1} s, spots {:.1} s, cut {:.1} s, freeing {:.1} s",
+            "furniture cut: {} pieces ({n} cut, {} of them left uncut to keep spots open), {held} held by the tiles; {} spots, {shut} shut in; {:.1} s",
+            all,
             freed.len(),
             spots.len(),
-            t_before - t_shapes,
-            t_cut - t_before,
-            t0.elapsed().as_secs_f64() - t_cut
+            t0.elapsed().as_secs_f64()
         );
     }
-    (n, freed.len())
+    (n - freed.len(), held)
 }
 
 /// Each piece of furniture's cutters (`furniture_cutters`), by its index.
@@ -107,7 +125,8 @@ fn furniture_cutters_each(sim: &mut Sim, res: &Resources, root: &Path, next: &mu
     let mut shapes: HashMap<String, Vec<Vec<Vec3>>> = HashMap::new();
     for k in 0..sim.furn.len() {
         let f = sim.furn[k].clone();
-        if only_cages && f.function != BF_CAGE {
+        // (destroyed with a bought building's interior, F037770: nothing to cut)
+        if f.gone || (only_cages && f.function != BF_CAGE) {
             continue;
         }
         let Some(b) = sim.data.get(&f.record) else { continue };

@@ -13,6 +13,7 @@ path = "lib.rs"
 kenshi-io = { path = "../io" }
 kenshi-data = { path = "../data" }
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }
+smallvec = "1"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "tga"] }

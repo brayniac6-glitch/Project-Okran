@@ -6,6 +6,7 @@
 # (default 4). The runs use a scratch APPDATA under <out_dir>, never the user's own. The Kenshi
 # install is KENSHI_INSTALL, else Steam's. A run that fails or times out (CHECKS_TIMEOUT
 # seconds, default 1800) says so on its last line ("exit N").
+# The runs load Kenshi's base data only (KENSHI_NO_MODS=1), never the install's mods.
 # The baseline of main is in tools/checks_baseline/.
 out=$1
 [ -z "$out" ] && { echo "usage: checks.sh <out_dir>"; exit 1; }
@@ -39,6 +40,9 @@ export TEMP TMP
 # the debug switches the runs print with, and nothing else of the caller's
 for v in $(env | grep -o "^KENSHI_[A-Z_]*" | grep -v "^KENSHI_INSTALL$"); do unset "$v"; done
 unset BENCH_TRACE BENCH_DUMP BENCH_DUMP_SAVE BENCH_TOWNS CENSUS_IDLE CENSUS_STALLED CENSUS_OFFMESH CENSUS_TRACE_TICKS
+# plain Kenshi: the base data only, none of the player's mods (src/io/mods.rs), so the results
+# don't depend on which mods the install has enabled
+export KENSHI_NO_MODS=1
 
 # Lines and fields that are wall-clock timings, not results.
 strip() {

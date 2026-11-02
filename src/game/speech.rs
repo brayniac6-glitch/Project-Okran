@@ -271,7 +271,7 @@ impl Sim {
 
     /// (assumption) Whether `id` counts `other` an ally (Character vtable 0x3f0): its faction's
     /// ally (F041495), or its squad's temporary ally.
-    fn counts_ally(&self, id: usize, other: usize) -> bool {
+    pub fn counts_ally(&self, id: usize, other: usize) -> bool {
         let mine = self.folk[id].faction.as_deref().and_then(|f| self.relations.get(f));
         mine.is_some_and(|r| r.is_ally(self.faction_key(other).as_deref())) || self.has_short(id, other, kenshi_ai::PerceptionShortTerm::StTemporaryAlly)
     }

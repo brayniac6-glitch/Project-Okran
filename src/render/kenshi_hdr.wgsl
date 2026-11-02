@@ -10,7 +10,7 @@
 struct HdrParams {
     // frameTime, MIN_LUMINANCE, MAX_LUMINANCE, AUTOEXP_ADAPTATION_RATE
     a: vec4<f32>,
-    // EXPOSURE_KEY
+    // EXPOSURE_KEY, the character editor's plain output (1: no HDR, exposure 1)
     b: vec4<f32>,
 }
 
@@ -67,7 +67,7 @@ fn adapt_luminance(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let c = textureSample(in_rtt, lin, in.uv).rgb;
     // CalcExposedColor: exp2(log2(max(key / lum, 0.001)))
-    let exposure = max(p.b.x / adapted(), 0.001);
+    let exposure = select(max(p.b.x / adapted(), 0.001), 1.0, p.b.y > 0.5);
     return vec4<f32>(clamp(c * exposure, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 

@@ -32,5 +32,5 @@ lines = [
 ]
 for title, ms in sections:
     lines.append(f'| {title} | {score(ms) / len(ms):.0%} | {ms.count("x")} | {ms.count("~")} | {ms.count(" ")} |')
-path.write_text(head + marker + '\n' + '\n'.join(lines) + '\n' + rest, encoding='utf-8')
+path.write_bytes((head + marker + '\n' + '\n'.join(lines) + '\n' + rest).encode('utf-8'))
 print('\n'.join(lines))

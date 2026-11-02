@@ -377,8 +377,11 @@ impl Sim {
     /// that holds is no enemy when it is `me`'s faction's prisoner (F030709) or its owners are
     /// no enemy of `me`'s faction; a slave is no enemy of its own owners. Else by the faction it
     /// belongs to, or the one its disguise passes as when `disguise`: at war with `me`'s.
-    /// (not ported) The squad home's faction (F044526 -> F0432ca) taken for an enemy, and the
-    /// state objects' +0xea (released prisoners) and the relations' +0x60 that gate the war test.
+    /// The war test is skipped (no enemy) when `me` is released (the state object's +0xea,
+    /// `LawState::freed`), or `other` is while `me` is not the player's and its faction's
+    /// relations' +0x60 is -30 or more.
+    /// (assumption) The relations' +0x60: the relation with the player's faction.
+    /// (not ported) The squad home's faction (F044526 -> F0432ca) taken for an enemy.
     pub fn takes_for_enemy(&self, me: usize, other: usize, disguise: bool) -> bool {
         use kenshi_ai::PerceptionShortTerm::{StTemporaryAlly, StTemporaryEnemy};
         let (Some(mine), theirs) = (self.faction_id(me), self.faction_id(other)) else { return false };
@@ -403,6 +406,10 @@ impl Sim {
             return false;
         }
         if self.folk[me].slave.as_ref().is_some_and(|s| s.state == crate::slavery::IS_SLAVE && theirs.as_deref() == Some(s.faction.as_str())) {
+            return false;
+        }
+        let freed = &self.law_state.freed;
+        if freed.contains(&me) || (freed.contains(&other) && mine != crate::sim::PLAYER_FACTION && r.is_some_and(|r| -30.0 <= r.relation(crate::sim::PLAYER_FACTION))) {
             return false;
         }
         let as_who = if disguise { disguised } else { None }.or(theirs);

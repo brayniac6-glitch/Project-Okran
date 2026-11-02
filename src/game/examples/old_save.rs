@@ -1,7 +1,8 @@
 //! (testing) An old save still loads (headless): a save of ours written by an older build (the
 //! fixture `src/game/tests/fixtures/v0.3.0-alpha.ron`, the v0.3.0-alpha release's save_trip at
-//! the Hub), loaded as the menu loads a slot, then saved and loaded again; the counts of people,
-//! squads, towns, items and buildings each time, and whether the round trip kept them:
+//! the Hub on plain Kenshi, KENSHI_NO_MODS=1), loaded as the menu loads a slot, then saved and
+//! loaded again; the counts of people, squads, towns, items and buildings each time, and whether
+//! the round trip kept them:
 //! `cargo run --release -p kenshi-game --example old_save -- <install> <save.ron>`
 //! The save is written to the temp folder only, never to the game's save folder.
 use kenshi_char::inventory::Inventory;

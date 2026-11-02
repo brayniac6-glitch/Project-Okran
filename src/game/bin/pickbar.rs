@@ -42,7 +42,7 @@ pub fn update(
     mut floaters: Query<(Entity, &mut PickFloater, &mut TextColor, &ComputedNode)>,
 ) {
     let Ok((cam, at)) = cams.single() else { return };
-    let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+    let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
     let origin = game.zone.origin;
     let events = std::mem::take(&mut game.sim.pick_events);
     let game = &*game;

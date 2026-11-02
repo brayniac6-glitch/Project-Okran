@@ -99,6 +99,62 @@ fn reflection_mip(gloss: f32) -> f32 {
     return (1.0 - gloss) * 7.0;
 }
 
+// The character editor's lighting (charedit.compositor Character_Editor: CharacterEditorLighting,
+// Deferred_RTT over the G-buffer, rtt.hlsl main_fs), on while KenshiLight.dust.w is 1 (the game
+// sets it while the editor is open, F039474's workspace "Kenshi_Character_Editor"). Its pass is a
+// render_quad, so its inverseView is identity: the light (-3, 2, -3) lies in world space as the
+// G-buffer's normals do, but the view direction is the view-space one (`rtt_view_dir`). The sun's
+// shadow, the ambient map, the environment's weighting and the fog are not in it; the cubes
+// (mp_irradiance, mp_specularity) are; colour 0.6; the result times its exposure 0.5
+// (Deferred_RTT's default), drawn over the background without the HDR chain.
+fn rtt_view_dir(scene_pos: vec3<f32>) -> vec3<f32> {
+    let vp = (view_bindings::view.view_from_world * vec4<f32>(scene_pos, 1.0)).xyz;
+    return -normalize(vp);
+}
+fn rtt_light(normal: vec3<f32>, view_dir: vec3<f32>, albedo_in: vec3<f32>, gloss: f32, metalness: f32,
+             emissive: f32, translucency: f32, irradiance: vec4<f32>, reflection: vec4<f32>) -> vec3<f32> {
+    return rtt_lit(normal, view_dir, albedo_in, gloss, metalness, emissive, translucency, irradiance, reflection,
+        vec3<f32>(-3.0, 2.0, -3.0), vec3<f32>(0.6));
+}
+
+// A squad portrait's lighting (F046432's workspace RTT_Portrait: RTT_Deferred_Lighting's
+// Deferred_RTT_Lighting, rtt.hlsl main_fs with Deferred_RTT's defaults: lightDirection (1, 1, 2),
+// lightColour 0.7, exposure 0.5). F046432 sets its inverseView (SharedRTTViewMatrix) to the
+// portrait camera's view matrix, which, multiplied from the left, turns the view-space position
+// back to the world's axes: the view direction is the true one (`view_dir` from the camera).
+// The portrait's scene holds only the character at its origin, unturned, so the world here is the
+// character's own (portraits.rs places its copy unturned).
+// A portrait view is told by its size: Kenshi's portrait G-buffer is 128 x 128
+// (rtt.compositor RTT_GBuffer_Portrait), as portraits.rs's image.
+fn is_portrait_view(viewport: vec4<f32>) -> bool {
+    return viewport.z == 128.0 && viewport.w == 128.0;
+}
+fn portrait_light(normal: vec3<f32>, view_dir: vec3<f32>, albedo_in: vec3<f32>, gloss: f32, metalness: f32,
+                  irradiance: vec4<f32>, reflection: vec4<f32>) -> vec4<f32> {
+    let c = rtt_lit(normal, view_dir, albedo_in, gloss, metalness, 0.0, 0.0, irradiance, reflection,
+        vec3<f32>(1.0, 1.0, 2.0), vec3<f32>(0.7));
+    // written to Kenshi's 8-bit portrait texture and shown by the interface as it is: the image
+    // here is a linear float one the interface encodes to sRGB, so it gets the value decoded
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin = select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+    return vec4<f32>(lin, 1.0);
+}
+
+// rtt.hlsl main_fs: the light `light` of colour `colour` and the cubes, times the exposure 0.5.
+fn rtt_lit(normal: vec3<f32>, view_dir: vec3<f32>, albedo_in: vec3<f32>, gloss: f32, metalness: f32,
+           emissive: f32, translucency: f32, irradiance: vec4<f32>, reflection: vec4<f32>,
+           light: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
+    let light_dir = normalize(light);
+    let spec = mix(vec3<f32>(DIELECTRIC_SPEC), albedo_in, metalness);
+    let albedo = mix(albedo_in, vec3<f32>(0.0), metalness);
+    let sun = punctual(normal, light_dir, view_dir, gloss, spec, colour, translucency);
+    let nov = clamp(dot(view_dir, normal), 0.0, 1.0);
+    let env_spec = lazarov(gloss, nov, spec) * (reflection.rgb * reflection.a * 10.0);
+    let env_diff = (irradiance.rgb * irradiance.a * 4.0) * fresnel_diffuse(spec);
+    let c = sun.specular + env_spec + (sun.diffuse + env_diff) * albedo + albedo * emissive;
+    return c * 0.5;
+}
+
 // deferred.hlsl main_fs: the sun and the environment on a surface. `irradiance` and
 // `reflection` are the two cubes' samples (rgba, decoded here); `ambient_mult` the ambient map.
 fn main_light(
@@ -293,6 +349,17 @@ fn apply_fog(lit: vec3<f32>, camera_pos: vec3<f32>, world_pos: vec3<f32>, sun_re
     var r = mix(atmosphere, global, global.a);
     r.a = clamp(atmosphere.a + global.a, 0.0, 1.0);
     return mix(lit, r.rgb, r.a);
+}
+
+// post/fog.hlsl atmosphere_fog_fs on the far plane (the sky and moons, drawn before the
+// AtmosphereFog quad, leave the G-buffer's cleared depth 0, which getDistance reads as farClip):
+// the atmosphere term is zeroed there ("stop artifacts"), so r = global fog x its alpha, and r.rgb
+// / r.a gives the global fog's colour x sunColour.w at alpha curve(farClip x density) x
+// fogColour.a, alpha blended over the sky. farClip is pFogParams.x (F041473 sets the camera's far
+// clip to it). `fog_params.w` is the global fog's density, `sun_w` sunColour.w.
+fn far_plane_fog(sky: vec3<f32>, fog_params: vec4<f32>, fog_colour: vec4<f32>, sun_w: f32) -> vec3<f32> {
+    let global = fog_value(fog_params.x, fog_params.w, fog_colour, sun_w);
+    return mix(sky, global.rgb, clamp(global.a, 0.0, 1.0));
 }
 
 // The sun's shadow on a surface (deferred.hlsl multiplies the sun's colour by it): Kenshi's CSM

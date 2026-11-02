@@ -9,8 +9,8 @@
 //! is its parent's plus the parent's orientation applied to its local position times its
 //! positional size times the parent's derived Y scale).
 //! (assumption) The race's size factor F037414 multiplies Height and Frame by (a virtual call on
-//! the character) is 1; the skinny-leg checks (+0x4e0 / +0x4d8) and the leg difference (+0x190)
-//! are off. (Posture, Shoulder set and Neck position are clips, kenshi_render::character::Posture.)
+//! the character) is 1; the skinny-leg checks (+0x4e0 / +0x4d8) are off. The legs' ratio
+//! (+0x190, F037450) is [`bone_sizes_legs`]'. (Posture, Shoulder set and Neck position are clips, kenshi_render::character::Posture.)
 
 use crate::character::Animated;
 use bevy::prelude::*;
@@ -35,6 +35,13 @@ fn lerp(t: f32, a: f32, b: f32) -> f32 {
 /// and lost limbs (left arm, right arm, left leg, right leg). None unless the rig is a 30-bone
 /// (human-shaped) skeleton, as the game.
 pub fn bone_sizes(names: &[String], values: &HashMap<String, f32>, female: bool, muscle: f32, fat: f32, lost: [bool; 4]) -> Option<BoneSizes> {
+    bone_sizes_legs(names, values, female, muscle, fat, lost, 0.0)
+}
+
+/// [`bone_sizes`] with the legs' ratio (CharBody +0x190, F037450 from the robotic legs'
+/// "offset"s): above 0 the left calf's length times it, below 0 the right calf's times minus it.
+#[allow(clippy::too_many_arguments)]
+pub fn bone_sizes_legs(names: &[String], values: &HashMap<String, f32>, female: bool, muscle: f32, fat: f32, lost: [bool; 4], leg_ratio: f32) -> Option<BoneSizes> {
     if names.len() != 30 {
         return None;
     }
@@ -80,8 +87,9 @@ pub fn bone_sizes(names: &[String], values: &HashMap<String, f32>, female: bool,
     // calves
     let c = (2.0 - legs_shape) * legs_bulk * f;
     let calf = Vec3::new(c, leg_y, c);
-    set("Bip01 L Calf", calf * l_leg);
-    set("Bip01 R Calf", calf * r_leg);
+    let (l_ratio, r_ratio) = (if leg_ratio > 0.0 { leg_ratio } else { 1.0 }, if leg_ratio < 0.0 { -leg_ratio } else { 1.0 });
+    set("Bip01 L Calf", calf * l_leg * Vec3::new(1.0, l_ratio, 1.0));
+    set("Bip01 R Calf", calf * r_leg * Vec3::new(1.0, r_ratio, 1.0));
     // the trunk
     let chest = v("Chest") * mus_b * fat_b;
     let waist = v("Waist") * fat_a;
@@ -256,6 +264,15 @@ mod tests {
         assert!((s.size[0].y - 1.1).abs() < 1e-5);
         assert_eq!(s.size[4], Vec3::ZERO);
         assert!(s.size[5].x > 0.0);
+    }
+
+    #[test]
+    fn leg_ratio_lengthens_one_calf() {
+        // F037450's ratio: above 0 the left calf's length, below 0 the right's (absent here: 1)
+        let l = bone_sizes_legs(&rig(), &HashMap::new(), false, 0.0, 0.0, [false; 4], 0.9).unwrap();
+        assert!((l.size[4] - Vec3::new(1.0, 0.9, 1.0)).abs().max_element() < 1e-5, "{:?}", l.size[4]);
+        let r = bone_sizes_legs(&rig(), &HashMap::new(), false, 0.0, 0.0, [false; 4], -0.9).unwrap();
+        assert!((r.size[4] - Vec3::ONE).abs().max_element() < 1e-5);
     }
 }
 

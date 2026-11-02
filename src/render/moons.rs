@@ -6,7 +6,9 @@
 //! normalised, size, turn / 1440 per game minute), F040808 (each frame: at the camera plus the
 //! direction x d, d = (near + far) / 2 x (1 - tan 0.01 deg); scaled by size x d x tan 0.01 deg;
 //! turned about Y by the game's minutes ((day x 24 + hour) x 60 + minute) x turn / 1440 rad),
-//! F040806 (the planets are updated each frame). (assumption) The game's day count starts at 0.
+//! F040806 (the planets are updated each frame). The day is the time object's [2] (0x1421303d0),
+//! which the HUD prints as is ("Day: {1,num}", F040800 from F043067): 1 on the first day
+//! (F031560 sets it to 1 with the hour 0).
 
 use crate::terrain_material::MainLight;
 use bevy::mesh::MeshVertexBufferLayoutRef;
@@ -20,7 +22,12 @@ use bevy::shader::ShaderRef;
 
 #[derive(Debug, Clone, Copy, Default, ShaderType)]
 pub struct MoonParams {
+    /// xyz: sunDirectionReal; w: the sun colour's strength (sunColour.w, fogValue's light).
     pub sun_real: Vec4,
+    /// The far plane's fog (post/fog.hlsl atmosphere_fog_fs): pFogParams and the global fog's
+    /// colour.
+    pub fog: Vec4,
+    pub fog_colour: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -150,6 +157,8 @@ pub fn place_planets(
 /// Light the moons with the sun.
 pub fn relight_moons(light: &MainLight, materials: &mut Assets<KenshiMoonMaterial>) {
     for (_, m) in materials.iter_mut() {
-        m.params.sun_real = light.sun_real.extend(0.0);
+        m.params.sun_real = light.sun_real.extend(light.sun_colour.w);
+        m.params.fog = light.fog;
+        m.params.fog_colour = light.fog_colour;
     }
 }

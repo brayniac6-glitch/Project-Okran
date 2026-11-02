@@ -26,6 +26,22 @@ pub struct CharacterSpec {
     /// The female body (the race's "female mesh", heads, skin and ragdoll; clothes' and hairs'
     /// "mesh female").
     pub female: bool,
+    /// The appearance's "Skin Tone" (F037421: the Character material's skintone is one minus it,
+    /// on the skin its masks mark). White: the skin as drawn.
+    #[serde(default = "white")]
+    pub skin_tone: [f32; 3],
+    /// The appearance's "idle stance": an ANIMATION's anim name (the editor's Idle stance
+    /// slider, F039450; F021090's default "idle_stand_normal"). None: not chosen.
+    #[serde(default)]
+    pub idle: Option<String>,
+    /// The limb attachments (F022550's "limb0" .. "limb3"): LIMB_REPLACEMENT string ids, a
+    /// robotic limb's own or, for a lost limb, the race's stump for the slot.
+    #[serde(default)]
+    pub limbs: Vec<String>,
+}
+
+fn white() -> [f32; 3] {
+    [1.0; 3]
 }
 
 impl CharacterSpec {
@@ -38,6 +54,9 @@ impl CharacterSpec {
             hair_colour: [0.24, 0.16, 0.1],
             colour: None,
             female: false,
+            skin_tone: [1.0; 3],
+            idle: None,
+            limbs: Vec::new(),
         }
     }
 }
@@ -69,13 +88,23 @@ pub struct HairCard {
     pub colour: [f32; 3],
 }
 
+/// A skin's tone (character.hlsl main_fs: body.rgb *= 1 - skintone x (maskMap.r +
+/// headMaskMap.r)): the mask marking the skin (the race's "body mask male" / "body mask female"
+/// for the body, F021067's "mask" -> maskMap; the HEAD's "mask map" for the head, F037433; none:
+/// the material's white.dds) and the appearance's "Skin Tone" (F037421: skintone = 1 - it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tone {
+    pub mask: Option<String>,
+    pub skin: [f32; 3],
+}
+
 /// How one mesh of a character is drawn.
 #[derive(Clone)]
 pub enum Surface {
-    /// Body skin or head: texture and normal map paths.
-    Skin(Option<String>, Option<String>),
-    /// The head: texture and normal map paths, and the hair and beard maps drawn on it.
-    Head(Option<String>, Option<String>, Vec<Scalp>),
+    /// Body skin or head: texture and normal map paths, and its tone.
+    Skin(Option<String>, Option<String>, Tone),
+    /// The head: texture and normal map paths, the hair and beard maps drawn on it, its tone.
+    Head(Option<String>, Option<String>, Vec<Scalp>, Tone),
     /// Hair/beard cards: CPU-tinted image, alpha-masked, double-sided; and the card as Kenshi's
     /// hair shader takes it.
     Hair(Option<Image>, HairCard),
@@ -85,7 +114,7 @@ pub enum Surface {
     Creature(Option<String>, Option<String>),
     /// Body skin with painted-on clothing (a shirt's "vest texture"): the skin's texture and
     /// normal map paths, then the vest's, laid over the skin in the shader.
-    Vested(Option<String>, Option<String>, String, String),
+    Vested(Option<String>, Option<String>, String, String, Tone),
 }
 
 /// A piece of clothing's paint (F037442, skin.hlsl COLOURING): its material spec's "color map"
@@ -115,6 +144,9 @@ pub struct CharacterAsset {
     /// ("male carry ragdoll").
     pub ragdoll: Option<Arc<kenshi_io::phs::Phs>>,
     pub carry_ragdoll: Option<Arc<kenshi_io::phs::Phs>>,
+    /// The body mesh's bounds (its M_MESH_BOUNDS min and max): the Ogre entity's local Aabb
+    /// F037452 culls the character by.
+    pub body_bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 /// An ARMOUR record (or a worn CONTAINER: a backpack, its "mesh" skinned as clothing is) by
@@ -161,6 +193,7 @@ pub fn load_character_shared(
         .or_else(|| file_of(res, race, "male mesh"))
         .ok_or("race has no body mesh")?;
     let body = ogre_mesh::read(&root.join(&body_path)).map_err(|e| e.to_string())?;
+    let body_bounds = body.bounds.map(|(lo, hi, _)| (lo, hi));
     let skeleton = match shared {
         Some(_) => None,
         None => {
@@ -207,11 +240,12 @@ pub fn load_character_shared(
         eprintln!("race {} files {:?} -> body {body_tex:?}", race.name, race.files);
     }
     let nm = file_of(res, race, &format!("nm {g}")).or_else(|| file_of(res, race, "nm male"));
+    let tone = Tone { mask: file_of(res, race, &format!("body mask {g}")), skin: spec.skin_tone };
     let skin = match vest {
-        Some((vd, vn)) => Surface::Vested(body_tex, nm, vd, vn),
+        Some((vd, vn)) => Surface::Vested(body_tex, nm, vd, vn, tone),
         // (assumption) a race whose mesh is under data/animal is drawn with the Creature material
         None if race.files.get("male mesh").is_some_and(|m| m.to_lowercase().replace('\\', "/").contains("data/animal/")) => Surface::Creature(body_tex, nm),
-        None => Surface::Skin(body_tex, nm),
+        None => Surface::Skin(body_tex, nm, tone),
     };
     // the hair and beard maps on the head (F037420)
     let unit = |k: i32| {
@@ -258,6 +292,7 @@ pub fn load_character_shared(
                         file_of(res, h, "texture map"),
                         file_of(res, h, "normal map"),
                         scalps.clone(),
+                        Tone { mask: file_of(res, h, "mask map"), skin: spec.skin_tone },
                     ),
                 ));
                 share.push(Some(format!("{body_path}#{k}#head")));
@@ -268,7 +303,18 @@ pub fn load_character_shared(
             }
         }
     }
-    // hair and beards
+    // hair and beards; the worn gear hides them (F037450): a hat (armour "slot" 3) with "hide
+    // hair" hides the hair attachments ("attach slot" 2), any worn piece with "hide beard" the
+    // beards (13). Only the attachment's mesh goes: its map on the scalp stays (F037428 lays the
+    // "head texture" on the head whether the mesh is there or not). (not ported) CharBody
+    // +0x168's forcing of the hair's hiding, and the character editor's showing the hair under
+    // the hat (F037447, +0x181), as the editor shows no gear. Boots' "boot height" and robotic
+    // legs' "offset" (F037450: the animation's +0x2cc and the legs' ratio CharBody +0x190) are
+    // the game's (looks::leg_fit: the lift in place_people, the ratio in body_shape).
+    let worn: Vec<&GameData> = spec.wear.iter().filter_map(|name| armour_named(data, name)).collect();
+    let flag = |r: &GameData, k: &str| r.bools.get(k).copied().unwrap_or(false);
+    let hide_hair = worn.iter().any(|r| r.ints.get("slot") == Some(&3) && flag(r, "hide hair"));
+    let hide_beard = worn.iter().any(|r| flag(r, "hide beard"));
     for name in &spec.hairs {
         let Some(h) = race
             .refs("hairs")
@@ -278,6 +324,11 @@ pub fn load_character_shared(
         else {
             continue;
         };
+        match h.ints.get("attach slot") {
+            Some(2) if hide_hair => continue,
+            Some(13) if hide_beard => continue,
+            _ => {}
+        }
         let Some(path) = spec
             .female
             .then(|| h.files.get("mesh female"))
@@ -364,6 +415,36 @@ pub fn load_character_shared(
             parts.push((m, Surface::Cloth(tex("texture map"), tex("normal map"), paint.clone())));
         }
     }
+    // the limbs (F022550 -> F037439: the LIMB_REPLACEMENT item attached as "limb<slot>", its
+    // "mesh" / "mesh female" skinned to the body as clothing is, in its "material"'s maps).
+    // (assumption) A stump (no "material") is drawn in the body's skin.
+    for sid in &spec.limbs {
+        let Some(item) = data.get(sid).filter(|r| r.item_type() == Some(ItemType::LimbReplacement)) else {
+            continue;
+        };
+        let Some(path) = spec
+            .female
+            .then(|| item.files.get("mesh female"))
+            .flatten()
+            .filter(|p| !p.is_empty())
+            .or_else(|| item.files.get("mesh"))
+            .and_then(|p| res.path(p))
+        else {
+            continue;
+        };
+        let Ok(lm) = ogre_mesh::read(&path) else {
+            continue;
+        };
+        let mat = item.refs("material").first().and_then(|(m, _)| data.get(m));
+        let tex = |k: &str| mat.and_then(|m| file_of(res, m, k));
+        for (_, m) in to_bevy_skinned(&lm, Some(&joint_or(0))) {
+            let surface = match mat {
+                Some(_) => Surface::Cloth(tex("texture map"), tex("normal map"), None),
+                None => skin.clone(),
+            };
+            parts.push((m, surface));
+        }
+    }
     share.resize(parts.len(), None);
     if let Some(sh) = shared {
         return Ok(CharacterAsset {
@@ -376,6 +457,7 @@ pub fn load_character_shared(
             overrides: sh.overrides.clone(),
             ragdoll: sh.ragdoll.clone(),
             carry_ragdoll: sh.carry_ragdoll.clone(),
+            body_bounds,
         });
     }
     let skeleton = skeleton.expect("read above");
@@ -399,6 +481,7 @@ pub fn load_character_shared(
         overrides,
         ragdoll,
         carry_ragdoll,
+        body_bounds,
     })
 }
 
@@ -548,13 +631,13 @@ pub fn upload_character(
         .iter()
         .map(|(m, surface)| {
             let mat = match surface.clone() {
-                Surface::Skin(t, n) | Surface::Cloth(t, n, _) | Surface::Creature(t, n) | Surface::Head(t, n, _) => StandardMaterial {
+                Surface::Skin(t, n, _) | Surface::Cloth(t, n, _) | Surface::Creature(t, n) | Surface::Head(t, n, _, _) => StandardMaterial {
                     base_color_texture: t.map(|p| assets.load(p)),
                     normal_map_texture: n.map(|p| assets.load(p)),
                     perceptual_roughness: 0.85,
                     ..default()
                 },
-                Surface::Vested(t, n, _, _) => StandardMaterial {
+                Surface::Vested(t, n, _, _, _) => StandardMaterial {
                     base_color_texture: t.map(|p| assets.load(p)),
                     normal_map_texture: n.map(|p| assets.load(p)),
                     perceptual_roughness: 0.85,

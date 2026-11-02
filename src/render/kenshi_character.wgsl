@@ -5,7 +5,7 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import kenshi::lighting::{KenshiLight, apply_fog, local_lights, main_light, make_wet, reflection_dir, reflection_mip,
-    sun_shadow, to_screen}
+    rtt_light, rtt_view_dir, sun_shadow, to_screen, is_portrait_view, portrait_light}
 
 struct CharacterParams {
     // x: kind (0 skin, 1 clothing, 2 hair); y: glossMult; z: alpha threshold; w: water height
@@ -32,6 +32,8 @@ struct CharacterParams {
     // skin.hlsl's color1, color2
     paint1: vec4<f32>,
     paint2: vec4<f32>,
+    // character.hlsl skintone (1 - the appearance's Skin Tone) in xyz; w: 1 on a skin
+    skin_tone: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: CharacterParams;
@@ -55,6 +57,9 @@ struct CharacterParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(14) var vest_normal_map: texture_2d<f32>;
 // skin.hlsl's colorMap (colourisation in red and green, metalness in blue)
 @group(#{MATERIAL_BIND_GROUP}) @binding(15) var color_map: texture_2d<f32>;
+// the skin's tone mask (Character's maskMap for the body, headMaskMap for the head: bilinear,
+// border 0), read with the scalp sampler
+@group(#{MATERIAL_BIND_GROUP}) @binding(16) var skin_mask: texture_2d<f32>;
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -67,6 +72,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     // Skinned's diffuseMap: mipmap_bias -2
     var diffuse = textureSampleBias(diffuse_map, diffuse_sampler, uv, -2.0);
     let normal_tex = textureSample(normal_map, diffuse_sampler, uv);
+    // Skin Tone (character.hlsl main_fs, before the hair and the clothing): body.rgb *= 1 -
+    // skintone x skinToneMask, the mask the body's maskMap.r (the head tile's headMaskMap.r)
+    let tone_mask = textureSample(skin_mask, scalp_sampler, uv).r;
+    if (p.skin_tone.w > 0.5) {
+        diffuse = vec4<f32>(diffuse.rgb * (1.0 - p.skin_tone.rgb * tone_mask), diffuse.a);
+    }
     // painted-on clothing over the skin by its normal map's alpha (Kenshi's vest)
     if (p.vest.x > 0.5) {
         let vest = textureSampleBias(vest_map, diffuse_sampler, uv, -2.0);
@@ -142,6 +153,29 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let w = make_wet(diffuse, 0.0, absorb, p.kind.w - world_pos.y, 0.5);
         albedo = w.rgb;
         gloss = w.a;
+    } else if (kind == 4) {
+        // character.hlsl severed_limb_fs (SeveredLimb, F022548): the skin tone (custom 2, in
+        // paint1) by the mask, then the blood (custom 3, in paint2) over it by the blood
+        // mapping (severed_limb_vs's oBlood, in the vertex colours) and towards the cut (x
+        // under 0). The mask is register s3, the material's blood unit (bloody.png, in
+        // color_map); the blood map, s4, has no unit, so reads 0.
+        let mask = textureSample(color_map, diffuse_sampler, uv).r;
+        var body = diffuse.rgb * (1.0 - p.paint1.rgb * mask);
+#ifdef VERTEX_COLORS
+        let blood_uv = in.color;
+#else
+        let blood_uv = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#endif
+        var blood = vec4<f32>(0.0) * p.paint2;
+        blood.a = blood.a + max(-blood_uv.x * 2.0, 0.0);
+        body = mix(body, blood.rgb, min(blood.a, 1.0));
+        // DXT5 normals (x in alpha)
+        var nxy = vec2<f32>(normal_tex.a, normal_tex.g) * 2.0 - 1.0;
+        let nz = sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
+        world_normal = normalize(nxy.x * t + nxy.y * b + nz * n);
+        gloss = diffuse.a;
+        // DARKEN
+        albedo = body * 0.7;
     } else {
         // hair_fs (diffuseChannel in hair_mult, alphaChannel in hair_alpha, color and
         // specularMult in hair_colour, threshold in beard_alpha.x)
@@ -160,6 +194,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     }
 
     let camera = view.world_position + origin;
+    // a squad portrait (portraits.rs, F046432): rtt.hlsl's lighting only
+    if (is_portrait_view(view.viewport)) {
+        let pv = normalize(camera - world_pos);
+        let pg = clamp(gloss, 0.0, 1.0);
+        let pirr = textureSampleLevel(irradiance_cube, cube_sampler, world_normal, 3.0);
+        let prefl = textureSampleLevel(specularity_cube, cube_sampler,
+            reflection_dir(world_normal, pv, pg), reflection_mip(pg));
+        return portrait_light(world_normal, pv, albedo, pg, metalness, pirr, prefl);
+    }
     // the water reflection's view (kenshi_object.wgsl): the albedo's luma
     if (camera.y < 100.0) {
         if (world_pos.y < 100.0) {
@@ -173,6 +216,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     // (the G-buffer's 8-bit gloss: clamped to 0..1)
     gloss = clamp(gloss, 0.0, 1.0);
     let irr = textureSampleLevel(irradiance_cube, cube_sampler, world_normal, 3.0);
+    if (kl.dust.w > 0.5) {
+        // the character editor (rtt_light)
+        let rv = rtt_view_dir(in.world_position.xyz);
+        let rrefl = textureSampleLevel(specularity_cube, cube_sampler,
+            reflection_dir(world_normal, rv, gloss), reflection_mip(gloss));
+        return vec4<f32>(rtt_light(world_normal, rv, albedo, gloss, metalness, 0.0, 0.0, irr, rrefl), 1.0);
+    }
     let refl = textureSampleLevel(specularity_cube, cube_sampler,
         reflection_dir(world_normal, view_dir, gloss), reflection_mip(gloss));
     let lit = main_light(world_normal, view_dir, albedo, gloss, metalness, 0.0, 0.0,

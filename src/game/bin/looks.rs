@@ -21,8 +21,8 @@ use kenshi_render::character::CharacterSpec;
 use kenshi_game::looks_roll::refs;
 
 /// The look of person `p` (None for animals and those without a CHARACTER record).
-pub fn look_of(data: &GameDataContainer, install: &std::path::Path, p: &Person, fallback_race: &str) -> Option<CharacterSpec> {
-    let (race, female, mut roll) = kenshi_game::looks_roll::race_and_sex(data, install, p, fallback_race)?;
+pub fn look_of(data: &GameDataContainer, install: &std::path::Path, p: &Person, squad: Option<&GameData>, fallback_race: &str) -> Option<CharacterSpec> {
+    let (race, female, mut roll) = kenshi_game::looks_roll::race_and_sex(data, install, p, squad, fallback_race)?;
     let ch = p.character.as_deref().and_then(|c| data.get(c))?;
     let faction = p.faction.as_deref().and_then(|f| data.get(f));
     let colour = ch.refs("color").first().or_else(|| faction.and_then(|f| f.refs("color").first())).map(|(c, _)| c.clone());
@@ -75,8 +75,8 @@ pub fn look_of(data: &GameDataContainer, install: &std::path::Path, p: &Person, 
 }
 
 /// The look an appearance gives (a body file, or a save's CHARACTER_APPEARANCE): its head, hair,
-/// beard and hair colour (the "Hair Colour" slider picks among the race's "hair colors";
-/// (assumption) by its rounded value) on `race`.
+/// beard, hair colour (F037428: setHSB of its "Hair Colour", "Hair Saturation" and "Hair
+/// Brightness" x 0.01), "Skin Tone" and "idle stance" on `race`.
 pub fn spec_of_body(data: &GameDataContainer, race: &GameData, female: bool, body: &kenshi_game::body_file::BodyFile, shaved: bool) -> CharacterSpec {
     let mut spec = CharacterSpec::new(&race.name);
     spec.female = female;
@@ -88,17 +88,15 @@ pub fn spec_of_body(data: &GameDataContainer, race: &GameData, female: bool, bod
     if !female && let Some(b) = name(&body.beard) {
         spec.hairs.push(b);
     }
-    let colours = refs(data, race, "hair colors");
-    let k = body.values.iter().find(|(n, _)| n == "Hair Colour").map_or(0, |(_, v)| v.round().max(0.0) as usize);
-    if let Some(c) = colours.get(k.min(colours.len().saturating_sub(1))).and_then(|(c, _)| c.ints.get("color 1").copied()) {
-        let c = c as u32;
-        spec.hair_colour = [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0];
-    }
+    spec.hair_colour = kenshi_game::body_file::hair_colour(|k| body.values.iter().find(|(n, _)| n == k).map(|(_, v)| *v));
+    spec.skin_tone = body.skin_tone;
+    spec.idle = body.idle_stance.clone();
     spec
 }
 
-/// A look as an appearance to save: its race, sex, head, hair and beard (by record), the hair
-/// colour as the race's "hair colors" index nearest it, and the body's sliders `values`.
+/// A look as an appearance to save: its race, sex, head, hair and beard (by record), the body's
+/// sliders `values` (the hair colour's three among them, else the look's colour as getHSB x 100,
+/// F021090), its "Skin Tone" and "idle stance".
 pub fn body_of_spec(data: &GameDataContainer, spec: &CharacterSpec, values: Option<&std::collections::HashMap<String, f32>>) -> kenshi_game::body_file::BodyFile {
     let race = data.of_type(ItemType::Race).find(|r| r.name == spec.race);
     let among = |cat: &str, name: &str| race.and_then(|r| refs(data, r, cat).into_iter().find(|(h, _)| h.name == name).map(|(h, _)| h.string_id.clone()));
@@ -108,17 +106,9 @@ pub fn body_of_spec(data: &GameDataContainer, spec: &CharacterSpec, values: Opti
     let bear = spec.hairs.iter().find(|h| beard(h)).and_then(|h| among("hairs", h));
     let mut values: Vec<(String, f32)> = values.map(|v| v.iter().map(|(k, x)| (k.clone(), *x)).collect()).unwrap_or_default();
     values.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(r) = race {
-        let colours = refs(data, r, "hair colors");
-        let dist = |c: &GameData| {
-            let c = c.ints.get("color 1").copied().unwrap_or(0) as u32;
-            let rgb = [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0];
-            (0..3).map(|i| (rgb[i] - spec.hair_colour[i]).powi(2)).sum::<f32>()
-        };
-        if let Some(k) = (0..colours.len()).min_by(|&a, &b| dist(colours[a].0).total_cmp(&dist(colours[b].0))) {
-            values.retain(|(n, _)| n != "Hair Colour");
-            values.push(("Hair Colour".into(), k as f32));
-        }
+    if !values.iter().any(|(n, _)| n == "Hair Colour") {
+        values.extend(kenshi_game::body_file::hair_sliders(spec.hair_colour).map(|(n, v)| (n.to_string(), v)));
+        values.sort_by(|a, b| a.0.cmp(&b.0));
     }
     kenshi_game::body_file::BodyFile {
         race: race.map(|r| r.string_id.clone()),
@@ -127,8 +117,8 @@ pub fn body_of_spec(data: &GameDataContainer, spec: &CharacterSpec, values: Opti
         hair,
         beard: bear,
         values,
-        skin_tone: [1.0; 3],
-        idle_stance: None,
+        skin_tone: spec.skin_tone,
+        idle_stance: spec.idle.clone(),
     }
 }
 
@@ -141,7 +131,87 @@ pub fn worn(p: &Person) -> Vec<String> {
         .collect()
 }
 
+/// The limb attachments of person `id` (F022550, `CharacterSpec::limbs`): for each limb slot
+/// (left arm, right arm, left leg, right leg) a robotic limb's LIMB_REPLACEMENT (state 2), or
+/// for a lost limb (state 1) the race's "limb replacement" whose "slot" is the slot + 50 (the
+/// stump); an intact limb none.
+pub fn limbs_of(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<String> {
+    (0..4).filter_map(|slot| limb_attachment(sim, id, slot)).collect()
+}
+
+/// The LIMB_REPLACEMENT attached at limb slot `slot` of person `id` (`limbs_of`), if any.
+pub fn limb_attachment(sim: &kenshi_game::sim::Sim, id: usize, slot: usize) -> Option<String> {
+    if let Some(it) = sim.folk[id].limbs[slot].as_ref() {
+        return Some(it.record.clone());
+    }
+    if !sim.limb_lost(id, slot) {
+        return None;
+    }
+    let race = sim.race_of(id).or_else(|| sim.data.of_type(ItemType::Race).find(|r| r.name == "Greenlander").map(|r| r.string_id.clone()));
+    let r = sim.data.get(&race?)?;
+    r.refs("limb replacement").iter().filter_map(|(s, _)| sim.data.get(s)).find(|l| l.ints.get("slot") == Some(&(slot as i32 + 50))).map(|l| l.string_id.clone())
+}
+
+/// @fn F037450
+///
+/// The legs' fit as the body's attachments set it: the worn boots' "boot height" (an attachment
+/// of "slot" 9), the left and right leg attachments' "offset" (a LIMB_REPLACEMENT of "slot" 52 /
+/// 53: a robotic leg, or a lost leg's stump). Returns (the body's lift, the animation's +0x2cc:
+/// with both legs attached the lower offset, else the boot height; the legs' ratio, CharBody
+/// +0x190: none attached 0; the left alone (boot + 4) / (left + 4); the right alone, or both,
+/// the lower side's (its offset + 4) / (the other's + 4), negative when the right is the higher
+/// (both alike: 0, the right alone at the boot height: -1)).
+pub fn leg_fit(sim: &kenshi_game::sim::Sim, id: usize) -> (f32, f32) {
+    let data = &sim.data;
+    let boot = sim.folk[id]
+        .inventory
+        .equipped()
+        .filter(|i| i.kind == Some(ItemType::Armour) && i.slot == 9)
+        .filter_map(|i| data.get(&i.record))
+        .map(|r| r.floats.get("boot height").copied().unwrap_or(0.0))
+        .last()
+        .unwrap_or(0.0);
+    let offset = |slot: usize| limb_attachment(sim, id, slot).and_then(|s| data.get(&s)).map(|r| r.floats.get("offset").copied().unwrap_or(0.0));
+    let (left, right) = (offset(2), offset(3));
+    let lift = match (left, right) {
+        (Some(l), Some(r)) => l.min(r),
+        _ => boot,
+    };
+    let ratio = match (left, right) {
+        (None, None) => 0.0,
+        (Some(l), None) => (boot + 4.0) / (l + 4.0),
+        (None, Some(r)) => {
+            if r < boot {
+                (r + 4.0) / (boot + 4.0)
+            } else {
+                -((boot + 4.0) / (r + 4.0))
+            }
+        }
+        (Some(l), Some(r)) => {
+            if r < l {
+                (r + 4.0) / (l + 4.0)
+            } else if r > l {
+                -((l + 4.0) / (r + 4.0))
+            } else {
+                0.0
+            }
+        }
+    };
+    (lift, ratio)
+}
+
 /// A look's key: people who look the same share one body.
 pub fn key(spec: &CharacterSpec) -> String {
-    format!("{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}", spec.race, spec.female, spec.head, spec.hairs, spec.wear, spec.hair_colour.map(|c| (c * 255.0) as u8), spec.colour)
+    format!(
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        spec.race,
+        spec.female,
+        spec.head,
+        spec.hairs,
+        spec.wear,
+        spec.hair_colour.map(|c| (c * 255.0) as u8),
+        spec.colour,
+        spec.skin_tone.map(|c| (c * 255.0) as u8),
+        spec.limbs
+    )
 }

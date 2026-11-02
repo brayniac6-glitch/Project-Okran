@@ -4,6 +4,9 @@
 //! Every 60 s: people alive, squads, how many have moved, fighting; at the end each pair of
 //! enemy factions that came within 300 units, how long they stood that near and how long they
 //! fought, and the people who never moved.
+//! WORLD_CHECK_WEDGE=1: for each person, the longest stretch with a path to walk and no progress
+//! (staying within 1 m of where the stretch began; WORLD_CHECK_WEDGE=near: its distance to the
+//! path's goal not reaching a new least by 0.1 m), the worst 15 listed.
 use kenshi_game::sim::Sim;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,8 +27,43 @@ fn main() {
     let mut meetings: BTreeMap<(String, String), (f32, f32)> = BTreeMap::new();
     let mut last_report = 0.0;
     let mut last_check = 0.0;
+    let wedge = std::env::var("WORLD_CHECK_WEDGE").is_ok();
+    // WORLD_CHECK_TRACE=id,id: those people's walk every 5 s
+    let trace: Vec<usize> = std::env::var("WORLD_CHECK_TRACE").map_or(Vec::new(), |v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    // per person: (goal, least distance, since), longest stretch (s, from, to, where, goal)
+    let mut stretch: Vec<Option<([f32; 3], f32, f32, [f32; 3])>> = Vec::new();
+    let near_only = std::env::var("WORLD_CHECK_WEDGE").is_ok_and(|v| v == "near");
+    let mut worst: Vec<(f32, f32, f32, [f32; 3], [f32; 3])> = Vec::new();
     while sim.t < seconds {
         sim.step();
+        if wedge {
+            stretch.resize(sim.folk.len(), None);
+            worst.resize(sim.folk.len(), (0.0, 0.0, 0.0, [0.0; 3], [0.0; 3]));
+            for p in &sim.folk {
+                let walking = p.pathing.follow.is_some() && !p.dead && !p.down && !p.away;
+                let goal = p.pathing.goal.filter(|_| walking);
+                let Some(g) = goal else {
+                    stretch[p.id] = None;
+                    continue;
+                };
+                let q = p.mover.position;
+                let dist = (q[0] - g[0]).hypot(q[2] - g[2]);
+                let e = stretch[p.id].get_or_insert((g, dist, sim.t, q));
+                // progress: nearer the goal than ever by 0.1 m (WORLD_CHECK_WEDGE=near), or
+                // (default) 1 m away from where the stretch began: a detour counts as moving
+                let moved_on = if near_only { dist < e.1 - 0.1 } else { (q[0] - e.3[0]).hypot(q[2] - e.3[2]) > 1.0 };
+                if e.0 != g || moved_on {
+                    *e = (g, dist, sim.t, q);
+                }
+                if trace.contains(&p.id) && (sim.t * 10.0).round() as i64 % 50 == 0 {
+                    println!("    trace {} t {:.1}: at [{:.1}, {:.1}] goal [{:.1}, {:.1}] dist {:.1} speed {:.1} task {:?}", p.id, sim.t, q[0], q[2], g[0], g[2], dist, p.mover.velocity[0].hypot(p.mover.velocity[2]), p.ai.current.as_ref().map(|c| c.task));
+                }
+                let len = sim.t - e.2;
+                if len > worst[p.id].0 {
+                    worst[p.id] = (len, e.2, sim.t, q, g);
+                }
+            }
+        }
         // each one's farthest from where it was first seen
         first_at.resize(sim.folk.len(), None);
         moved.resize(sim.folk.len(), 0.0);
@@ -123,5 +161,17 @@ fn main() {
         .map(|p| format!("{} ({}, goal {:?})", p.id, name(&sim, &p.faction), p.ai.current.as_ref().map(|c| c.task)))
         .collect();
     println!("{} never moved: {}", still.len(), still.iter().take(25).cloned().collect::<Vec<_>>().join(", "));
+    if wedge {
+        let mut order: Vec<usize> = (0..worst.len()).collect();
+        order.sort_by(|&a, &b| worst[b].0.total_cmp(&worst[a].0).then(a.cmp(&b)));
+        println!("longest stretch with a path and no progress, per person (worst 15 of {}):", worst.len());
+        for &i in order.iter().take(15) {
+            let (len, from, to, at, g) = worst[i];
+            let p = &sim.folk[i];
+            println!("  {i} ({}): {len:.1} s, t {from:.1}..{to:.1}, at [{:.1}, {:.1}] goal [{:.1}, {:.1}], moved {:.0}, on screen {}, now {:?}", name(&sim, &p.faction), at[0], at[2], g[0], g[2], moved[i], p.on_screen, p.ai.current.as_ref().map(|c| c.task));
+        }
+        let over = |s: f32| worst.iter().filter(|w| w.0 >= s).count();
+        println!("  people with a stretch of 5 s or more: {}, 10 s: {}, 30 s: {}", over(5.0), over(10.0), over(30.0));
+    }
     eprintln!("wall sweeps {} stuck {}", kenshi_world::navmesh::SWEEPS.load(std::sync::atomic::Ordering::Relaxed), kenshi_world::navmesh::STUCK.load(std::sync::atomic::Ordering::Relaxed));
 }

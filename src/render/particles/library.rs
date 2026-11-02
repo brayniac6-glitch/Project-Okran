@@ -44,6 +44,9 @@ pub struct ParticleMaterial {
     pub point_filtering: bool,
     /// The colour from the vertices (the vertex programs with COLOURED).
     pub coloured: bool,
+    /// Basic_Texture_Clipped_FP_HLSL (basic.program: TEXTURED, CLIP_INTERIOR): clipped by the
+    /// interior mask (its "interiorMask" unit, content_type compositor rt_interiormask).
+    pub clip_interior: bool,
 }
 
 pub struct ParticleLibrary {
@@ -111,6 +114,7 @@ fn material(n: &Node) -> ParticleMaterial {
         clamp: false,
         point_filtering: false,
         coloured: false,
+        clip_interior: false,
     };
     // the first technique's first pass
     let Some(pass) = n
@@ -147,7 +151,10 @@ fn material(n: &Node) -> ParticleMaterial {
                     "Basic_Coloured_Ambient_VP" | "Basic_Coloured_Texture_VP" | "Basic_Colour_VP"
                 );
             }
-            "fragment_program_ref" => m.depth_blend = c.name == "Particle_Blend_Depth",
+            "fragment_program_ref" => {
+                m.depth_blend = c.name == "Particle_Blend_Depth";
+                m.clip_interior = c.name == "Basic_Texture_Clipped_FP_HLSL";
+            }
             "texture_unit" => {
                 // the first unit with a texture (the interior mask unit has none)
                 if m.texture.is_some() || c.props.iter().any(|p| p.name == "content_type") {

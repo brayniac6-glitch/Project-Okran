@@ -106,6 +106,12 @@ impl Sim {
             .into_iter()
             .map(|d| {
                 let (i, o) = self.door_sides(d);
+                if self.door_points.len() < self.door_states.len() {
+                    self.door_points.resize(self.door_states.len(), None);
+                }
+                if self.doorways_on_navmesh {
+                    self.door_points[d] = Some((i, o));
+                }
                 let inner = add(i, scale(sub(i, o), 0.5)).map(|v| v * METRES);
                 let outer = add(o, scale(sub(o, i), 0.5)).map(|v| v * METRES);
                 let (outside, inside) = self.door_codes.get(d).copied().unwrap_or((-1, 0xffff));
@@ -118,11 +124,14 @@ impl Sim {
     /// were (F032235 runs the gates' pass after its sections change, F030360, and the main thread
     /// hands the codes out, F030361), else each door whose state changed passed on (F030352).
     pub fn gate_codes_tick(&mut self) {
-        if self.door_codes.len() < self.door_states.len() {
+        // a new door (a player's building built, F037815 with its navmesh made) is gathered
+        // with the pass that follows its navmesh
+        let new_doors = self.door_codes.len() < self.door_states.len();
+        if new_doors {
             self.door_codes.resize(self.door_states.len(), (-1, 0xffff));
             self.gate_states.resize(self.door_states.len(), 0);
         }
-        if self.nav.generation() != self.gate_generation {
+        if self.nav.generation() != self.gate_generation || new_doors {
             self.update_gate_codes();
             return;
         }
@@ -174,17 +183,138 @@ impl Sim {
                 self.building_codes[b] = c;
             }
         }
+        self.turret_codes();
         for i in 0..self.folk.len() {
             let c = self.nav.code_at(self.folk[i].mover.position);
             self.folk[i].area = c;
         }
+        self.object_codes();
         self.gate_generation = self.nav.generation();
         if debug {
             for g in &gates {
-                eprintln!("gate door {} inside {} outside {} state {}", g.door, g.inside, g.outside, g.state);
+                let d = &self.door_states[g.door];
+                eprintln!(
+                    "gate door {} inside {} outside {} state {} ({} #{} player {:?}) centre {:?} inner {:?} {:?} outer {:?} {:?}",
+                    g.door,
+                    g.inside,
+                    g.outside,
+                    g.state,
+                    d.door.building,
+                    d.door.index,
+                    d.player_building,
+                    (d.door.centre.map(|v| v as i32), d.door.position.map(|v| v as i32), self.placed_at.get(d.door.placement).map(|q| q.map(|v| v as i32))),
+                    g.inner.map(|v| (v * 10.0) as i32),
+                    self.nav.vertical_face(g.inner, 500.0).map(|(f, y)| (f, (y * 10.0) as i32)),
+                    g.outer.map(|v| (v * 10.0) as i32),
+                    self.nav.vertical_face(g.outer, 500.0).map(|(f, y)| (f, (y * 10.0) as i32))
+                );
             }
             eprintln!("Gates - {} gates, {:.0} ms", gates.len(), started.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    /// @fn F029316
+    ///
+    /// TurretBuilding's gate code (vtable 0x118): a turret mounted (+0x478, its zone state's
+    /// "mounted" handle, F029404) on a building (the hand's type 0) that is no wall (vtable
+    /// 0x2c8: WallBuilding's own, "links together" here) takes that building's code (its vtable
+    /// 0x118) and keeps it as its own (+0xa0); else its parent's (+0x80) or its own. Here every
+    /// code F030361 hands out is set, so the mounted building's is taken as the codes are.
+    fn turret_codes(&mut self) {
+        for b in 0..self.placed.len().min(self.building_codes.len()) {
+            let Some(h) = self.placed[b].mounted else { continue };
+            let Some(m) = self.placed.iter().position(|q| q.handle == Some(h)) else { continue };
+            let wall = self.data.get(&self.placed[m].building).is_some_and(|r| r.bools.get("links together").copied().unwrap_or(false));
+            if !wall {
+                self.building_codes[b] = self.building_codes[m];
+            }
+        }
+    }
+
+    /// The codes F030361 hands every other building (F032176: where it stands), as the door
+    /// chains read them (crate::door_chains): each placement's gateway and wall kind and code,
+    /// the player's buildings', each piece of furniture's and container's (with the interior
+    /// holding it, F037671), and each town's (Town vtable 0x118).
+    fn object_codes(&mut self) {
+        let flag = |data: &kenshi_data::GameDataContainer, rec: &str, k: &str| data.get(rec).is_some_and(|r| r.bools.get(k).copied().unwrap_or(false));
+        let n = self.placed.len();
+        let mut f = std::mem::take(&mut self.door_facts);
+        f.gateway = (0..n).map(|k| flag(&self.data, &self.placed[k].building, "is wall gate")).collect();
+        f.wall = (0..n).map(|k| flag(&self.data, &self.placed[k].building, "links together")).collect();
+        f.building_codes = self.building_codes.clone();
+        let m = self.buildings.len();
+        f.player_gateway = (0..m).map(|b| flag(&self.data, &self.buildings[b].record, "is wall gate")).collect();
+        f.player_wall = (0..m).map(|b| flag(&self.data, &self.buildings[b].record, "links together")).collect();
+        f.player_codes = (0..m).map(|b| self.nav.code_at(self.buildings[b].at.map(|v| v * METRES))).collect();
+        f.player_town = (0..m).map(|b| kenshi_world::town::current_town(&self.towns, self.buildings[b].at, None)).collect();
+        // (assumption) a building of the player's is down (+0x1a1) only once it is taken away
+        f.player_down = vec![false; m];
+        f.player_at = self.buildings.iter().map(|b| b.at).collect();
+        let interior_of = |inner: &[kenshi_world::interior::Interior], p: [f32; 3]| inner.iter().find(|v| v.contains(p)).map(|v| v.placement);
+        // F038479: a building with a parent (+0x80: the building whose layout holds it) has its
+        // parent's code; F030361 codes only the buildings at the top of that chain, by where
+        // they stand. A piece of furniture or a container is its placement's part (or the
+        // placement itself, when placed on its own); (stand-in) a placement's code where it
+        // stands, none (-1) as it was
+        let code = |placement: usize, p: [f32; 3]| match self.building_codes.get(placement).copied() {
+            Some(c) if c != -1 => c,
+            _ => self.nav.code_at(p.map(|v| v * METRES)),
+        };
+        f.furn_bld = self.furn.iter().map(|q| interior_of(&self.inner, q.position)).collect();
+        f.furn_codes = self.furn.iter().map(|q| code(q.placement, q.position)).collect();
+        // a town node's parent (+0x80) is the placement whose layout holds it
+        f.node_bld = self.general.iter().map(|n| n.placement).collect();
+        f.node_codes = self.general.iter().map(|n| code(n.placement, n.position)).collect();
+        f.stores = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let inside = interior_of(&self.inner, b.at.position);
+                (crate::loot::BOX_OWNER + k, (inside, code(b.at.placement, b.at.position)))
+            })
+            .collect();
+        f.town_codes = self.towns.iter().map(|t| self.nav.code_at(t.position.map(|v| v * METRES))).collect();
+        f.town_player = self.towns.iter().map(|t| t.faction.as_deref() == Some(crate::sim::PLAYER_FACTION)).collect();
+        self.door_facts = f;
+    }
+
+    /// The door chains' facts that change each step: where everyone is and stands (F039242,
+    /// F044467), each building's doors (+0x1c8) and each door's codes.
+    pub fn refresh_door_facts(&mut self) {
+        // the building each one is in (Character +0x80), which the interior triggers keep as
+        // bodies come and go (F037793): (stand-in) looked at each step for everyone not away,
+        // where the AI looked only as each one thought
+        for p in self.folk.iter_mut().filter(|p| !p.away) {
+            p.inside = kenshi_world::interior::building_at(&self.inner, p.mover.position_units());
+        }
+        let mut f = std::mem::take(&mut self.door_facts);
+        f.insides = self.folk.iter().map(|p| p.inside).collect();
+        f.dests = self.folk.iter().map(|p| (p.dest_building, p.dest_code)).collect();
+        // (as `keep_areas` has just kept them)
+        f.areas = self.folk.iter().map(|p| p.area).collect();
+        f.door_bld = self
+            .door_states
+            .iter()
+            .map(|d| match d.player_building {
+                Some(b) => crate::door_chains::Bld::Player(b),
+                None => crate::door_chains::Bld::Placed(d.door.placement),
+            })
+            .collect();
+        f.doors_of.clear();
+        for (d, b) in f.door_bld.iter().enumerate() {
+            if !self.door_states[d].gone {
+                f.doors_of.entry(*b).or_default().push(d);
+            }
+        }
+        for v in f.doors_of.values_mut() {
+            v.sort_by_key(|&d| (self.door_states[d].door.index, d));
+        }
+        f.door_codes = self.door_codes.clone();
+        if f.building_codes.len() != self.building_codes.len() {
+            f.building_codes = self.building_codes.clone();
+        }
+        self.door_facts = f;
     }
 
     /// The building whose own navmesh face `id` stands on (its section's placement).

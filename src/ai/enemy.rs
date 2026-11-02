@@ -7,7 +7,9 @@
 //!
 //! Not ported here: the squad's scoring of the candidates (F038638, which needs the squad's tuning
 //! object): callers pass a score, and the harness scores by nearness. The prisoner branch
-//! (F030709 / F039148: a character my faction holds counts only once let out) is left to the caller.
+//! (F030709 / F039148: a chained character of my faction is passed over while a slave, state 1,
+//! and is not held to the lying-down test) is left to the caller. F038642 (Attacking others) has
+//! its own pass: it skips one in a cage (Character +0x2f8 2); the caller filters those.
 
 /// The AI's area of interest (AI +0x2bc mode, +0x2c0 centre (x, z), +0x8 / +0xc radii).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,7 +99,13 @@ pub struct Known<Id> {
     pub lying: bool,
     /// Its faction is mine or an ally of it (F041488).
     pub ally: bool,
-    /// Its squad is the one my squad targets (F038606's first exception).
+    /// F038606's first exception: my squad's home town (the AI's Platoon, AI +0x10, vtable 0x98
+    /// = F045468: Platoon +0x148, its Ownerships; +0x30 the home's town) is set and is the town
+    /// it stands in (Character vtable 0x78, F039145: +0x1a0 vtable 0x70 -> +0x88).
+    pub in_my_home_town: bool,
+    /// (stand-in) Its squad is one my squad fights (the rewrite's squad fights and the attackers
+    /// of whom I protect); Kenshi has no such exception in F038606 (its Assault / Attacking
+    /// Squad finder F044506 picks the target squad's members instead).
     pub squad_target: bool,
     /// Its swing at me is under way (F038606: progress strictly between 0 and 1).
     pub swinging_at_me: bool,
@@ -126,7 +134,7 @@ pub fn find_enemy<Id: Copy>(
         if !in_leash(hold, me, &k.leash) {
             continue;
         }
-        if !(k.squad_target || in_area(area, me, k.position) || k.swinging_at_me) {
+        if !(k.in_my_home_town || k.squad_target || in_area(area, me, k.position) || k.swinging_at_me) {
             continue;
         }
         if first {
@@ -157,6 +165,7 @@ mod tests {
             carried: false,
             lying: false,
             ally: false,
+            in_my_home_town: false,
             squad_target: false,
             swinging_at_me: false,
             leash: LeashTarget {
@@ -177,6 +186,19 @@ mod tests {
         assert_eq!(find_enemy(&list, me, &Area::Me, None, true, &s), Some(1));
         list[1].seen = false;
         assert_eq!(find_enemy(&list, me, &Area::Me, None, false, &s), Some(1));
+    }
+
+    #[test]
+    fn home_town_passes_the_area() {
+        // F038606's first exception: one standing in my squad's home town is fought outside
+        // my area
+        let me = [0.0; 3];
+        let area = Area::Fixed { centre: [0.0, 0.0], r1: 100.0, r2: 0.0 };
+        let mut list = vec![k(1, 500.0)];
+        let s = nearest_score(me);
+        assert_eq!(find_enemy(&list, me, &area, None, false, &s), None);
+        list[0].in_my_home_town = true;
+        assert_eq!(find_enemy(&list, me, &area, None, false, &s), Some(1));
     }
 
     #[test]

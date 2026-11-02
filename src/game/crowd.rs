@@ -15,7 +15,7 @@
 //! within 20 units of its height. One seated or in a bed or a cage has an empty list.
 //!
 //! Then at each step (F024363's own test of each listed one, as it stands now): anyone not seated
-//! on a chair or throne and not carried pushes; every character is active (+0x1a9) here. Who is
+//! on a chair or throne and not carried pushes, if on screen (+0x1a9, `Person::on_screen`, F039194). Who is
 //! pushed: every mover that steps; one held in place (operating a machine, in bed, caged,
 //! carried, down, in a fight the arena runs) does not step.
 //!

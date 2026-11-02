@@ -10,11 +10,91 @@ fn main() {
     let (zx, zy): (i32, i32) = (a[1].parse().unwrap(), a[2].parse().unwrap());
     let seconds: f32 = a.get(3).map_or(180.0, |s| s.parse().unwrap());
     let mut sim = Sim::load(Path::new(&a[0]), zx, zy, 0, &[]);
+    // CENSUS_SOLIDS=1: the zone's building collision loaded as the game loads it (render::zone,
+    // `rebuild_statics`), so the ground rays (F040642) meet the buildings' parts as in the game
+    if std::env::var("CENSUS_SOLIDS").is_ok() {
+        let mut terrain = kenshi_world::Terrain::open(Path::new(&a[0])).unwrap();
+        let z = kenshi_render::zone::load_zone(Path::new(&a[0]), &sim.data, &sim.res, &mut terrain, (zx, zy), 0.0).unwrap();
+        let parts: Vec<_> = z.collision.iter().zip(z.collision_group.iter().copied()).map(|((t, s), g)| (t.compute_affine(), s.clone(), g)).collect();
+        let foliage: Vec<_> = z.foliage_collision.iter().map(|(t, s, g)| (t.compute_affine(), s.clone(), *g)).collect();
+        let statics = kenshi_physics::world::StaticWorld::grouped(parts.iter().chain(foliage.iter()).map(|(a, s, g)| (*a, &**s, *g)));
+        println!("solids {} at origin {:?}", statics.len(), z.origin);
+        sim.arena.obstacles = Some((std::sync::Arc::new(statics), z.origin.to_array()));
+    }
+    // CENSUS_FURN=k: furniture k, its placement and use nodes (F037744) and the navmesh round them
+    if let Some(k) = std::env::var("CENSUS_FURN").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let f = &sim.furn[k];
+        let p = &sim.placed[f.placement];
+        println!("approach {:?}", sim.furniture_approach[k]);
+        println!("furniture {k} {} ({}) at {:?} inside {} range {}; placement {} {} at {:?} world_y {:?} parent {:?} layouts {:?} / {:?}", f.name, f.record, f.position, f.inside, f.use_range, f.placement, p.building, p.position, p.world_y, p.parent, p.interior, p.exterior);
+        // the faces within 1 m of the furniture's height round it (x: a face, .: none), 2-unit steps
+        if std::env::var("CENSUS_FURN_GRID").is_ok() {
+            let m = kenshi_world::navmesh::METRES;
+            for dz in (-12..=12).rev() {
+                let row: String = (-15..=15).map(|dx| {
+                    let q = [(f.position[0] + dx as f32 * 2.0) * m, f.position[1] * m, (f.position[2] + dz as f32 * 2.0) * m];
+                    if sim.nav.vertical_face(q, 1.0).is_some() { 'x' } else { '.' }
+                }).collect();
+                println!("  {row}");
+            }
+        }
+        // CENSUS_FURN_CUT: the cutters within 5 m of it (outline in units, heights, furniture)
+        if std::env::var("CENSUS_FURN_CUT").is_ok() {
+            let m = kenshi_world::navmesh::METRES;
+            for c in sim.nav.cutters_around(f.position[0] * m, f.position[2] * m, 5.0) {
+                println!("  cutter {:?} y {:.0}..{:.0} furniture {}", c.0.iter().map(|v| [(v[0] / m).round(), (v[1] / m).round()]).collect::<Vec<_>>(), c.1 / m, c.2 / m, c.3);
+            }
+        }
+        for n in &sim.use_nodes[k] {
+            let m = kenshi_world::navmesh::METRES;
+            println!("  node {:?} navmesh {:?}", n.map(|v| v.round()), sim.nav.closest_point(n.map(|v| v * m), 5.0).map(|(_, q)| q.map(|v| (v / m).round())));
+        }
+    }
+    // CENSUS_DUPES: pieces of furniture of one record standing at one spot (to 0.1 unit)
+    if std::env::var("CENSUS_DUPES").is_ok() {
+        let mut seen: std::collections::BTreeMap<(String, [i64; 3]), Vec<usize>> = Default::default();
+        for (k, f) in sim.furn.iter().enumerate() {
+            seen.entry((f.record.clone(), f.position.map(|v| (v * 10.0).round() as i64))).or_default().push(k);
+        }
+        let dupes: Vec<_> = seen.iter().filter(|(_, v)| v.len() > 1).collect();
+        println!("furniture at one spot twice: {}", dupes.len());
+        for ((r, _), v) in dupes.iter().take(10) {
+            println!("  {r} {v:?}");
+        }
+    }
     let mut current: HashMap<u16, usize> = HashMap::new();
     let mut last: HashMap<usize, [f32; 3]> = HashMap::new();
     let mut stalled = 0usize;
+    // CENSUS_USERS: each person's place and furniture the tick before, to show where they stood
+    // when they took a furniture up
+    let users = std::env::var("CENSUS_USERS").is_ok();
+    let mut before: Vec<([f32; 3], Option<usize>)> = Vec::new();
     while sim.t < seconds {
+        if users {
+            before = sim.folk.iter().map(|p| (p.mover.position_units(), p.bed.or(p.operating))).collect();
+        }
         sim.step();
+        if users {
+            for (p, (at, had)) in sim.folk.iter().zip(&before) {
+                let Some(f) = p.bed.or(p.operating) else { continue };
+                if *had == Some(f) {
+                    continue;
+                }
+                let fp = sim.furn[f].position;
+                let node = sim.use_nodes[f].iter().map(|n| ((n[0] - at[0]).hypot(n[2] - at[2]), n[1] - at[1])).min_by(|a, b| a.0.total_cmp(&b.0));
+                println!(
+                    "t {:.1} {} took up {} {f} {} ({} nodes, use range {}): stood {:.1} across from it, nearest node {}",
+                    sim.t,
+                    p.id,
+                    if p.bed.is_some() { "bed" } else { "machine" },
+                    sim.furn[f].name,
+                    sim.use_nodes[f].len(),
+                    sim.furn[f].use_range,
+                    (fp[0] - at[0]).hypot(fp[2] - at[2]),
+                    node.map_or("-".to_string(), |(d, dy)| format!("{d:.1} across, {dy:.1} up")),
+                );
+            }
+        }
         if sim.tick.is_multiple_of(600) {
             for p in &sim.folk {
                 let at = p.mover.position_units();
@@ -85,7 +165,16 @@ fn main() {
                 let pos = p.mover.position;
                 // the nearest face: how far off (m, on the ground plane and up), its kind, cut
                 let closest = sim.nav.closest_point(pos, 5.0).map(|(f, q)| (f, (q[0] - pos[0]).hypot(q[2] - pos[2]), q[1] - pos[1], sim.nav.face(f).kind, sim.nav.face_cut(f)));
-                println!("offmesh t {:.2} {} at {:?} inside {:?} home {:?} bed {:?} op {:?} near {:?} closest {closest:?}", sim.t, p.id, p.mover.position_units().map(|v| v as i32), p.inside, p.home, p.bed, p.operating, p.near);
+                // and the terrain's height under it (units)
+                let u = p.mover.position_units();
+                let ground = sim.terrain.height_at(u[0], u[2]).ok();
+                println!("offmesh t {:.2} {} at {:?} inside {:?} home {:?} bed {:?} op {:?} near {:?} closest {closest:?} terrain {ground:?} on_screen {}", sim.t, p.id, u.map(|v| v as i32), p.inside, p.home, p.bed, p.operating, p.near, p.on_screen);
+            }
+        }
+        // CENSUS_REPATH: every 5 s, those asking for a path again or freed after a failed one
+        if sim.tick.is_multiple_of(300) && std::env::var("CENSUS_REPATH").is_ok() {
+            for p in sim.folk.iter().filter(|p| p.pathing.again || p.pathing.unstick || p.pathing.failed || p.pathing.pending) {
+                println!("repath t {:.1} {} at {:?} goal {:?} again {} unstick {} failed {} pending {} follow {} on_screen {} face {:?} task {:?}", sim.t, p.id, p.mover.position_units().map(|v| v as i32), p.pathing.goal.map(|g| g.map(|v| (v * 10.0) as i32)), p.pathing.again, p.pathing.unstick, p.pathing.failed, p.pathing.pending, p.pathing.follow.is_some(), p.on_screen, p.pathing.face, p.ai.current.as_ref().map(|c| c.task));
             }
         }
         // CENSUS_TRACE=<id>: that one's place and plan every 5 s (CENSUS_TRACE_TICKS: every tick)
@@ -93,7 +182,7 @@ fn main() {
             && let Some(w) = std::env::var("CENSUS_TRACE").ok().and_then(|v| v.parse::<usize>().ok())
         {
             let p = &sim.folk[w];
-            println!("t {:.2} {w} face {:?} op {:?} bed {:?} at {:?} town {:?} inside {:?} home {:?} speed {:.1} queue {:?}", sim.t, p.pathing.face, p.operating, p.bed, p.mover.position_units().map(|v| v as i32), p.town.map(|t| sim.towns[t].name.clone()), p.inside.map(|b| sim.data.get(&sim.placed[b].building).map_or(sim.placed[b].building.clone(), |r| r.name.clone())), p.home.map(|b| (b, sim.data.get(&sim.placed[b].building).map_or(sim.placed[b].building.clone(), |r| r.name.clone()))), p.speed, p.ai.queue.iter().map(|s| (s.task, s.target)).collect::<Vec<_>>());
+            println!("t {:.2} {w} face {:?} op {:?} bed {:?} at {:?} town {:?} inside {:?} home {:?} speed {:.1} queue {:?} path follow {} pending {} failed {} again {} unstick {} goal {:?} on_screen {} pf {} st {} next {:?} vel {:?}", sim.t, p.pathing.face, p.operating, p.bed, p.mover.position_units().map(|v| v as i32), p.town.map(|t| sim.towns[t].name.clone()), p.inside.map(|b| sim.data.get(&sim.placed[b].building).map_or(sim.placed[b].building.clone(), |r| r.name.clone())), p.home.map(|b| (b, sim.data.get(&sim.placed[b].building).map_or(sim.placed[b].building.clone(), |r| r.name.clone()))), p.speed, p.ai.queue.iter().map(|s| (s.task, s.target)).collect::<Vec<_>>(), p.pathing.follow.is_some(), p.pathing.pending, p.pathing.failed, p.pathing.again, p.pathing.unstick, p.pathing.goal.map(|g| g.map(|v| (v * 10.0) as i32)), p.on_screen, kenshi_world::navmesh::PATHS[1].load(std::sync::atomic::Ordering::Relaxed), kenshi_world::navmesh::STUCK.load(std::sync::atomic::Ordering::Relaxed), p.pathing.follow.as_ref().map(|f| (f.path.next, f.path.edges.len())), p.mover.velocity.map(|v| (v * 10.0) as i32));
         }
         if sim.tick.is_multiple_of(60) {
             for p in &sim.folk {
@@ -115,6 +204,28 @@ fn main() {
     println!("goals held (task: person-seconds):");
     for (t, n) in c.iter().take(30) {
         println!("  {t:4} {:32} {n}", name(*t));
+    }
+    // CENSUS_USERS: who uses furniture at the end (in bed, operating), where they stand against
+    // the furniture and its nearest use node (F037744), and the building it is in
+    if std::env::var("CENSUS_USERS").is_ok() {
+        for p in &sim.folk {
+            let Some(f) = p.bed.or(p.operating) else { continue };
+            let at = p.mover.position_units();
+            let fp = sim.furn[f].position;
+            let node = sim.use_nodes[f].iter().map(|n| (n[0] - at[0]).hypot(n[2] - at[2])).fold(f32::MAX, f32::min);
+            println!(
+                "user {} {} furniture {f} {} (function {}, {} nodes, placement {}) at {:?}: {:.1} from it, {} from its nearest node",
+                p.id,
+                if p.bed.is_some() { "in bed" } else { "operating" },
+                sim.furn[f].name,
+                sim.furn[f].function,
+                sim.use_nodes[f].len(),
+                sim.furn[f].placement,
+                at.map(|v| v.round()),
+                (fp[0] - at[0]).hypot(fp[2] - at[2]),
+                if node == f32::MAX { "-".to_string() } else { format!("{node:.1}") }
+            );
+        }
     }
     // the turrets and who mans them
     let manned = sim.arena.turrets.iter().filter(|t| t.operator.is_some()).count();

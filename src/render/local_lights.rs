@@ -34,6 +34,19 @@ pub struct LocalLight {
     pub colour: Vec3,
     pub power: f32,
     pub effect: i32,
+    /// Its building's power factor (F037859: the power scale is the light's own times its
+    /// building's vtable 0x368; hidden at 0), set by the game each frame; 1 by default.
+    pub factor: f32,
+}
+
+/// A building's light: its zone, building (placement index) and, for one of the furniture the
+/// building places, that furniture's place in the building's frame; whose power factor the
+/// game sets as `LocalLight::factor`.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct BuildingLight {
+    pub zone: (i32, i32),
+    pub building: usize,
+    pub held: Option<Vec3>,
 }
 
 /// A light of furniture inside a building (F037795): its zone and building (placement index);
@@ -80,7 +93,7 @@ pub fn spawn_light(commands: &mut Commands, data: &GameDataContainer, light: &st
     let power = (f("brightness", 1.0) + (hash(at, 1) * 2.0 - 1.0) * variance).max(0.0);
     let colour = colour(r);
     let effect = r.ints.get("effect").copied().unwrap_or(0);
-    let local = LocalLight { colour, power, effect };
+    let local = LocalLight { colour, power, effect, factor: 1.0 };
     let c = colour * power;
     let tint = Color::linear_rgb(c.x, c.y, c.z);
     let place = Transform::from_translation(at).with_rotation(rot);
@@ -115,16 +128,23 @@ pub fn animate(
             _ => None,
         }
     };
+    // F037859: times the building's power factor (at 0 not drawn)
+    let colour = |l: &LocalLight| -> Option<Color> {
+        let c = l.colour * l.power * scale(l).unwrap_or(1.0).max(0.0) * l.factor.max(0.0);
+        Some(Color::linear_rgb(c.x, c.y, c.z))
+    };
     for (l, mut p) in &mut points {
-        if let Some(s) = scale(l) {
-            let c = l.colour * l.power * s.max(0.0);
-            p.color = Color::linear_rgb(c.x, c.y, c.z);
+        if let Some(c) = colour(l)
+            && p.color != c
+        {
+            p.color = c;
         }
     }
     for (l, mut p) in &mut spots {
-        if let Some(s) = scale(l) {
-            let c = l.colour * l.power * s.max(0.0);
-            p.color = Color::linear_rgb(c.x, c.y, c.z);
+        if let Some(c) = colour(l)
+            && p.color != c
+        {
+            p.color = c;
         }
     }
 }

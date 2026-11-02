@@ -99,10 +99,16 @@ pub const GOING_TO_BED: u16 = kenshi_ai::task_system::GOING_TO_BED;
 /// The runnable steps carried out here (`jobs_tick`).
 pub const JOB_RUNNABLE: [u16; 8] = [BUILDING, REPAIRING, ADDING_MATERIALS, TRAINING, COLLECTING_BUILD_MATS, GETTING_OUT_OF_BED_INJURED, COLLECTING_RESOURCE, HAULING_TO];
 /// The tasks whose target finders are here.
-pub const JOB_FINDERS: [u16; 7] = [ENGINEER, FINDING_BUILD_MATS, DITCHING_RESOURCES, TRY_FILLING_MACHINE, TRY_EMPTYING_MACHINE, DITCHING_TO_MAKE_SPACE, OPERATING_AUTOMATIC];
+pub const JOB_FINDERS: [u16; 8] = [ENGINEER, FINDING_BUILD_MATS, DITCHING_RESOURCES, TRY_FILLING_MACHINE, TRY_EMPTYING_MACHINE, DITCHING_TO_MAKE_SPACE, OPERATING_AUTOMATIC, UNJAM_ALL_MACHINES];
+/// Unjam all machines (90, a generic task; finder F038620) and Unjamming machine (91, generic).
+pub const UNJAM_ALL_MACHINES: u16 = 90;
+pub const UNJAMMING_MACHINE: u16 = 91;
+/// F038620's search mask (F047558): mine, resource storage, refinery, generator, crafting,
+/// general storage, rain collector.
+const UNJAM_MASK: u32 = 0x4002436;
 /// Generic tasks (the factory's case 107) among the steps: they carry nothing out. ((assumption)
 /// The hauling goals 94, 113, 114 and 152 among them: they have no Task class of their own.)
-const GENERIC: [u16; 9] = [ENGINEER, FINDING_BUILD_MATS, DITCHING_RESOURCES, SITTING_AROUND, GOING_TO_BED, TRY_FILLING_MACHINE, TRY_EMPTYING_MACHINE, DITCHING_TO_MAKE_SPACE, OPERATING_AUTOMATIC];
+const GENERIC: [u16; 11] = [ENGINEER, FINDING_BUILD_MATS, DITCHING_RESOURCES, SITTING_AROUND, GOING_TO_BED, TRY_FILLING_MACHINE, TRY_EMPTYING_MACHINE, DITCHING_TO_MAKE_SPACE, OPERATING_AUTOMATIC, UNJAM_ALL_MACHINES, UNJAMMING_MACHINE];
 /// (stand-in) How near a building of the player's counts as at home, for the idle habits.
 pub const HOME_RANGE: f32 = 2500.0;
 /// F038650 / F038584: the health share at or under which the hurt go to bed, over which they
@@ -124,9 +130,6 @@ const SITE_REACH: f32 = 15.0;
 const STORE_REACH: f32 = 40.0;
 /// How near a building an operator works it (crate::production's `at_building`).
 const OPERATE_REACH: f32 = 40.0;
-/// (assumption) How near a loose item one picks it up: within the planner's isAtLocation
-/// (AT_LOCATION_SQ 144, 12 units) and a step's slack.
-const PICKUP_REACH: f32 = 25.0;
 /// F050347: the falloff of a building's score with its squared distance (81000000), x 2; at
 /// none or less, 0.0001.
 const ENGINEER_FALLOFF_SQ: f32 = 81_000_000.0;
@@ -359,7 +362,7 @@ fn near(a: [f32; 3], b: [f32; 3], r: f32) -> bool {
 /// Whether one more of `item` would go in (as `Inventory::add` puts it: onto a stack of its
 /// kind with room, else a section kept to it or the main grid's first free cell, else the worn
 /// backpack).
-fn one_fits(inv: &kenshi_char::inventory::Inventory, item: &kenshi_char::inventory::Item) -> bool {
+pub(crate) fn one_fits(inv: &kenshi_char::inventory::Inventory, item: &kenshi_char::inventory::Item) -> bool {
     let mut trial = inv.clone();
     trial.add(item.clone(), false)
 }
@@ -401,8 +404,8 @@ impl JobsView {
     pub fn claims(&self, me: usize, c: u16, t: &Target) -> bool {
         let mine = self.people.contains_key(&me);
         match t {
-            _ if mine && matches!(c, 38 | 86 | 147) => true,
-            Target::Building(_) => matches!(c, 1 | 2 | 50 | 51 | 56 | 71 | 73 | 93 | 62 | 63 | 66 | 67 | 82 | 89 | 105 | 169),
+            _ if mine && matches!(c, 38 | 86 | 147 | 65) => true,
+            Target::Building(_) => matches!(c, 1 | 2 | 50 | 51 | 56 | 71 | 73 | 93 | 62 | 63 | 64 | 66 | 67 | 82 | 89 | 105 | 169),
             Target::Store(o) => (BUILDING_OWNER..BOX_OWNER).contains(o) && mine && matches!(c, 1 | 2 | 62 | 63 | 66 | 67 | 82 | 89 | 105 | 150 | 169),
             Target::Item(_) => mine && matches!(c, 66 | 82 | 150),
             _ => false,
@@ -490,6 +493,40 @@ impl JobsView {
     /// and not dead or with all taken off, F022884); a wind generator's never
     /// (F038277); a StorageBuilding's typed container with room (F029373: under its limit, else
     /// room; keeping none, room for its category's item).
+    /// "The machine is full." (F038677: +0x578: a machine's output's full state, F029267; a
+    /// storage's F029266 false; a farm's, F022880: full and not dead).
+    pub fn machine_full(&self, k: usize) -> bool {
+        let Some(s) = self.sites.get(k) else { return false };
+        s.machine && (!s.containers || s.out.is_some()) && s.full && s.farm.is_none_or(|(_, death, threshold, ..)| death < threshold)
+    }
+
+    /// @fn F038681
+    ///
+    /// isMachineJammed: a building's input empty (its vtable +0x4a8) or its output full
+    /// (+0x578).
+    pub fn jammed(&self, k: usize) -> bool {
+        self.input_empty(k) || self.machine_full(k)
+    }
+
+    /// @fn F038620
+    ///
+    /// Unjam all machines' finder: for one in a town (Character +0x88: the player's people's
+    /// outpost), of its buildings whose function is in 0x4002436 (F047558), in order, the first
+    /// machine (vtable 0x3b0: a ProductionBuilding and its kin) not producing
+    /// (ProductionBuilding +0x468 0 or 1; F029326 sets 2 as it makes something).
+    /// (stand-in) +0x468 is not kept here: a machine not producing is taken as a jammed one
+    /// (F038681), the cases F029326 leaves at 0 or 1. (not ported: needs the towns' machines'
+    /// containers, a town's production) An NPC town's machines.
+    pub fn unjam_target(&self, me: usize) -> Option<Target> {
+        let outpost = self.people.get(&me)?.outpost?;
+        (0..self.sites.len())
+            .find(|&b| {
+                let s = &self.sites[b];
+                s.outpost == Some(outpost) && s.done && s.machine && (0..32).contains(&s.function) && UNJAM_MASK & (1 << s.function) != 0 && self.jammed(b)
+            })
+            .map(Target::Building)
+    }
+
     pub fn input_empty(&self, k: usize) -> bool {
         let Some(s) = self.sites.get(k) else { return false };
         if s.class == BuildingClass::WindGenerator {
@@ -737,6 +774,9 @@ impl JobsView {
             // DITCHED_ALL_RESOURCES: (stand-in, the ditch finder's) nothing carried a storage
             // keeps
             (147, Some(k)) => return Some(k.ditch_to.is_none()),
+            // isAnyMachineJammed (F038682): of my squad's Ownerships' buildings (F044526 +0x58:
+            // the player's for the player's people) one jammed (F038681)
+            (65, Some(_)) => return Some((0..self.sites.len()).any(|b| self.sites[b].confirmed && self.jammed(b))),
             _ => {}
         }
         if let Target::Item(id) = *t {
@@ -774,10 +814,12 @@ impl JobsView {
             93 => s.powered,
             // "It's empty." (F038534: +0x4a8)
             62 => self.input_empty(b),
+            // isMachineJammed (F038681)
+            64 => self.jammed(b),
             // "The machine is full." (F038677: +0x578: a machine's output's full state, F029267;
             // a storage's F029266 false)
             // (a farm's, F022880: full and not dead)
-            63 => s.machine && (!s.containers || s.out.is_some()) && s.full && s.farm.is_none_or(|(_, death, threshold, ..)| death < threshold),
+            63 => self.machine_full(b),
             // isMachineOutputEmpty (F038679: +0x580: a machine's output, F029269 (none: false); a
             // storage's inventory, F029268)
             105 => {
@@ -995,6 +1037,7 @@ impl JobsView {
             TRY_EMPTYING_MACHINE | DITCHING_TO_MAKE_SPACE | OPERATING_AUTOMATIC if self.people.contains_key(&me) => self.storage_search(me, pos, t, true),
             TRY_FILLING_MACHINE if self.people.contains_key(&me) => self.fill_source(me, pos, t),
             ENGINEER => self.engineer_site(me, pos).map(Target::Building),
+            UNJAM_ALL_MACHINES => self.unjam_target(me),
             FINDING_BUILD_MATS => match *t {
                 Target::Building(b) => self.materials_store(me, b, pos),
                 _ => None,
@@ -1122,7 +1165,7 @@ impl Sim {
             // a machine still set up the old way: its products, ingredients and output
             let (products, inputs): (Vec<String>, Vec<String>) = match func.filter(|_| machine && !containers) {
                 Some((f, _)) => (
-                    f.refs("produces").iter().chain(f.refs("item crafts").iter()).map(|(s, _)| s.clone()).collect(),
+                    f.refs("produces").iter().map(|(s, _)| s.clone()).chain(self.crafts(b)).collect(),
                     f.refs("consumes").iter().filter(|(_, v)| v[1] > 0).map(|(s, _)| s.clone()).collect(),
                 ),
                 None => (vec![], vec![]),
@@ -1163,7 +1206,7 @@ impl Sim {
                 powered: self.has_power(b),
                 stock: if pb.done { pb.storage.as_ref().map_or(vec![], count) } else { vec![] },
                 class,
-                kind: class.kind(),
+                kind: rec.map_or(class.kind(), |r| crate::base::BuildingClass::kind_of(&self.data, r)),
                 machine,
                 hauls,
                 function: func.map_or(0, |(_, k)| k),
@@ -1301,7 +1344,12 @@ impl Sim {
         // (stand-in) the zone's free beds and seats near the player's buildings
         let free = |k: usize| self.operators.get(k).is_none_or(|o| o.is_none()) && self.bed_taken.get(k).is_none_or(|o| o.is_none());
         let homely = |k: usize, functions: &[i32]| functions.contains(&self.furn[k].function) && free(k) && at_home(self.furn[k].position);
-        let beds = (0..self.furn.len()).filter(|&k| homely(k, &[BF_BED])).map(|k| (k, self.furniture_approach[k])).collect();
+        // (stand-in) only the beds the player's people sleep in free (F030720 price 0,
+        // crate::bed_rental): F047587's player branch takes the player's own beds, not the town's
+        // rented or private ones
+        let one_of_mine = self.folk.iter().find(|p| p.player && !p.dead).map(|p| p.id);
+        let free_bed = |k: usize| one_of_mine.is_none_or(|w| self.bed_price(k, w) == 0);
+        let beds = (0..self.furn.len()).filter(|&k| homely(k, &[BF_BED]) && free_bed(k)).map(|k| (k, self.furniture_approach[k])).collect();
         let chairs = (0..self.furn.len()).filter(|&k| homely(k, &[BF_CHAIR, BF_THRONE])).map(|k| (k, self.furniture_approach[k])).collect();
         let death_items = data.get(DEATH_ITEMS).map_or(vec![], |r| r.refs("death items").iter().map(|(s, _)| s.clone()).collect());
         let ground = self
@@ -1342,14 +1390,22 @@ impl Sim {
     /// +0x2b0) and my thieving trained (F047469: 20). Into my inventory, else my backpack
     /// (Character +0x168): its sound (F039184 / F039186: "Character_Pick_Up_Ground" with the
     /// item's Inventory_Items, `Sim::ground_pickups`);
-    /// none of it fitting: "I can't pick that up" said. (assumption) An animal's food (an animal
-    /// picking up an item of "item function" 17: eaten) is not asked: animals have no jobs.
+    /// none of it fitting: "I can't pick that up" said. An animal (Character vtable 0x248)
+    /// picking up a severed limb (item class +0x124 0x11) puts it in its mouth (F039257,
+    /// crate::mouth) and is done. (not ported) An animal that cannot fit an item that is food
+    /// for it (F033688) eats it when hungry (F049b4d, untraced).
     /// Whether it was taken.
     pub fn pick_up_item(&mut self, me: usize, id: u64) -> bool {
         let Some(k) = self.ground.iter().position(|g| g.id == id) else { return false };
         let kind = self.ground[k].item.kind.map_or(-1, |t| t as i32);
         if !matches!(kind, 4 | 2 | 3 | 0x2e | 0x56 | 0x66 | 0x6b | 0x6f) {
             return false;
+        }
+        if self.folk[me].race.is_some()
+            && self.data.get(&self.ground[k].item.record).and_then(|r| r.ints.get("item function").copied()) == Some(crate::mouth::ITEM_SEVERED_LIMB)
+        {
+            // (an item in a mouth, +0xd8, is not on the ground here to be asked for)
+            return self.put_in_mouth(me, k);
         }
         let at = self.ground[k].at;
         let owner = self.spots.iter().find(|s| s.item == Some(id)).and_then(|s| s.owner.clone()).or_else(|| self.ground[k].item.owner.clone());
@@ -1361,7 +1417,9 @@ impl Sim {
             item.owner = owner.clone();
         }
         let (name, record) = (item.name.clone(), item.record.clone());
-        if !self.folk[me].inventory.add(item, false) {
+        // Character vtable 0x168 (F039212): the inventory's add (vtable 0x18, F043602), the
+        // sections other than the main grid first (a weapon into a free weapon slot)
+        if !self.folk[me].inventory.add(item, true) {
             self.say(me, "I can't pick that up".to_string());
             return false;
         }
@@ -1679,7 +1737,7 @@ impl Sim {
             let Some(step) = self.folk[me].ai.queue.first().cloned() else { continue };
             let pos = self.folk[me].mover.position_units();
             let done = |sim: &mut Sim| {
-                sim.folk[me].ai.queue.remove(0);
+                sim.folk[me].ai.pop_front_task();
                 sim.folk[me].started = false;
                 sim.folk[me].rethink = true;
             };
@@ -1698,7 +1756,7 @@ impl Sim {
             match (step.task, step.target) {
                 // the generic tasks carry nothing out
                 (t, _) if GENERIC.contains(&t) => {
-                    self.folk[me].ai.queue.remove(0);
+                    self.folk[me].ai.pop_front_task();
                     self.folk[me].started = false;
                 }
                 // Task_Build (F031256): by the building, its update (`build_work`) until it is
@@ -1734,7 +1792,7 @@ impl Sim {
                 // other class for it, F030716), as for 92
                 (COLLECTING_BUILD_MATS, Target::Item(id)) => {
                     let Some(at) = self.jobs_state.view.ground_at(id) else { give_up(self); continue };
-                    if !near(pos, at, PICKUP_REACH) {
+                    if !crate::loot::item_in_reach(pos, crate::loot::is_moving(&self.folk[me].mover), at) {
                         give_up(self);
                         continue;
                     }
@@ -1787,7 +1845,7 @@ impl Sim {
                 // it, F030716; its update F031289, `pick_up_item`), by it
                 (COLLECTING_RESOURCE, Target::Item(id)) => {
                     let Some(at) = self.jobs_state.view.ground_at(id) else { give_up(self); continue };
-                    if !near(pos, at, PICKUP_REACH) {
+                    if !crate::loot::item_in_reach(pos, crate::loot::is_moving(&self.folk[me].mover), at) {
                         give_up(self);
                         continue;
                     }
@@ -1867,7 +1925,7 @@ impl Sim {
                     moved |= put > 0;
                     done(self);
                 }
-                // Task_GetOutOfBed: out of the bed, by it
+                // Task_GetOutOfBed (F031191): out of the bed, left where the bed placed it
                 (GETTING_OUT_OF_BED_INJURED, _) => {
                     if let Some(b) = self.folk[me].bed.take() {
                         if self.operators.get(b).copied().flatten() == Some(me) {
@@ -1876,9 +1934,7 @@ impl Sim {
                         if self.bed_taken.get(b).copied().flatten() == Some(me) {
                             self.bed_taken[b] = None;
                         }
-                        let at = self.furniture_approach[b].map(|v| v * kenshi_world::navmesh::METRES);
-                        self.folk[me].mover.position = at;
-                        self.arena.f[me].mover.position = at;
+                        self.folk[me].bed_pose = None;
                         self.folk[me].woke_at = self.t as f64 / self.hour_secs;
                     }
                     done(self);

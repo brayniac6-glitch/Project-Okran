@@ -98,6 +98,10 @@ pub struct Contract {
     pub was: Vec<Option<String>>,
     /// When it ends (game hours).
     pub until: f64,
+    /// Broken (+0xa8, `Sim::contract_crime_seen`): a member saw its hirer's side commit a
+    /// crime it took for a friend's.
+    #[serde(default)]
+    pub broken: bool,
 }
 
 /// (assumption) How long a squad keeps a short-term tag after it was last set (game hours): the
@@ -504,8 +508,9 @@ impl Sim {
             // faction
             70 => eq(self.training_owner(subject).is_some_and(|f| Some(&f) == sp.faction.as_ref())),
             56 => eq(self.arena.f[subject].active),
-            // DC_IM_UNARMED (F038618): no weapon
-            48 => eq(!s.inventory.equipped().any(|i| i.kind == Some(kenshi_data::ItemType::Weapon))),
+            // DC_IM_UNARMED (F040880 case 0x30): hasWeapon (F038618, crate::weapons) on the
+            // subject's AI not so
+            48 => eq(!self.has_weapon(subject)),
             // DC_WITHIN_TOWN_WALLS (vtable 0x118, F044467): the gate code it stands in is above
             // 0 (a region behind a door or gate, crate::gate_codes)
             57 => eq(self.area(subject) > 0),
@@ -1259,6 +1264,12 @@ impl Sim {
     }
 
     /// Person `id`'s race record: an animal's own, else as its look draws it.
+    /// Person `id`'s squad's SQUAD_TEMPLATE (its platoon's).
+    pub fn squad_template_of(&self, id: usize) -> Option<&kenshi_data::GameData> {
+        let pl = self.folk.get(id)?.platoon?;
+        self.squad_template.get(&pl).and_then(|t| self.data.get(t))
+    }
+
     pub fn race_of(&self, id: usize) -> Option<String> {
         let p = &self.folk[id];
         if let Some(r) = &p.race {
@@ -1272,7 +1283,7 @@ impl Sim {
         if let Some(r) = self.race_rolls.lock().unwrap().get(&key) {
             return r.clone();
         }
-        let r = crate::looks_roll::race_and_sex(&self.data, &self.install, p, "Greenlander").map(|(r, _, _)| r.string_id.clone());
+        let r = crate::looks_roll::race_and_sex(&self.data, &self.install, p, self.squad_template_of(id), "Greenlander").map(|(r, _, _)| r.string_id.clone());
         self.race_rolls.lock().unwrap().insert(key, r.clone());
         r
     }
@@ -1290,7 +1301,7 @@ impl Sim {
     /// Whether person `id` is a woman (the character editor's, else as its look draws it).
     pub fn is_female(&self, id: usize) -> bool {
         let p = &self.folk[id];
-        p.female.unwrap_or_else(|| crate::looks_roll::race_and_sex(&self.data, &self.install, p, "Greenlander").is_some_and(|(_, f, _)| f))
+        p.female.unwrap_or_else(|| crate::looks_roll::race_and_sex(&self.data, &self.install, p, self.squad_template_of(p.id), "Greenlander").is_some_and(|(_, f, _)| f))
     }
 
     /// @fn F040031
@@ -1662,9 +1673,26 @@ impl Sim {
     /// its "chance permanent" (rolled once per speaker) and "chance temporary" (each time), 99
     /// or more always (F040888); "target is type" (`type_ok`).
     fn dialogue_open(&mut self, d: &GameData, npc: usize, player: usize, event: i32) -> bool {
+        if !self.dialogue_open_now(d, npc, player, event) {
+            return false;
+        }
+        let key = (npc, d.string_id.clone());
+        let num = |k: &str, default: f32| d.floats.get(k).copied().or_else(|| d.ints.get(k).map(|&v| v as f32)).unwrap_or(default);
+        let permanent = num("chance permanent", 100.0);
+        if permanent < 99.0 {
+            let roll = self.rng.uniform() * 100.0;
+            if !*self.dialog_memory.has.entry(key.clone()).or_insert(roll < permanent) {
+                return false;
+            }
+        }
+        let temporary = num("chance temporary", 100.0);
+        !(temporary < 99.0 && self.rng.uniform() * 100.0 > temporary)
+    }
+
+    /// `dialogue_open` but its chances: locks, type, one at a time, enemies, repetition.
+    fn dialogue_open_now(&self, d: &GameData, npc: usize, player: usize, event: i32) -> bool {
         let key = (npc, d.string_id.clone());
         let flag = |k: &str| d.bools.get(k).copied().unwrap_or(false);
-        let num = |k: &str, default: f32| d.floats.get(k).copied().or_else(|| d.ints.get(k).map(|&v| v as f32)).unwrap_or(default);
         if self.dialog_memory.locked.contains(&key) || (flag("locked") && !self.dialog_memory.unlocked.contains(&key)) {
             return false;
         }
@@ -1689,18 +1717,44 @@ impl Sim {
                 return false;
             }
         }
-        if self.said_lately(d, npc) {
+        !self.said_lately(d, npc)
+    }
+
+    /// @fn F040894
+    ///
+    /// Whether `npc` has something to say to `player` (the pointer's "talk", F045582): its
+    /// dialogue's +0xc8 set (an interrupt waiting, the "s_talk" pointer: `has_interrupt`), else
+    /// not dead or down nor one of the player's, and one of its EV_PLAYER_TALK_TO_ME dialogues
+    /// would open now (F040892 with its last argument 0: as `pick_opening`, nothing remembered).
+    /// (assumption) A "chance permanent" not yet rolled and a "chance temporary" count as passed;
+    /// one already lost fails.
+    pub fn would_talk(&self, npc: usize, player: usize) -> bool {
+        if self.has_interrupt(npc) {
+            return true;
+        }
+        let p = &self.folk[npc];
+        if p.dead || p.down || p.player {
             return false;
         }
-        let permanent = num("chance permanent", 100.0);
-        if permanent < 99.0 {
-            let roll = self.rng.uniform() * 100.0;
-            if !*self.dialog_memory.has.entry(key.clone()).or_insert(roll < permanent) {
-                return false;
-            }
+        let mut packages = self.packages_of(npc);
+        if let Some(pk) = p.package.as_deref().and_then(|k| self.data.get(k)) {
+            packages.push(pk.clone());
         }
-        let temporary = num("chance temporary", 100.0);
-        !(temporary < 99.0 && self.rng.uniform() * 100.0 > temporary)
+        let personal: Vec<String> = p.character.as_deref().and_then(|c| self.data.get(c)).map(|c| c.refs("dialogue").iter().map(|(s, _)| s.clone()).collect()).unwrap_or_default();
+        let listed = packages.iter().flat_map(|pkg| pkg.refs("dialogs").iter()).filter(|(_, e)| e.contains(&EV_PLAYER_TALK_TO_ME)).map(|(s, _)| s.clone()).chain(personal);
+        listed.into_iter().any(|sid| {
+            let Some(d) = self.data.get(&sid).filter(|d| !unfinished(d)) else { return false };
+            let Some(to) = self.filters_target(d, npc, player) else { return false };
+            self.dialogue_open_now(d, npc, to, EV_PLAYER_TALK_TO_ME)
+                && self.dialog_memory.has.get(&(npc, d.string_id.clone())) != Some(&false)
+                && self.conditions_pass(d, npc, to)
+                && d.refs("lines").iter().filter_map(|(s, _)| self.data.get(s)).any(|l| self.line_open(l, npc, to))
+        })
+    }
+
+    /// Whether `npc` holds an interrupt for the player now (a line's "interrupt", unexpired).
+    pub fn has_interrupt(&self, npc: usize) -> bool {
+        self.dialog_memory.interrupt.get(&npc).is_some_and(|(sid, until)| self.hours_gone() < *until && self.data.get(sid).is_some())
     }
 
     /// @fn F040912
@@ -2447,7 +2501,7 @@ impl Sim {
         }
         let leader = members.iter().copied().find(|&m| self.folk[m].role == 5).unwrap_or(npc);
         let until = self.hours_gone() + hours;
-        self.contracts.push(Contract { members, leader, hirer, package: pkg.to_string(), was, until });
+        self.contracts.push(Contract { members, leader, hirer, package: pkg.to_string(), was, until, broken: false });
     }
 
     /// Dialogue `sid` started by `npc` with `player` at the line it would open with.
@@ -2468,8 +2522,14 @@ impl Sim {
     /// leaders telling whoever hired them (`Contract`).
     pub fn contract_tick(&mut self) {
         let now = self.hours_gone();
-        let done: Vec<Contract> = self.contracts.iter().filter(|c| now >= c.until).cloned().collect();
-        self.contracts.retain(|c| now < c.until);
+        // a broken Contract_HiredAlly / DefendPlayerBase is over too (F029021: +0xa8)
+        let over: Vec<bool> = (0..self.contracts.len()).map(|k| now >= self.contracts[k].until || (self.contracts[k].broken && self.contract_hired_ally(k))).collect();
+        let done: Vec<Contract> = self.contracts.iter().zip(&over).filter(|(_, o)| **o).map(|(c, _)| c.clone()).collect();
+        let mut k = 0;
+        self.contracts.retain(|_| {
+            k += 1;
+            !over[k - 1]
+        });
         for c in done {
             for (m, was) in c.members.iter().zip(&c.was) {
                 if let Some(p) = was {
@@ -2527,14 +2587,18 @@ impl Sim {
 
     /// @fn F038617
     ///
-    /// A character's fighting level for the bail window: (toughness + the better of martial
-    /// arts and melee attack + the better of strength and dexterity) / 3. (assumption) The
-    /// toughness's factor (+0x34) 1, the arts' and attack's weapon bonuses (F047041, F047042)
-    /// left out.
+    /// A character's fighting level for the bail window, as a whole number: (toughness (+0x90)
+    /// x CharStats +0x34 (the maturity) + the better of martial arts (F047041 with its flag 0:
+    /// the unarmed bonus unbuffed) and melee attack (F047042: (the attack bonus buffed,
+    /// F047029 flag 1, + melee attack +0x120) x the maturity) + the better of strength (+0x80)
+    /// and dexterity (+0x88)) / 3.
     fn fighting_level(&self, id: usize) -> f32 {
         use kenshi_char::StatsEnumerated::*;
-        let l = |s| self.arena.f[id].level(s);
-        (l(StatToughness) + l(StatMartialarts).max(l(StatMeleeAttack)) + l(StatStrength).max(l(StatDexterity))) / 3.0
+        let f = &self.arena.f[id];
+        let l = |s| f.level(s);
+        let arts = kenshi_combat::attack::martial_arts(f.load, f.gear.unarmed, l(StatMartialarts), f.body.maturity);
+        let attack = (f.attack_bonus() as f32 + l(StatMeleeAttack)) * f.body.maturity;
+        ((l(StatToughness) * f.body.maturity + arts.max(attack) + l(StatStrength).max(l(StatDexterity))) / 3.0).trunc()
     }
 
     /// @fn F041452
@@ -2563,6 +2627,8 @@ impl Sim {
         self.folk[id].prison = None;
         self.folk[id].shackled = false;
         self.folk[id].bounties.clear();
+        // released (the state object's +0xea)
+        self.law_state.freed.insert(id);
         if self.folk[id].slave.is_some() {
             self.set_slave_state(id, 0);
         }
@@ -2738,6 +2804,8 @@ impl Sim {
             {
                 foes.push(side);
             }
+            // each turns on the target (F039209) and says its line
+            self.aggressor_notice(k, target);
             self.bark(k, target, crate::speech::EV_I_SEE_ENEMY_PLAYER);
         }
         if !answering.is_empty() {

@@ -919,22 +919,34 @@ impl CharRoads {
         {
             p.reset();
         }
-        if dist2(position, goal) > ROAD_GOAL_FAR_CHARACTER && !self.active() {
-            let mut m = AbstractMovement {
-                position,
-                target: self.goal,
-                road: self.path.take(),
-                road_factor: self.road_factor,
-                ..AbstractMovement::new(position, 0.0)
-            };
-            let took = m.road_route(net, goal);
-            self.path = m.road;
-            if took && let Some(p) = &self.path {
-                self.goal = goal;
-                return p.target(net);
-            }
+        if dist2(position, goal) > ROAD_GOAL_FAR_CHARACTER
+            && !self.active()
+            && self.route(net, position, goal)
+            && let Some(p) = &self.path
+        {
+            return p.target(net);
         }
         goal
+    }
+
+    /// @fn F040644
+    ///
+    /// The roads to `goal` from `position` taken if they pay at the road factor
+    /// (`AbstractMovement::road_route`); taken, `goal` is the goal past them. Whether taken.
+    pub fn route(&mut self, net: &RoadNetwork, position: [f32; 3], goal: [f32; 3]) -> bool {
+        let mut m = AbstractMovement {
+            position,
+            target: self.goal,
+            road: self.path.take(),
+            road_factor: self.road_factor,
+            ..AbstractMovement::new(position, 0.0)
+        };
+        let took = m.road_route(net, goal);
+        self.path = m.road;
+        if took {
+            self.goal = goal;
+        }
+        took
     }
 
     /// @fn F040650

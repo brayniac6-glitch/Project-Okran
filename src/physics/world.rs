@@ -43,6 +43,8 @@ impl Solid {
 pub struct TriMesh {
     tris: Vec<[Vec3; 3]>,
     lo: Vec3,
+    /// The triangles' bounds' far corner (rays are marched only through the bounds).
+    hi: Vec3,
     cell: f32,
     cols: i32,
     rows: i32,
@@ -52,6 +54,11 @@ pub struct TriMesh {
 const MESH_CELL: f32 = 8.0;
 
 impl TriMesh {
+    /// Its triangles (its own frame).
+    pub fn triangles(&self) -> &[[Vec3; 3]] {
+        &self.tris
+    }
+
     fn new(verts: &[[f32; 3]], idx: &[[u32; 3]]) -> TriMesh {
         let tris: Vec<[Vec3; 3]> = idx
             .iter()
@@ -84,26 +91,36 @@ impl TriMesh {
                 }
             }
         }
-        TriMesh { tris, lo, cell: MESH_CELL, cols, rows, bins }
+        TriMesh { tris, lo, hi, cell: MESH_CELL, cols, rows, bins }
     }
 
     fn near(&self, p: Vec3, r: f32) -> impl Iterator<Item = &[Vec3; 3]> {
+        self.near_bins(self.bins_near(p, r)).into_iter().map(|k| &self.tris[k as usize])
+    }
+
+    /// The bins (columns c0..=c1, rows r0..=r1) within `r` of `p` on the ground plane.
+    fn bins_near(&self, p: Vec3, r: f32) -> (i32, i32, i32, i32) {
         let c0 = (((p.x - r - self.lo.x) / self.cell) as i32).clamp(0, self.cols - 1);
         let c1 = (((p.x + r - self.lo.x) / self.cell) as i32).clamp(0, self.cols - 1);
         let r0 = (((p.z - r - self.lo.z) / self.cell) as i32).clamp(0, self.rows - 1);
         let r1 = (((p.z + r - self.lo.z) / self.cell) as i32).clamp(0, self.rows - 1);
-        let mut seen = std::collections::HashSet::new();
+        (c0, c1, r0, r1)
+    }
+
+    /// The triangles (indices) of those bins, each once, in the bins' order.
+    fn near_bins(&self, (c0, c1, r0, r1): (i32, i32, i32, i32)) -> Vec<u32> {
+        let mut seen: std::collections::HashSet<u32, CellBuild> = Default::default();
         let mut out = Vec::new();
         for row in r0..=r1 {
             for col in c0..=c1 {
                 for &k in &self.bins[(row * self.cols + col) as usize] {
                     if seen.insert(k) {
-                        out.push(&self.tris[k as usize]);
+                        out.push(k);
                     }
                 }
             }
         }
-        out.into_iter()
+        out
     }
 }
 
@@ -271,11 +288,35 @@ struct Placed {
     group: u8,
 }
 
+/// A hasher for small integer keys (FxHash's mix): the grid's cells and the solids a ray has
+/// met, looked up many times a ray; those maps and sets are only read by key.
+#[derive(Default, Clone, Copy)]
+struct CellHash(u64);
+
+impl std::hash::Hasher for CellHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u32 as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type CellBuild = std::hash::BuildHasherDefault<CellHash>;
+
 /// Placed solids binned on a ground-plane grid.
 #[derive(Default)]
 pub struct StaticWorld {
     placed: Vec<Placed>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    cells: HashMap<(i32, i32), Vec<u32>, CellBuild>,
 }
 
 const CELL: f32 = 40.0;
@@ -378,13 +419,18 @@ impl StaticWorld {
         if self.placed.is_empty() || len <= 0.0 {
             return None;
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<u32, CellBuild> = Default::default();
         let mut best: Option<f32> = None;
+        let mut last = None;
         // the cells under the segment, sampled at a quarter cell
         let steps = ((len / (CELL * 0.25)).ceil() as i32).max(1);
         for k in 0..=steps {
             let p = from + dir * (len * k as f32 / steps as f32);
             let key = ((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32);
+            // the cell just gone through again: its solids are all seen already
+            if last.replace(key) == Some(key) {
+                continue;
+            }
             let Some(list) = self.cells.get(&key) else { continue };
             for &i in list {
                 if !seen.insert(i) {
@@ -411,16 +457,27 @@ impl StaticWorld {
     /// The distance along the ray to the first solid of the collision groups in `groups` (bits)
     /// it enters within `len`: as `raycast`, the cells sampled along its run across the ground.
     pub fn raycast_groups(&self, from: Vec3, dir: Vec3, len: f32, groups: u32) -> Option<f32> {
+        self.raycast_groups_hit(from, dir, len, groups).map(|h| h.0)
+    }
+
+    /// As [`StaticWorld::raycast_groups`], with the collision group of the solid hit (the
+    /// PhysX hit's shape group, as F040642 reads it).
+    pub fn raycast_groups_hit(&self, from: Vec3, dir: Vec3, len: f32, groups: u32) -> Option<(f32, u8)> {
         if self.placed.is_empty() || len <= 0.0 {
             return None;
         }
-        let mut seen = std::collections::HashSet::new();
-        let mut best: Option<f32> = None;
+        let mut seen: std::collections::HashSet<u32, CellBuild> = Default::default();
+        let mut best: Option<(f32, u8)> = None;
+        let mut last = None;
         let across = (dir.x * dir.x + dir.z * dir.z).sqrt() * len;
         let steps = ((across / (CELL * 0.25)).ceil() as i32).max(1);
         for k in 0..=steps {
             let p = from + dir * (len * k as f32 / steps as f32);
             let key = ((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32);
+            // the cell just gone through again: its solids of these groups are all seen already
+            if last.replace(key) == Some(key) {
+                continue;
+            }
             let Some(list) = self.cells.get(&key) else { continue };
             for &i in list {
                 let s = &self.placed[i as usize];
@@ -433,13 +490,18 @@ impl StaticWorld {
                 let o = Vec3::from(s.to_local.transform_point3a(Vec3A::from(from)));
                 let d = Vec3::from(s.to_local.transform_vector3a(Vec3A::from(dir)));
                 if let Some(t) = ray_in(&s.solid, o, d, len).filter(|&t| 0.0 < t)
-                    && best.is_none_or(|b| t < b)
+                    && best.is_none_or(|b| t < b.0)
                 {
-                    best = Some(t);
+                    best = Some((t, s.group));
                 }
             }
         }
         best
+    }
+
+    /// [`StaticWorld::raycast_groups_hit`] with plain arrays.
+    pub fn raycast_groups_hit_at(&self, from: [f32; 3], dir: [f32; 3], len: f32, groups: u32) -> Option<(f32, u8)> {
+        self.raycast_groups_hit(Vec3::from(from), Vec3::from(dir), len, groups)
     }
 
     /// [`StaticWorld::raycast_groups`] with plain arrays.
@@ -475,6 +537,19 @@ fn ray_box(o: Vec3, d: Vec3, h: Vec3, len: f32) -> Option<f32> {
         }
     }
     Some(t0)
+}
+
+/// [`ray_box`]'s leaving distance (within `len`), for a ray that enters the box.
+fn ray_box_exit(o: Vec3, d: Vec3, h: Vec3, len: f32) -> f32 {
+    let mut t1 = len;
+    for k in 0..3 {
+        if d[k].abs() < 1e-9 {
+            continue;
+        }
+        let (a, b) = ((-h[k] - o[k]) / d[k], (h[k] - o[k]) / d[k]);
+        t1 = t1.min(a.max(b));
+    }
+    t1
 }
 
 /// A ray against a sphere of radius `r` about `c`: the entering distance within `len`.
@@ -543,15 +618,30 @@ fn ray_in(solid: &Solid, o: Vec3, d: Vec3, len: f32) -> Option<f32> {
         }
         Solid::Mesh(m) => {
             let mut best: Option<f32> = None;
-            let steps = ((len / (m.cell * 0.5)).ceil() as i32).max(1);
-            let mut seen = std::collections::HashSet::new();
+            // only the stretch of the ray inside the triangles' bounds (a cell wider all round)
+            // can meet one: marched over that alone (a long ray, such as the camera's 1e7 down
+            // rays, otherwise took millions of steps)
+            let pad = Vec3::splat(m.cell);
+            let (lo, hi) = (m.lo - pad, m.hi + pad);
+            let Some(t0) = ray_box(o - (lo + hi) * 0.5, d, (hi - lo) * 0.5, len) else { return None };
+            let t1 = ray_box_exit(o - (lo + hi) * 0.5, d, (hi - lo) * 0.5, len);
+            let span = (t1 - t0).max(0.0);
+            let steps = ((span / (m.cell * 0.5)).ceil() as i32).max(1);
+            let mut seen: std::collections::HashSet<u32, CellBuild> = Default::default();
+            let mut last = None;
             for k in 0..=steps {
-                let p = o + d * (len * k as f32 / steps as f32);
-                for t in m.near(p, m.cell * 0.5) {
-                    let key = t as *const [Vec3; 3] as usize;
-                    if !seen.insert(key) {
+                let p = o + d * (t0 + span * k as f32 / steps as f32);
+                // the same bins as the step before: their triangles are all seen already (a
+                // steep ray stays over the same bins for many steps)
+                let bins = m.bins_near(p, m.cell * 0.5);
+                if last.replace(bins) == Some(bins) {
+                    continue;
+                }
+                for k in m.near_bins(bins) {
+                    if !seen.insert(k) {
                         continue;
                     }
+                    let t = &m.tris[k as usize];
                     if let Some(u) = ray_triangle(o, d, t)
                         && u <= len
                         && best.is_none_or(|b| u < b)

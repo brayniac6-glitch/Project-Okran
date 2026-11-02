@@ -35,6 +35,12 @@ pub const PAIR_OPEN: u8 = 1;
 pub const PAIR_SHUT: u8 = 2;
 pub const PAIR_LOCKED: u8 = 3;
 
+/// Whether section `uid` is a ground section (uid up to 0xffff, a tile's), or the pieces the
+/// cutter made of one (`navcut::CUT_UID` added: in Havok they stay in the ground's instance).
+pub fn ground_section(uid: i64) -> bool {
+    uid <= 0xffff || (uid >= crate::navcut::CUT_UID && uid - crate::navcut::CUT_UID <= 0xffff)
+}
+
 /// GateFilter::isEnabled (F030396's vtable slot 7, 0x1402f4730): a doorway, open or shut, is
 /// passed by no gate search.
 pub fn gate_enabled(data: i32) -> bool {
@@ -82,17 +88,73 @@ pub struct GateCodes {
 }
 
 impl NavWorld {
+    /// @fn F032197
+    ///
+    /// A door's doorway opened or shut on the navmesh (the manager's request from F032194, its
+    /// thread's handling): every face whose bounds meet the box `lo` - `hi` (m) and whose data
+    /// is a doorway's turns open (5 -> 4) or shut (4 -> 5); how many did ("Gates - ... open
+    /// at" / "closed at" in Kenshi's log). The faces' sections stay as they are (no new
+    /// generation: the gate codes take the door's state from the door, F030352); the clearances
+    /// worked out so far are dropped.
+    pub fn flip_doorway(&mut self, lo: [f32; 3], hi: [f32; 3], open: bool) -> usize {
+        let hit = self.faces_in_box(lo, hi);
+        let (from, to) = if open { (DATA_DOOR_SHUT, DATA_DOOR_OPEN) } else { (DATA_DOOR_OPEN, DATA_DOOR_SHUT) };
+        let mut n = 0;
+        for f in hit {
+            // a ground face the cutter took out (its pieces stand for it, `navcut`) stays out
+            if self.face_cut(f) {
+                continue;
+            }
+            if let Some(face) = self.sections.get_mut(&f.section).and_then(|s| s.faces.get_mut(f.face as usize))
+                && face.kind == from
+            {
+                face.kind = to;
+                n += 1;
+            }
+            // the faces as loaded too, which the cutter (`navcut`) starts again from and which
+            // tell a face it took out (`face_cut`) from a shut one: Havok's cutter keeps the
+            // instance's face data, the door's state with it
+            if let Some(face) = self.pristine.get_mut(&f.section).and_then(|s| s.faces.get_mut(f.face as usize))
+                && face.kind == from
+            {
+                face.kind = to;
+            }
+        }
+        if n > 0 {
+            self.drop_clearances();
+        }
+        n
+    }
+
+    /// The faces whose bounds meet the box `lo` - `hi` (m): the query mediator's AABB query
+    /// (F032197's vtable 0x48 call).
+    pub fn faces_in_box(&self, lo: [f32; 3], hi: [f32; 3]) -> Vec<FaceRef> {
+        let mut hit: Vec<FaceRef> = vec![];
+        for gx in crate::navmesh::grid_cell(lo[0])..=crate::navmesh::grid_cell(hi[0]) {
+            for gz in crate::navmesh::grid_cell(lo[2])..=crate::navmesh::grid_cell(hi[2]) {
+                let Some(cell) = self.grid.get(&(gx, gz)) else { continue };
+                for &(f, flo, fhi) in cell {
+                    if (0..3).all(|k| flo[k] <= hi[k] && fhi[k] >= lo[k]) && !hit.contains(&f) {
+                        hit.push(f);
+                    }
+                }
+            }
+        }
+        hit
+    }
+
     /// @fn F032176
     ///
     /// NavMeshManager's gate code at `p` (m): the face a vertical ray finds within 500 m, else
     /// the nearest point within 4 m of a ground section's face not shut (the InteriorFilter,
     /// 0x1416ca358); none: -1. A ground face's code: its data >> 4, 0 for none (-1), -1 for a
-    /// doorway; a building's: its code, -1 for 0 or none.
+    /// doorway; a building's: its code, -1 for 0 or none. (The ground's pieces the cutter made,
+    /// `navcut`, are the ground's: Havok's cutter keeps them in the ground's instance.)
     pub fn code_at(&self, p: [f32; 3]) -> i32 {
         let face = self.vertical_face(p, 500.0).map(|(f, _)| f).or_else(|| self.closest_interior(p));
         let Some(f) = face else { return -1 };
         let data = self.face(f).kind;
-        if f.section <= 0xffff {
+        if ground_section(f.section) {
             if data == -1 {
                 0
             } else if !gate_enabled(data) {
@@ -111,7 +173,7 @@ impl NavWorld {
     /// InteriorFilter (0x1416ca358): ground sections (uid up to 0xffff) only, shut faces (data 5)
     /// left out.
     fn closest_interior(&self, p: [f32; 3]) -> Option<FaceRef> {
-        self.closest_in_box(p, 4.0, &|f| f.section <= 0xffff && self.face(f).kind != DATA_DOOR_SHUT).map(|(f, _)| f)
+        self.closest_in_box(p, 4.0, &|f| ground_section(f.section) && self.face(f).kind != DATA_DOOR_SHUT).map(|(f, _)| f)
     }
 
     /// @fn F030350
@@ -259,8 +321,14 @@ impl GateCodes {
     ///
     /// Each code of the gates' insides (`mode` bit 1; 0xffff left out) and outsides (bit 2), the
     /// first gate's point of each seeding it, flooded with it in code order when above 0 and its
-    /// seed's face (the vertical ray's within 500 m) is not coded already. A seed with no face is
-    /// logged; a flood Havok cuts short is a failure, its code in `fails`.
+    /// seed's face (F032169: the query mediator's bidirectional ray, 500 m up and down) is not
+    /// coded already. A seed with no face is logged ("Floodfill has no starting polygon",
+    /// 0x1416b98c8) and its code left unflooded: Kenshi tries no nearest face and no other point
+    /// (the same ray places the gate searches' points, F030335, so such an outside also reaches
+    /// no other and keeps a code of its own). A door whose outside point (3 m out, F030340 /
+    /// F029383) lies past the edge of the navmesh, as the 5212-TwoStorey doors of zone 21 42
+    /// opening onto a ledge over a drop do, is left so in Kenshi too (the real game's Havok.log
+    /// shows the line). A flood Havok cuts short is a failure, its code in `fails`.
     pub fn flood(&self, nav: &mut NavWorld, gates: &[Gate], mode: u32, fails: &mut Vec<i32>, log: &mut dyn FnMut(String)) {
         if gates.is_empty() || mode == 0 {
             return;
@@ -284,7 +352,7 @@ impl GateCodes {
                 continue;
             }
             let Some((seed, _)) = nav.vertical_face(p, 500.0) else {
-                log("Gates - Gatecode fill start face not found".to_string());
+                log("Gates - Floodfill has no starting polygon".to_string());
                 continue;
             };
             if nav.face(seed).kind >= 0x10 {
@@ -292,7 +360,7 @@ impl GateCodes {
             }
             let faces = nav.gate_flood(seed, radius);
             nav.write_code(&faces, code);
-            log(format!("Gates - Filled code {code}: {} faces", faces.len()));
+            log(format!("Gates - FloodFill {code} for {} faces", faces.len()));
         }
         let _ = fails;
     }
@@ -599,6 +667,14 @@ impl GateCodes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_pieces_are_ground() {
+        assert!(ground_section(0x1234));
+        assert!(ground_section(0x1234 + crate::navcut::CUT_UID));
+        assert!(!ground_section(0x10000));
+        assert!(!ground_section(0x10000 + crate::navcut::CUT_UID));
+    }
 
     fn gate(door: usize, inside: i32, outside: i32, state: u8) -> Gate {
         Gate { door, inner: [0.0; 3], outer: [0.0; 3], inside, outside, state }

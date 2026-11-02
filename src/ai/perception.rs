@@ -39,7 +39,8 @@ pub struct Observer {
     pub flag_1e0: bool,
     /// Out of it (the state object +0xb4 == 1, F044458): sees nothing.
     pub out: bool,
-    /// The light where it stands (Character +0xd8), 0..1.
+    /// The light where it stands (Character +0xd8: the daylight, or F051584's light level,
+    /// which nearby lamps can push past 1).
     pub light: f32,
     /// Character vtable +0x78 is set: the light floor 0.2, else 0.4.
     pub has_78: bool,
@@ -151,6 +152,22 @@ pub fn visibility(o: &Observer, t: &Target, daylight: f32) -> f32 {
     let floor = if o.has_78 { 0.2 } else { 0.4 };
     let seen_within = lerp(mean, floor, 1.0) * contrast * reach;
     if dist > seen_within { 0.0 } else { f }
+}
+
+/// F046498's request for both one's light: past the out test and the view cone it sets
+/// Character +0xdc on the observer and the target, which has Character::update (F039237)
+/// work out their light level (F051584) on its next pass.
+pub fn wants_light(o: &Observer, t: &Target) -> bool {
+    if o.out {
+        return false;
+    }
+    let to = [
+        t.position[0] - o.position[0],
+        t.position[1] - o.position[1],
+        t.position[2] - o.position[2],
+    ];
+    let (a, b) = (normalised(o.facing), normalised(to));
+    invlerp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], 0.2, 1.0) > 0.0
 }
 
 /// @fn F046539

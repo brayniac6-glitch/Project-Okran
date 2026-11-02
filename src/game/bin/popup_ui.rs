@@ -50,7 +50,7 @@ pub fn update(mut commands: Commands, mut popup: ResMut<Popup>, mut game: ResMut
         p.showing = None;
     }
     let Some(text) = p.queue.pop_front() else { return };
-    let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+    let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
     let mut defs = gui.0.layout("Kenshi_MessagePanel.layout");
     if let Some(d) = defs.first_mut()
         && let kenshi_gui::res::Pos::Real(r) = d.pos

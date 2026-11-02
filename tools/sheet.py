@@ -25,7 +25,7 @@ CLASSIFY = [
     (r"^(std|stdext|Concurrency|__crt|__scrt|__vcrt|_Init_|__acrt)|^(_|__)[a-z]|::(_|__)[a-z]|^operator |Catch|Unwind|`", "thirdparty"),
     (r"(?i)^Ogre::|^MyGUI::|^OIS::|^boost::|^Nx[A-Z]|PhysX|^Hydrax|^SkyX|^ParticleUniverse|steam|zlib|inflate|deflate|tinyxml|lua_|^Forests?::", "thirdparty"),
     # statically linked libs: Havok (hk/hkcd/hkgp, LOCALNAMESPACE::hk), Wwise (AK, CAk), MFC/ATL, Scythe (PhysX wrapper)
-    (r"^(LOCALNAMESPACE::)?hk(cd|gp)?[A-Z]|^lektor<hk|ArrayImplementation|ArrayView|^AK::|^CAk|^C[A-Z]\w*(Ctrl|Box|Object|Font|Static|CriticalSection)\b|^CExCheckListBox|^Define_the_symbol__ATL|Scythe|^type_info|^UserStream|^MyUserNotify", "thirdparty"),
+    (r"^(LOCALNAMESPACE::)?hk(ai|cd|gp)?[A-Z]|^lektor<hk|ArrayImplementation|ArrayView|^AK::|^CAk|^C[A-Z]\w*(Ctrl|Box|Object|Font|Static|CriticalSection)\b|^CExCheckListBox|^Define_the_symbol__ATL|Scythe|^type_info|^UserStream|^MyUserNotify", "thirdparty"),
     # Kenshi classes (from RTTI) whose names the keyword rules below miss or would misfile
     (r"^(lektor<|hand\b|HandleList|HandleManager|ImportHandleList|RootObject|_ScytheRoot|FactoryCallbackInterface|ExitOnFlagCallback|AccessibilityCallback)", "core"),
     (r"^(Package_|Contract_|Mission|GoOutOnPatrol|Prisoner|SlaverPrisoner|GatherAndMove|RetreatAndRefresh|ChaseMode|Formation|Blackboard|GroupSense|MoveTo_|ActionDeque|CircleStateAI|NullMediator|Unprovoked|SubjectiveTags|Ownerships|TagsClass<SenseType>|StartInvasion|Nav(Instance|Volume)|FaceCallback|(Water)?EdgeFilter|WaterCostModifier|(Ex|In)teriorFilter)", "ai"),
@@ -232,6 +232,7 @@ def cmd_ingest(_):
                           "fields": ["tid", "off", "name", "type", "notes"],
                           "enums": ["tid", "name", "value", "notes"]}[t])
     print(f"functions: {len(rows)}  strings: {len(srows)}")
+    print("ingest re-files raw rows by name only: rerun `python tools/classify.py run` to sort the unk rows again")
     cmd_coverage([])
 
 

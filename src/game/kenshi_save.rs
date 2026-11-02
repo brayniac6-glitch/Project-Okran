@@ -28,7 +28,9 @@
 //! the PLATOON's handles, squad index, home and current town, mission and AI tag fields; the
 //! factions' trust tables and known list; the camera's options and selection; in a platoon file
 //! the characters' handles, modes and carrying, the items' owners and insides, the medical
-//! parts' hits and wear, the appearance's age and body version, the AI's jobs. Kenshi's own
+//! parts' hits, the appearance's age and body version, the AI's jobs. (The parts' wear and the
+//! robotic limbs are written and read: "wear<i>", the "limbs" state and references, the limb
+//! items' "dam" / "wear" / "stun"; F040464 / F022549 / F022551 / F043909.) Kenshi's own
 //! loader would have to be read to know which of these it needs.
 
 use kenshi_io::fcs::{File, Header, Instance, Record, Reference};
@@ -50,6 +52,9 @@ pub struct KItem {
     pub uniform: String,
     /// What a bag holds (the item state's own instances: its items in its grid).
     pub inside: Vec<KItem>,
+    /// A robotic limb's damage, wear and stun ("dam", "wear", "stun": RobotLimbItem +0x26c /
+    /// +0x270 / +0x274, F043909 / F043910).
+    pub robot: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +70,13 @@ pub struct KChar {
     /// MEDICAL_STATE: each part (LOCATIONAL_DAMAGE id) with its flesh, stun and bandage; blood,
     /// the hunger ("hung") and stomach ("fed"), knocked out / dead.
     pub parts: Vec<(String, f32, f32, f32)>,
+    /// Each part's wear ("wear<i>", +0x50, F040464), in the parts' order.
+    pub wear: Vec<f32>,
+    /// The limb slots' states ("limbs": 2 bits a slot, left arm first: 0 whole, 1 lost, 2
+    /// robotic) and the robotic limbs (its "limbs" references: the item state, its first value
+    /// the slot; F022551).
+    pub limb_states: [i32; 4],
+    pub limbs: Vec<(usize, KItem)>,
     pub blood: f32,
     pub hunger: f32,
     pub fed: f32,
@@ -154,6 +166,7 @@ fn read_item(it: &Record, by_id: &std::collections::HashMap<&str, &Record>, dept
         maker: string(it, "company sid").unwrap_or_default(),
         material: string(it, "material sid").unwrap_or_default(),
         uniform: string(it, "uniform").unwrap_or_default(),
+        robot: float(it, "dam").map(|dam| [dam, float(it, "wear").unwrap_or(0.0), float(it, "stun").unwrap_or(0.0)]),
         // a bag's own INVENTORY_STATE (its instance) and the items in it
         inside: if depth < 4 {
             it.instances
@@ -182,6 +195,7 @@ pub(crate) fn kitem(it: &kenshi_char::inventory::Item, section: &str, x: u32, y:
         material: it.model.clone().unwrap_or_default(),
         uniform: it.uniform.clone().unwrap_or_default(),
         inside: it.contents.as_ref().map(|c| c.sections.iter().flat_map(|s| s.items.iter().map(move |p| kitem(&p.item, &s.name, p.x, p.y))).collect()).unwrap_or_default(),
+        robot: it.robot.map(|w| [w.dam, w.wear, w.stun]),
     }
 }
 
@@ -199,6 +213,7 @@ pub(crate) fn game_item(data: &kenshi_data::GameDataContainer, it: &KItem) -> Op
     item.model = (!it.material.is_empty()).then(|| it.material.clone());
     item.uniform = (!it.uniform.is_empty()).then(|| it.uniform.clone());
     let mut item = item.with_quality(data, it.quality);
+    item.robot = it.robot.map(|[dam, wear, stun]| kenshi_char::inventory::RobotWear { dam, wear, stun });
     if let Some(bag) = item.contents.as_mut() {
         for inner in &it.inside {
             let Some(i) = game_item(data, inner) else { continue };
@@ -302,6 +317,17 @@ pub fn read(dir: &Path) -> Result<KenshiSave, String> {
                     Some((sid, float(m, &format!("flesh{i}")).unwrap_or(0.0), float(m, &format!("stun{i}")).unwrap_or(0.0), float(m, &format!("bandage{i}")).unwrap_or(0.0)))
                 });
                 c.parts = parts.collect();
+                c.wear = (0..c.parts.len()).map(|i| float(m, &format!("wear{i}")).unwrap_or(0.0)).collect();
+                // F022551: the slots' states packed 2 bits each, the robotic limbs referenced
+                let packed = int(m, "limbs").unwrap_or(0);
+                c.limb_states = [0, 1, 2, 3].map(|k| (packed >> (2 * k)) & 3);
+                c.limbs = m
+                    .references
+                    .iter()
+                    .filter(|(cat, _)| cat == "limbs")
+                    .flat_map(|(_, refs)| refs.iter())
+                    .filter_map(|r| Some((usize::try_from(r.values[0]).ok().filter(|&k| k < 4)?, read_item(by_id.get(r.target.as_str())?, &by_id, 0))))
+                    .collect();
                 c.blood = float(m, "blood").unwrap_or(100.0);
                 c.hunger = float(m, "hung").unwrap_or(2.0);
                 c.fed = float(m, "fed").unwrap_or(0.0);
@@ -456,7 +482,9 @@ pub fn write(dir: &Path, s: &KenshiSave) -> std::io::Result<()> {
                 m.floats.push((format!("flesh{k}"), *flesh));
                 m.floats.push((format!("stun{k}"), *stun));
                 m.floats.push((format!("bandage{k}"), *bandage));
+                m.floats.push((format!("wear{k}"), c.wear.get(k).copied().unwrap_or(0.0)));
             }
+            m.ints.push(("limbs".into(), c.limb_states.iter().enumerate().fold(0, |a, (k, &v)| a | ((v & 3) << (2 * k)))));
             m.floats.extend([("blood".into(), c.blood), ("hung".into(), c.hunger), ("fed".into(), c.fed)]);
             let mut a = take(APPEARANCE, "0");
             let ap = &c.appearance;
@@ -477,6 +505,9 @@ pub fn write(dir: &Path, s: &KenshiSave) -> std::io::Result<()> {
                 r.bools = vec![("in inventory".into(), true)];
                 r.ints = vec![("inventory x".into(), it.x), ("inventory y".into(), it.y), ("quantity".into(), it.quantity)];
                 r.floats = vec![("quality".into(), it.quality), ("charges".into(), it.charges)];
+                if let Some([dam, wear, stun]) = it.robot {
+                    r.floats.extend([("dam".into(), dam), ("stun".into(), stun), ("wear".into(), wear)]);
+                }
                 r.strings = vec![
                     ("base data sid".into(), it.record.clone()),
                     ("section".into(), it.section.clone()),
@@ -501,6 +532,11 @@ pub fn write(dir: &Path, s: &KenshiSave) -> std::io::Result<()> {
             for (k, it) in c.items.iter().enumerate() {
                 let sid = item_records(it, &mut take, &mut items);
                 inv.instances.push(Instance { id: (k + 1).to_string(), target: sid, position: [0.0; 3], rotation: [1.0, 0.0, 0.0, 0.0], states: Vec::new() });
+            }
+            // the robotic limbs: their item states, referenced by the medical state with the slot
+            if !c.limbs.is_empty() {
+                let refs = c.limbs.iter().map(|(slot, it)| Reference { target: item_records(it, &mut take, &mut items), values: [*slot as i32, 0, 0] }).collect();
+                m.references.push(("limbs".into(), refs));
             }
             let ai = take(AI, "ai");
             coll.instances.push(Instance {
@@ -598,6 +634,9 @@ impl crate::sim::Sim {
                         .filter_map(|k| Some((k.to_string(), *f.skills.levels.get(&kenshi_char::stats::stat_of_key(k)?)?)))
                         .collect(),
                     parts: m.parts.iter().map(|q| (q.id.clone(), q.flesh, q.stun, q.treatment)).collect(),
+                    wear: m.parts.iter().map(|q| q.max_loss).collect(),
+                    limb_states: [0, 1, 2, 3].map(|k| self.limb_part(p.id, k).map_or(0, |i| m.parts[i].slot.clamp(0, 3))),
+                    limbs: (0..4).filter_map(|k| Some((k, kitem(p.limbs[k].as_ref()?, "limbs", 0, 0)))).collect(),
                     blood: m.blood,
                     hunger: m.hunger.level,
                     fed: m.hunger.stomach,
@@ -735,11 +774,13 @@ impl crate::sim::Sim {
             let f = &mut self.arena.f[id];
             f.mover.position = at.map(|v| v * METRES);
             f.down = c.unconscious;
-            for (sid, flesh, stun, bandage) in &c.parts {
+            for (k, (sid, flesh, stun, bandage)) in c.parts.iter().enumerate() {
                 if let Some(part) = f.medical.parts.iter_mut().find(|q| &q.id == sid) {
                     part.flesh = *flesh;
                     part.stun = *stun;
                     part.treatment = *bandage;
+                    part.max_loss = c.wear.get(k).copied().unwrap_or(0.0);
+                    part.update_frac();
                 }
             }
             f.medical.blood = c.blood;
@@ -753,6 +794,28 @@ impl crate::sim::Sim {
                 f.set_skills(&data, race, skills);
             }
             self.equip(id);
+            // F022551: the limbs after the parts: a lost one lost (F022550), a robotic one with
+            // its limb put on keeping the part as loaded (F040432 keep 1 -> F040416: only its
+            // most health from the limb's "HP"; flesh, wear and stun the part's), one with its
+            // limb missing lost
+            for slot in 0..4 {
+                let state = c.limb_states[slot];
+                let limb = c.limbs.iter().find(|(k, _)| *k == slot).and_then(|(_, it)| game_item(&data, it));
+                if state == 2 && limb.is_some() {
+                    let Some(i) = self.limb_part(id, slot) else { continue };
+                    let q = &mut self.arena.f[id].medical.parts[i];
+                    q.slot = 1;
+                    let (flesh, wear, stun) = (q.flesh, q.max_loss, q.stun);
+                    self.set_robot_limb(id, slot, limb);
+                    let q = &mut self.arena.f[id].medical.parts[i];
+                    (q.flesh, q.max_loss, q.stun) = (flesh, wear, stun);
+                    q.update_frac();
+                } else if (state == 1 || state == 2)
+                    && let Some(i) = self.limb_part(id, slot)
+                {
+                    self.arena.f[id].medical.parts[i].slot = 1;
+                }
+            }
             out.push((id, c.appearance.clone()));
         }
         // the save's squads the player's: each its own platoon (the first keeps the people's)

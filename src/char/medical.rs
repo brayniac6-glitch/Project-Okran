@@ -119,6 +119,10 @@ pub struct BodyPart {
     pub treatment: f32,
     pub treated: bool,
     pub robotic: bool,
+    /// The robotic limb on it (+0x28): its factors by stat id (RobotLimbItem +0x228, F022544);
+    /// empty with none on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limb_mults: Vec<(i32, f32)>,
     pub health_frac: f32,
     /// Losing it collapses the character (+0x31, "collapses").
     pub collapses: bool,
@@ -348,6 +352,18 @@ impl Medical {
             c.min_toughness_ko_point,
             c.max_toughness_ko_point,
         )
+    }
+
+    /// The message log's line for one of the player's who died (F044601, "{1}" their name): blood
+    /// above minus their most blood (F040410) and hunger (+0x60) above 0, "{1} is dead."; blood
+    /// there but no hunger left, "{1} has died from starvation."; else "{1} has died from blood
+    /// loss.".
+    pub fn death_note(&self) -> &'static str {
+        if -self.max_blood < self.blood {
+            if self.hunger.level > 0.0 { "{1} is dead." } else { "{1} has died from starvation." }
+        } else {
+            "{1} has died from blood loss."
+        }
     }
 
     /// @fn F040410
@@ -662,6 +678,18 @@ mod tests {
     }
 
     #[test]
+    fn death_notes_by_cause() {
+        // F044601: blood loss first, then starvation, else just dead
+        let mut m = healthy(1, 0);
+        m.hunger.level = 1.0;
+        assert_eq!(m.death_note(), "{1} is dead.");
+        m.hunger.level = 0.0;
+        assert_eq!(m.death_note(), "{1} has died from starvation.");
+        m.blood = -100.0;
+        assert_eq!(m.death_note(), "{1} has died from blood loss.");
+    }
+
+    #[test]
     fn ko_point_scales_with_toughness() {
         let c = constants();
         assert_eq!(
@@ -860,24 +888,24 @@ mod tests {
         m.wounds = vec![0.01, 0.02];
         let kit = Some(Kit { quality: 40.0, robot: false });
         // the last wound first: 3 * 2 * lerp(0.4, 0.0005, 0.03) = 0.0738 a second
-        let r = m.first_aid(80.0, kit, true, false, &c, 0.1);
+        let r = m.first_aid(80.0, kit, true, false, false, &c, 0.1);
         assert!(!r.done);
         assert_eq!(m.wounds.len(), 2);
         assert!((m.wounds[1] - (0.02 - 0.00738)).abs() < 1e-5);
         // the kit drains at lerp((100 - 80) / 100, 1, 20) = 4.8 a second
         assert!((r.drained - 0.48).abs() < 1e-4);
         for _ in 0..10 {
-            m.first_aid(80.0, kit, true, false, &c, 0.1);
+            m.first_aid(80.0, kit, true, false, false, &c, 0.1);
         }
         assert!(m.wounds.is_empty());
         // then the part's treatment fills at lerp(0.4, 1, 15) * 3 = 19.8 a second, up to the 60
         // the flesh lacks
         let t0 = m.parts[0].treatment;
-        m.first_aid(80.0, kit, true, false, &c, 1.0);
+        m.first_aid(80.0, kit, true, false, false, &c, 1.0);
         assert!((m.parts[0].treatment - t0 - 19.8).abs() < 1e-3);
         let mut done = false;
         for _ in 0..10 {
-            done = m.first_aid(80.0, kit, true, false, &c, 1.0).done;
+            done = m.first_aid(80.0, kit, true, false, false, &c, 1.0).done;
         }
         assert!(done);
         assert!((m.parts[0].treatment - 60.0).abs() < 1e-3);
@@ -888,11 +916,11 @@ mod tests {
         let c = FirstAidConstants::default();
         let mut m = healthy(1, 0);
         m.parts[0].flesh = 40.0;
-        let r = m.first_aid(80.0, None, true, false, &c, 1.0);
+        let r = m.first_aid(80.0, None, true, false, false, &c, 1.0);
         assert!(r.done);
         assert_eq!(m.parts[0].treatment, 0.0);
         // someone else's medic treats at 1 a second
-        m.first_aid(80.0, None, false, false, &c, 1.0);
+        m.first_aid(80.0, None, false, false, false, &c, 1.0);
         assert!((m.parts[0].treatment - 1.0).abs() < 1e-5);
     }
 
@@ -987,10 +1015,12 @@ impl Medical {
     /// @fn F031038
     ///
     /// One tick of first aid on this (the patient) by a medic of medic skill `skill` (CharStats
-    /// +0x98; robotics +0xdc on a robot), with `kit` (None: none), `player` the medic being the
-    /// player's. The skill used is the kit's quality at most, 5 without a kit; the bleeding is
-    /// stopped first (F040465), then the parts are treated (F040454).
-    pub fn first_aid(&mut self, skill: f32, kit: Option<Kit>, player: bool, robot: bool, c: &FirstAidConstants, dt: f32) -> FirstAidTick {
+    /// +0x98; robotics +0xdc in robot mode), with `kit` (None: none), `player` the medic being the
+    /// player's, `robot` the task's robot mode, `race_robot` the patient's race a robot's. The
+    /// skill used is the kit's quality at most, 5 without a kit; the bleeding is stopped first
+    /// (F040465), then the parts are treated (F040454).
+    #[allow(clippy::too_many_arguments)]
+    pub fn first_aid(&mut self, skill: f32, kit: Option<Kit>, player: bool, robot: bool, race_robot: bool, c: &FirstAidConstants, dt: f32) -> FirstAidTick {
         let mut out = FirstAidTick::default();
         if self.dead || kit.is_some_and(|k| k.robot != robot) {
             out.done = true;
@@ -1011,7 +1041,7 @@ impl Medical {
         } else {
             let mut stopped = true;
             if 0.0 < self.bleed_rate {
-                let (_, d) = self.treat_parts(level, kit, player, robot, skill, c, dt);
+                let (_, d) = self.treat_parts(level, kit, player, race_robot, skill, c, dt);
                 out.drained += d;
                 self.bleed_rate = (self.bleed_rate - f * dt).max(0.0);
                 stopped = self.bleed_rate <= self.limb_bleed * 2.0;
@@ -1022,7 +1052,7 @@ impl Medical {
             return out;
         }
         // F040454: each part's treatment pool filled to what its flesh lacks
-        let (all, d) = self.treat_parts(level, kit, player, robot, skill, c, dt);
+        let (all, d) = self.treat_parts(level, kit, player, race_robot, skill, c, dt);
         out.drained += d;
         out.done = all;
         out
@@ -1049,8 +1079,7 @@ impl Medical {
             if p.treatment >= 100_000.0 || p.treatment + p.flesh >= max {
                 continue;
             }
-            // (assumption) a part's robot-ness is the character's (a robot limb on a person
-            // aside)
+            // a part is robotic by the race (+0x7c) or a robotic limb on it (+0x28)
             if kit.is_some_and(|k| k.robot != (robot || p.robotic)) {
                 continue;
             }

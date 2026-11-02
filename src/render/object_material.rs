@@ -16,8 +16,11 @@
 //! progress of its height only the scaffold's bars (alpha 0.7 on) are left; over its last fifth
 //! the scaffold clears from the top down). CLIP_INTERIOR (kenshi_render::interior_mask) only on
 //! grass and foliage: (stand-in) Kenshi's building parts carry it too (F046403 adds 0x200,
-//! F046402 the define and the rt_interiormask unit), but how a building's own floors and
-//! furniture inside its mask escape the clip is not found, so parts are not clipped.
+//! F046402 the define, the rt_interiormask unit and the "viewport" auto constant (viewport_size,
+//! 0x6e); the fragment program variants keep 0x200, F046402's mask at 0x141fd5ccc being 0x37f),
+//! and the open interior's mask (F037853) holds its own floor and furniture (Double House: the
+//! mask from -10.5 to 78.7 at its middle, the floor at -1.7), so drawn as the decomp reads they
+//! vanish. How Kenshi's escape is not found, so parts are not clipped.
 //! (assumption) The biome at a point is the blend cell's slot weighing most there.
 
 use crate::terrain_material::MainLight;

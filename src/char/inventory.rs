@@ -56,17 +56,63 @@ pub struct Item {
     /// them out (F022232 from Town::distributeArtifacts F048891) and the towns' "special items"
     /// (F049408); saved as "unique" (F043903 / F043904).
     pub unique: bool,
+    /// A weapon put down from the hand (Item +0x191, "bare weapon"): F043880 (Item vtable slot
+    /// 70, called by F043877 as the item is dropped) sets it, in its mode 2, when the item is
+    /// attached at "hands" (+0xd8 / +0xe8: the drawn weapon, attached there by drawWeapon
+    /// F039274); else clears it. It lies as its "bare sword" (F043900). Saved as "bare weapon"
+    /// (F043903 / F043904).
+    pub bare: bool,
     /// A backpack's storage (CONTAINER "storage size width / height": its own grid) and what
     /// its contents weigh against their own weight ("encumbrance effect", F043920 +0x23c).
     /// (assumption) the contents' weight is the effect times theirs.
     pub contents: Option<Inventory>,
     pub carry: f32,
+    /// A severed limb's look (SeveredLimbItem), set as it is cut off.
+    pub limb: Option<LimbLook>,
+    /// A robotic limb's (RobotLimbItem) own damage, wear and stun, as it was when last taken
+    /// off a body.
+    pub robot: Option<RobotWear>,
+}
+
+/// A robotic limb's state off the body (RobotLimbItem +0x26c "dam", +0x270 "wear", +0x274
+/// "stun": 0 when made, F022544; saved and loaded, F043909 / F043910). Taking it off a body part
+/// (F040416) sets them from the part (dam = its most health (+0x54) - wear (+0x50) - its flesh
+/// (+0x40); wear; stun (+0x44)); putting it on sets the part from them.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct RobotWear {
+    pub dam: f32,
+    pub wear: f32,
+    pub stun: f32,
+}
+
+/// A severed limb's look (SeveredLimbItem, vtable 0x141685358): set from its owner as it is cut
+/// off (F022545), saved and loaded with it ("skin", "blood", "scale": F022546 / F022547), drawn
+/// with it (F022548: the "SeveredLimb" material's skinTone and bloodColour, its node's scale).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LimbLook {
+    /// +0x1f4: one minus the owner's appearance "Skin Tone".
+    pub skin: [f32; 3],
+    /// +0x204: the owner's race's "blood colour" (its alpha 1).
+    pub blood: [f32; 3],
+    /// +0x1e8: the size of the limb's bone (Bip01 L / R Forearm, L / R Calf) on the owner, its
+    /// x and y swapped.
+    pub scale: [f32; 3],
+    /// +0x220 (SeveredLimbItem vtable slot 100, F022631): the game hour (F040783) it times out
+    /// at, set to the hour + 24 the first time it is drawn (F022548); 0 until then. Saved as
+    /// "timeout" (F022546 / F022547).
+    #[serde(default)]
+    pub timeout: f64,
 }
 
 impl Item {
     pub fn from_record(r: &GameData, quantity: u32) -> Item {
         let int = |k: &str| r.ints.get(k).copied().or_else(|| r.floats.get(k).map(|f| *f as i32));
         let kind = r.item_type();
+        // Armour::Armour (F047099) and ContainerItem's (F043920) hand their record to the wear
+        // rules (F043919)
+        if matches!(kind, Some(ItemType::Armour) | Some(ItemType::Container)) {
+            register_wear_rule(r);
+        }
         let slot = int("slot").unwrap_or(match kind {
             Some(ItemType::Weapon) => 0,
             _ => 7,
@@ -114,10 +160,13 @@ impl Item {
             buyback: 0,
             crafter: None,
             unique: false,
+            bare: false,
             contents: (kind == Some(ItemType::Container)).then(|| int("storage size width").zip(int("storage size height"))).flatten().filter(|&(w, h)| w > 0 && h > 0).map(|(w, h)| Inventory {
                 sections: vec![Section::new("main", w as u32, h as u32, ANY)],
             }),
             carry: r.floats.get("encumbrance effect").copied().unwrap_or(1.0),
+            limb: None,
+            robot: (kind == Some(ItemType::LimbReplacement)).then(RobotWear::default),
         }
     }
 }
@@ -157,6 +206,67 @@ pub struct Section {
     /// +0x38: it takes only armour (a building's storage of "itemtype limit" 3, F037797;
     /// F043601).
     pub armour: bool,
+    /// +0xc0: the character wearing what it holds (InventorySection made by F043598 with its
+    /// owner flag: a character's every section but the main grid, F040052), whose race the
+    /// wear rules ask (F043601); none for any other.
+    pub wearer: Option<Wearer>,
+}
+
+/// The wearer of an inventory's equipment sections, as the wear rules see it: its RACE and
+/// whether it is an animal (Character vtable +0x248, F043867).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wearer {
+    pub race: String,
+    pub animal: bool,
+}
+
+/// One item record's wear rule (F043919): the races that may wear it ("races") or, when it
+/// lists none, those that may not ("races exclude"; read only when "races" is empty).
+#[derive(Debug, Clone, Default)]
+struct WearRule {
+    only: Vec<String>,
+    exclude: Vec<String>,
+}
+
+/// The wear rules by item record (the singleton F038461 at 0x14212fec0): filled as armour and
+/// containers are made, so a record nothing has made yet has none.
+fn wear_rules() -> &'static std::sync::RwLock<std::collections::HashMap<String, WearRule>> {
+    static RULES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, WearRule>>> = std::sync::OnceLock::new();
+    RULES.get_or_init(Default::default)
+}
+
+/// @fn F043919
+///
+/// Record `r`'s wear rule kept, once (a record already kept is left as it is): its "races",
+/// else its "races exclude".
+pub fn register_wear_rule(r: &GameData) {
+    if wear_rules().read().unwrap().contains_key(&r.string_id) {
+        return;
+    }
+    let names = |k: &str| r.refs(k).iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+    let only = names("races");
+    let rule = if only.is_empty() { WearRule { only, exclude: names("races exclude") } } else { WearRule { only, exclude: Vec::new() } };
+    wear_rules().write().unwrap().entry(r.string_id.clone()).or_insert(rule);
+}
+
+/// @fn F038460
+///
+/// Whether race `race` may wear item record `record` (F038449 on its rule): one in its
+/// "races exclude" may not; with no "races" listed, anyone but an animal may; else only those
+/// listed. A record with no rule kept (not armour or a container, or none made yet): anyone
+/// but an animal.
+pub fn can_wear(record: &str, race: &str, animal: bool) -> bool {
+    let rules = wear_rules().read().unwrap();
+    let Some(rule) = rules.get(record) else {
+        return !animal;
+    };
+    if rule.exclude.iter().any(|r| r == race) {
+        return false;
+    }
+    if rule.only.is_empty() && !animal {
+        return true;
+    }
+    rule.only.iter().any(|r| r == race)
 }
 
 /// The main grid's slot type: it takes anything.
@@ -164,13 +274,13 @@ pub const ANY: i32 = 7;
 
 impl Section {
     pub fn new(name: &'static str, w: u32, h: u32, slot: i32) -> Section {
-        Section { name, w, h, slot, items: Vec::new(), only: Vec::new(), stack: 0, mult: 1.0, armour: false }
+        Section { name, w, h, slot, items: Vec::new(), only: Vec::new(), stack: 0, mult: 1.0, armour: false, wearer: None }
     }
 
     /// A machine's container of `w` x `h` (the item's footprint) taking only `record`, a stack
     /// of up to `stack` of it (F029392).
     pub fn container(name: &'static str, w: u32, h: u32, record: &str, stack: u32) -> Section {
-        Section { name, w, h, slot: ANY, items: Vec::new(), only: vec![record.to_string()], stack, mult: 1.0, armour: false }
+        Section { name, w, h, slot: ANY, items: Vec::new(), only: vec![record.to_string()], stack, mult: 1.0, armour: false, wearer: None }
     }
 
     /// @fn F043593
@@ -195,11 +305,15 @@ impl Section {
 
     /// @fn F043601
     ///
-    /// Whether the section takes `item`: one kept to some items takes those; else one of armour
-    /// takes armour; else its slot type (7 any).
+    /// Whether the section takes `item`: one kept to some items takes those; else an equipment
+    /// section with a wearer only what its race may wear (the wear rules, F043867); else one of
+    /// armour takes armour; else its slot type (7 any).
     pub fn takes(&self, item: &Item) -> bool {
         if !self.only.is_empty() {
             return self.only.contains(&item.record);
+        }
+        if self.slot != ANY && let Some(w) = &self.wearer && !can_wear(&item.record, &w.race, w.animal) {
+            return false;
         }
         if self.armour {
             return item.kind == Some(ItemType::Armour);
@@ -343,6 +457,14 @@ impl Inventory {
 
     pub fn bag_mut(&mut self) -> Option<&mut Inventory> {
         self.sections.iter_mut().find(|s| s.name == "backpack_attach")?.items.first_mut()?.item.contents.as_mut()
+    }
+
+    /// The wearer of its equipment sections (every one but the main grid; F040052 makes them
+    /// with their owner, F043598 +0xc0).
+    pub fn set_wearer(&mut self, wearer: Option<Wearer>) {
+        for s in self.sections.iter_mut().filter(|s| s.is_equipment()) {
+            s.wearer = wearer.clone();
+        }
     }
 
     pub fn section(&self, name: &str) -> Option<usize> {
@@ -659,13 +781,44 @@ mod tests {
             buyback: 0,
             crafter: None,
             unique: false,
+            bare: false,
             icon: None,
             food: None,
             medkit: None,
             ammo: None,
             contents: None,
             carry: 1.0,
+            limb: None,
+            robot: None,
         }
+    }
+
+    #[test]
+    fn wear_rules() {
+        let rec = |id: &str, cat: &str, races: &[&str]| {
+            let mut r = GameData { string_id: id.into(), ..Default::default() };
+            r.references.push((cat.into(), races.iter().map(|s| (s.to_string(), [0; 3])).collect()));
+            r
+        };
+        register_wear_rule(&rec("t-hat", "races", &["green", "scorch"]));
+        register_wear_rule(&rec("t-shirt", "races exclude", &["hive"]));
+        register_wear_rule(&rec("t-pack", "races", &["garru"]));
+        let mut both = rec("t-both", "races", &["green"]);
+        both.references.push(("races exclude".into(), vec![("green".into(), [0; 3])]));
+        register_wear_rule(&both);
+        assert!(can_wear("t-hat", "green", false) && !can_wear("t-hat", "shek", false));
+        assert!(!can_wear("t-shirt", "hive", false) && can_wear("t-shirt", "shek", false));
+        // an animal: only what lists its race
+        assert!(!can_wear("t-shirt", "garru", true) && can_wear("t-pack", "garru", true));
+        assert!(!can_wear("t-unmade", "garru", true) && can_wear("t-unmade", "hive", false));
+        // "races exclude" is not read when "races" lists any
+        assert!(can_wear("t-both", "green", false));
+        let mut s = Section::new("shirt", 4, 2, 8);
+        let mut shirt = item(8, 1, 1);
+        shirt.record = "t-shirt".into();
+        assert!(s.takes(&shirt));
+        s.wearer = Some(Wearer { race: "hive".into(), animal: false });
+        assert!(!s.takes(&shirt));
     }
 
     #[test]

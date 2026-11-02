@@ -14,6 +14,13 @@ pub struct DialogueWindow {
     open: Option<Open>,
 }
 
+impl DialogueWindow {
+    /// Whether the conversation window shows.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+}
+
 struct Open {
     conv: Conversation,
     ui: Built,
@@ -41,7 +48,7 @@ const NPC_LINE: Color = Color::srgb(0.0784314, 0.0313726, 0.0235294);
 const TALK_REACH: f32 = 60.0;
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 /// A person's name: its own, else its CHARACTER record's (as the game titles unnamed NPCs).

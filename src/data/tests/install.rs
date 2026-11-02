@@ -7,7 +7,7 @@ use kenshi_io::mods::{CORE_BASE, Install};
 #[test]
 #[ignore = "needs KENSHI_DIR pointing at a Kenshi install"]
 fn merges_core_files() {
-    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR"));
+    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR")).without_mods();
     let mut order = install.load_order().unwrap();
     order.files.retain(|f| f.core); // player mods vary; the core result does not
     assert_eq!(order.files[0].name, CORE_BASE);

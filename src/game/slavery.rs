@@ -498,7 +498,8 @@ impl Sim {
     /// units from its owners and farther than it is, not heading to them, unless indoors near
     /// them (F046490); fighting one of the observer's faction or of one it holds an ally
     /// (F050246: relation 50 or better).
-    /// (assumption) F046490's leash is a value set at run time (0x141fedd00): 250 units here; an
+    /// F046490's leash is the float at 0x141fedd00: 250 in the exe's data, and nothing writes it
+    /// (its only references are F046490's two reads, 0x14085287b / 0x140852911). (assumption) An
     /// NPC's slave counts as obeying. (not ported) F046526's tests for an owner that is no
     /// character or squad (a building).
     pub(crate) fn slave_out_of_place(&self, observer: usize, id: usize) -> bool {
@@ -651,20 +652,45 @@ impl Sim {
         self.messages.truncate(said);
     }
 
-    /// The slave goal that runs now for a slave of squad `owner`: the owner's package's "Slave
-    /// AI Goals" within their hours, the highest priority.
-    fn slave_goal(&self, owner: Option<usize>) -> u16 {
+    /// @fn F036915
+    /// @fn F038601
+    /// @fn F030705
+    ///
+    /// The slave goal that runs now for an obedient slave of squad `owner` (one that is
+    /// `IS_SLAVE`; slave `me`). Kenshi runs the slave goals through the "Obedient Slave" goal
+    /// (187), which setSlaveState gives every slave it sets to 1 (F038704 -> F030705: the
+    /// task system cleared, job 187 added) and takes away from any other: rankGoals (F036915),
+    /// on 187 for a slave (F039148 1) not sneaking (F039177), rebuilds the master's package's
+    /// role-4 list, "Slave AI Goals" (F028583), and ranks it with rankList (F036914) among its
+    /// goals: each within its hours (`in_hours`), keyed by its score times its priority (val2 /
+    /// 100, 1 when 0), the later of two equal keys first (the map's key step); the highest
+    /// whose plan scores starts (F036923). The scores: a constant's (Fighting for master's 2,
+    /// the others' 1); Protect allies' and Protect close allies' (method 14, F038601) none,
+    /// as F038601 answers 0 for a slave (F039148 1) holding job 187, which every slave of this
+    /// routine is (so Protect squad, 143, of the short-range patrols' slaves never runs); (stand-in)
+    /// one scored by another method, 1. Fighting for master (41) only with a target
+    /// (crate::rescue, F038640: the planner passes over a goal it finds nothing for).
+    fn slave_goal(&self, owner: Option<usize>, me: Option<usize>) -> u16 {
         let Some(pkg) = owner.and_then(|o| self.folk.iter().find(|p| p.platoon == Some(o) && p.slave.is_none())).and_then(|p| p.package.clone()) else {
             return SLAVE_CAGE;
         };
         let Some(pkg) = self.data.get(&pkg) else { return SLAVE_CAGE };
         let hour = self.hour() as i32;
-        let within = |a: i32, b: i32| if a <= b { a <= hour && hour < b } else { hour >= a || hour < b };
         pkg.refs("Slave AI Goals")
             .iter()
             .filter_map(|(sid, v)| {
                 let task = self.data.get(sid)?.ints.get("enum").copied()? as u16;
-                within(v[0], v[1]).then_some((task, if v[2] == 0 { 1.0 } else { v[2] as f32 * 0.01 }))
+                if task == crate::rescue::FIGHTING_FOR_MASTER && me.is_none_or(|m| self.fight_for_master_target(m, owner).is_none()) {
+                    return None;
+                }
+                let score = match kenshi_ai::task_def::def(task).map(|d| d.score) {
+                    Some(kenshi_ai::task_def::Score::Const(c)) => c,
+                    // F038601: an obedient slave (job 187)
+                    Some(kenshi_ai::task_def::Score::Method(14)) => 0.0,
+                    _ => 1.0,
+                };
+                let key = score * if v[2] == 0 { 1.0 } else { v[2] as f32 * 0.01 };
+                (kenshi_ai::task_system::in_hours((v[0], v[1]), hour) && 0.0 < key).then_some((task, key))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(SLAVE_CAGE, |(t, _)| t)
@@ -708,57 +734,12 @@ impl Sim {
         }
     }
 
-    /// Slaves at work (Task_OperateMachine, F031350, for "auto worker mining"): each operating
-    /// its machine makes the machine's products as an operator does (F029326: rate x production
-    /// speed x skill, `operator_rate` without the player's power, resource and research) into the
-    /// machine's storage, training the skill it uses.
-    /// (assumption) The town's machines need no power or ingredients (a refinery's "consumes" is
-    /// not taken) and keep what they make until full; a
-    /// slave on "auto worker pretend" works the same machine without making anything.
+    /// Slaves at work (Task_OperateMachine, F031350, for "auto worker mining"): each standing at
+    /// its machine works it as any operator does (crate::town_production: the town's machines
+    /// worked as the player's, ProductionBuilding::operate F029326, its stat trained, F047468);
+    /// here only the new slaves' processing.
     pub fn slave_work_tick(&mut self, dt: f32) {
-        use crate::production::{building_rate, function_of, skill_mult, PRODUCTION_SPEED};
         self.processing_tick(dt);
-        let data = self.data.clone();
-        for id in 0..self.folk.len() {
-            let Some(s) = self.folk[id].slave.as_ref() else { continue };
-            let (Some(k), SLAVE_WORK) = (s.machine, s.doing) else { continue };
-            if self.folk[id].operating != Some(k) || self.folk[id].down || self.folk[id].dead {
-                continue;
-            }
-            let Some(rec) = self.furn.get(k).and_then(|f| data.get(&f.record)) else { continue };
-            let Some((f, _)) = function_of(&data, rec) else { continue };
-            let stat = f.ints.get("stat used").copied().filter(|&v| v > 0).and_then(kenshi_char::StatsEnumerated::from_i32);
-            let level = stat.map(|s| self.arena.f[id].level(s));
-            let amount = building_rate(rec, f) * PRODUCTION_SPEED * skill_mult(level) * dt;
-            if amount <= 0.0 {
-                continue;
-            }
-            let products: Vec<(String, f32)> = f.refs("produces").iter().map(|(s, v)| (s.clone(), if v[1] > 0 { v[1] as f32 * 0.01 } else { 1.0 })).collect();
-            let (w, h) = (rec.ints.get("storage size width").copied().unwrap_or(8).max(1) as u32, rec.ints.get("storage size height").copied().unwrap_or(8).max(1) as u32);
-            let (made, store) = self.machine_stock.entry(k).or_insert_with(|| {
-                (Vec::new(), kenshi_char::inventory::Inventory { sections: vec![kenshi_char::inventory::Section::new("main", w, h, kenshi_char::inventory::ANY)] })
-            });
-            if made.len() < products.len() {
-                made.resize(products.len(), 0.0);
-            }
-            for (n, (item, per)) in products.iter().enumerate() {
-                made[n] += amount * per;
-                while made[n] >= 0.999 {
-                    let Some(r) = data.get(item) else { break };
-                    if !store.add(kenshi_char::inventory::Item::from_record(r, 1), false) {
-                        made[n] = 0.999;
-                        break;
-                    }
-                    made[n] -= 1.0;
-                    if std::env::var("KENSHI_SLAVE_DEBUG").is_ok() {
-                        eprintln!("slave {id} made {} at {}", r.name, rec.name);
-                    }
-                }
-            }
-            if let Some(s) = stat {
-                self.arena.f[id].skills.train(s, dt * 0.05, 1.0);
-            }
-        }
     }
 
     /// Every second: each slave does its master's slave goal (see the module notes); the
@@ -803,7 +784,7 @@ impl Sim {
                 self.slave_stop_work(id);
                 continue;
             }
-            let goal = self.slave_goal(s.owner);
+            let goal = self.slave_goal(s.owner, Some(id));
             let at = p.mover.position_units();
             if std::env::var("KENSHI_SLAVE_DEBUG").is_ok() && self.tick.is_multiple_of(600) {
                 eprintln!("slave {id} of {:?}: goal {goal}, machine {:?} operating {:?}, at {:?}, work {:?}, out {:?}", s.owner, s.machine.map(|k| (k, self.furn[k].name.clone(), self.furn[k].function)), p.operating, at.map(|v| v as i32), s.work_at.map(|w| w.map(|v| v as i32)), self.folk[id].prison.as_ref().map(|p| p.out));
@@ -848,6 +829,23 @@ impl Sim {
                     if let Some(sl) = self.folk[id].slave.as_mut() {
                         sl.doing = goal;
                         sl.work_at = spot;
+                    }
+                }
+                // Fighting for master (crate::rescue): Attacking (4) the one found
+                crate::rescue::FIGHTING_FOR_MASTER => {
+                    self.slave_stop_work(id);
+                    self.let_out(id);
+                    if let Some(t) = self.fight_for_master_target(id, s.owner)
+                        && self.arena.f[id].focus != Some(t)
+                        && !self.folk[id].ai.orders.iter().any(|o| o.target == crate::sim::Target::Person(t))
+                    {
+                        if std::env::var("KENSHI_SLAVE_DEBUG").is_ok() {
+                            eprintln!("slave {id} fights {t} for its master");
+                        }
+                        self.order_attack(&[id], t);
+                    }
+                    if let Some(sl) = self.folk[id].slave.as_mut() {
+                        sl.doing = goal;
                     }
                 }
                 SLAVE_FOLLOW => {
@@ -915,8 +913,11 @@ impl Sim {
         let random = rec.and_then(|r| r.ints.get("lock level random").copied()).unwrap_or(0) as f32;
         let lock = level + (self.rng.uniform() * 2.0 - 1.0) * random;
         let at = self.furn[cage].position;
+        // F031340 -> F039131: at the cage's place, turned as it is
+        let facing = self.cage_facing(cage);
         let p = &mut self.folk[id];
         p.mover.position = at.map(|v| v * 0.1);
+        p.facing = facing;
         self.arena.f[id].mover.position = p.mover.position;
         p.ai.orders.clear();
         p.ai.queue.clear();
@@ -947,7 +948,7 @@ impl Sim {
                 .iter()
                 .filter(|q| !q.dead && q.shackled && q.carried_by.is_none())
                 .filter(|q| q.prison.as_ref().is_none_or(|pr| pr.out))
-                .filter(|q| q.slave.as_ref().is_some_and(|s| s.faction == f && !s.obedient && self.slave_goal(s.owner) == SLAVE_CAGE))
+                .filter(|q| q.slave.as_ref().is_some_and(|s| s.faction == f && !s.obedient && self.slave_goal(s.owner, None) == SLAVE_CAGE))
                 .filter(|q| !self.folk.iter().any(|o| o.arrest.as_ref().is_some_and(|a| a.target == q.id)))
                 .map(|q| (q.id, q.mover.position_units()))
                 .map(|(id, q)| (id, (q[0] - at[0]).hypot(q[2] - at[2])))
@@ -1040,6 +1041,7 @@ impl Sim {
         p.prison = None;
         p.shackled = false;
         p.escaped = None;
+        self.law_state.freed.insert(id);
         if let Some(b) = buyer {
             self.bark(id, b, EV_BOUGHT_ME_FROM_SLAVERY);
         }

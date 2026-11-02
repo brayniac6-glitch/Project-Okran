@@ -42,7 +42,7 @@ fn main() {
     let mut next = 1_000_000;
     let only = std::env::var("ONLY_CAGES").is_ok();
     let (n, freed) = kenshi_game::furniture_cut::cut_furniture(&mut sim, &res, root, &mut next, only);
-    println!("{n} furniture cut, {freed} left uncut");
+    println!("{n} furniture cut, {freed} held by the tiles");
     probe(&sim, "after");
     // the overlay's edges with no link that lie along another of its edges (they should link)
     if let Some((f, _)) = sim.nav.closest_point(s, 5.0) {

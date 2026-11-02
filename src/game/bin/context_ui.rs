@@ -390,8 +390,14 @@ pub fn act(game: &mut Game, inv: &mut inventory_ui::InventoryWindow, talk: &mut 
         let to = game.sim.folk[target].mover.position_units();
         game.sim.order_move_squad(&selected, to);
     };
+    // the orders a character can't carry out, refused aloud (F039262, kenshi_game::order_refusal)
+    use kenshi_game::order_refusal as refuse;
+    let person = kenshi_game::sim::Target::Person(target);
     match a {
-        Action::PickUp => game.sim.order_pickup(&selected, target),
+        Action::PickUp => {
+            let ids = game.sim.refuse_orders(&selected, refuse::LIFTING, person);
+            game.sim.order_pickup(&ids, target);
+        }
         Action::Loot => {
             if !selected.contains(&target) {
                 walk_to(game);
@@ -399,6 +405,10 @@ pub fn act(game: &mut Game, inv: &mut inventory_ui::InventoryWindow, talk: &mut 
             inv.pending_loot = Some(target);
         }
         Action::TalkTo => {
+            // the "dumb" can't (the message log says so)
+            if game.sim.refuse_orders(&selected, refuse::TALKING, person).is_empty() {
+                return;
+            }
             walk_to(game);
             talk.pending = Some(target);
         }
@@ -406,10 +416,19 @@ pub fn act(game: &mut Game, inv: &mut inventory_ui::InventoryWindow, talk: &mut 
             walk_to(game);
             inv.pending_trade = Some(target);
         }
-        Action::AttackTarget | Action::AttackUnprovoked => game.sim.order_attack(&selected, target),
+        Action::AttackTarget | Action::AttackUnprovoked => {
+            let ids = game.sim.refuse_orders(&selected, refuse::ATTACKING_TARGET, person);
+            game.sim.order_attack(&ids, target);
+        }
         Action::FirstAid => game.sim.order_first_aid(&selected, target),
-        Action::Follow => game.sim.order_follow(&selected, target, false),
-        Action::Bodyguard => game.sim.order_follow(&selected, target, true),
+        Action::Follow => {
+            let ids = game.sim.refuse_orders(&selected, refuse::STAYING_CLOSE, person);
+            game.sim.order_follow(&ids, target, false);
+        }
+        Action::Bodyguard => {
+            let ids = game.sim.refuse_orders(&selected, refuse::BODYGUARD, person);
+            game.sim.order_follow(&ids, target, true);
+        }
         Action::Kidnap => game.sim.order_kidnap(&selected, target),
         Action::PayBounty => {
             if let Some(fac) = game.sim.folk[target].faction.clone()
@@ -431,7 +450,10 @@ pub fn act(game: &mut Game, inv: &mut inventory_ui::InventoryWindow, talk: &mut 
         Action::UseTools => game.sim.order_shackles(&selected, target, kenshi_game::orders::ShackleHow::Cut),
         Action::UseStrength => game.sim.order_shackles(&selected, target, kenshi_game::orders::ShackleHow::Strength),
         Action::StandUp => game.sim.order_stand_up(target),
-        Action::AttackAll => game.sim.order_attack_all(&selected, target),
+        Action::AttackAll => {
+            let ids = game.sim.refuse_orders(&selected, refuse::ATTACKING_ENEMIES, person);
+            game.sim.order_attack_all(&ids, target);
+        }
         Action::ThrowOutHome => game.sim.order_throw_out(target, false),
         Action::ThrowOutTown => game.sim.order_throw_out(target, true),
         Action::DisposeCorpse => game.sim.order_dispose(&selected, target),
@@ -507,7 +529,7 @@ pub fn update(
         return;
     }
     let Some(win) = windows.iter().next() else { return };
-    let size = [win.width(), win.height()];
+    let size = kenshi_gui::ui::screen(win);
     let cursor = win.cursor_position().unwrap_or(Vec2::new(size[0] * 0.5, size[1] * 0.5));
     // Kenshi_ContextMenu: the title, then the layout's Option (a Kenshi_Button1 and its Value
     // box) made once per option, the window as tall as they need

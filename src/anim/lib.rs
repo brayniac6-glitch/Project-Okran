@@ -155,10 +155,13 @@ impl Rig {
 }
 
 impl Rig {
-    /// Blend several clips as Ogre's average blend mode does (the engine Kenshi used): every
-    /// clip's keyframe offsets from the bind pose apply scaled by its weight (rotation slerped from
-    /// identity), weights scaled down to sum to 1 when they exceed it. `time` is in seconds and is
-    /// clamped to the clip, not wrapped (the clip clock already wraps looping clips).
+    /// Blend several clips as Kenshi's skeletons do: ANIMBLEND_CUMULATIVE (the animation class
+    /// sets it on each body's skeleton, F038925: `setBlendMode(1)`, with linear key and rotation
+    /// interpolation). Every clip's keyframe offsets from the bind pose add on, each scaled by its
+    /// weight (rotation nlerped from identity), with no normalising: the weights are kept in
+    /// range by the animation layers themselves (AnimationLayer::update, F038905). `time` is in
+    /// seconds and is clamped to the clip, not wrapped (the clip clock already wraps looping
+    /// clips).
     pub fn sample_weighted(&self, clips: &[(&Animation, f32, f32)]) -> Vec<Local> {
         self.sample_with_overrides(clips, &|_| &[])
     }
@@ -182,22 +185,6 @@ impl Rig {
             }
         }
         let counts = |k: usize, i: usize| !taken[i] || overrides(k).contains(&i);
-        // each bone's weights are normalised over the clips that animate it (a clip whose track
-        // for the bone was stripped leaves it to the others); with every clip animating every
-        // bone this is Ogre's average blend (normalised when the total passes 1)
-        let mut totals = vec![0.0f32; self.bind.len()];
-        for (k, &(anim, _, w)) in clips.iter().enumerate() {
-            if w <= 0.0 {
-                continue;
-            }
-            for track in &anim.tracks {
-                if let Some(i) = self.index_of_handle(track.bone)
-                    && counts(k, i)
-                {
-                    totals[i] += w;
-                }
-            }
-        }
         let mut pose = self.bind.clone();
         for (k, &(anim, time, w)) in clips.iter().enumerate() {
             if w <= 0.0 {
@@ -211,13 +198,13 @@ impl Rig {
                 if !counts(k, i) {
                     continue;
                 }
-                let w = if 1.0 < totals[i] { w / totals[i] } else { w };
                 let Some((dt, dr, ds)) = sample_track(track, t) else {
                     continue;
                 };
                 let p = &mut pose[i];
                 p.translation += dt * w;
-                p.rotation = (p.rotation * Quat::IDENTITY.slerp(dr, w)).normalize();
+                // OldNodeAnimationTrack::applyToNode: rotate by nlerp(weight, identity, key)
+                p.rotation = (p.rotation * Quat::IDENTITY.lerp(dr, w)).normalize();
                 p.scale *= Vec3::ONE.lerp(ds, w);
             }
         }
@@ -252,7 +239,8 @@ fn sample_track(track: &Track, t: f32) -> Option<(Vec3, Quat, Vec3)> {
     };
     let (ta, ra, sa) = key(a);
     let (tb, rb, sb) = key(b);
-    Some((ta.lerp(tb, f), ra.slerp(rb, f), sa.lerp(sb, f)))
+    // F038925: Animation::setDefaultRotationInterpolationMode(RIM_LINEAR): keys nlerped
+    Some((ta.lerp(tb, f), ra.lerp(rb, f), sa.lerp(sb, f)))
 }
 
 #[cfg(test)]
@@ -331,9 +319,10 @@ mod tests {
         // half weight at the end of the clip: half of the +2 offset
         let half = rig.sample_weighted(&[(a, 2.0, 0.5)]);
         assert!((half[1].translation - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5);
-        // weights above 1 are normalised; time is clamped, not wrapped
-        let both = rig.sample_weighted(&[(a, 9.0, 1.0), (a, 0.0, 1.0)]);
-        assert!((both[1].translation - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5);
+        // cumulative: full weights add, nothing normalised; time is clamped, not wrapped
+        let both = rig.sample_weighted(&[(a, 9.0, 1.0), (a, 9.0, 1.0)]);
+        let b = rig.bind[1].translation;
+        assert!(((both[1].translation - b) - 4.0 * (half[1].translation - b)).length() < 1e-5);
     }
 
     #[test]

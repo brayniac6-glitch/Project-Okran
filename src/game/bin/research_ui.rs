@@ -48,6 +48,12 @@ impl ResearchWindow {
         self.open.as_ref().map(|o| o.tab)
     }
 
+    /// The map being dragged (F035054 on a press of the left or middle button, +0x180, until
+    /// F035074 on its release): F035148 puts up the "hand" pointer (22) each frame of it.
+    pub fn map_dragging(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.tab == 2 && o.map_drag.is_some())
+    }
+
     /// @fn F049757
     ///
     /// The window's widgets a tutorial pointer case frames: 31 its CRAFTING tab's button (the
@@ -120,13 +126,15 @@ pub(super) struct Open {
     log_len: usize,
     ai_tip: Option<Entity>,
     tabs: Option<Built>,
-    /// The crafting tab: the stations (building indices), the one chosen, its items, the item
-    /// chosen, and what was last shown (queue, progress %, repeat).
+    /// The crafting tab: the stations (building indices), the one chosen, its craft list
+    /// (item, weapon model), the one chosen, the queue entry chosen (F029665's +0x58), and what
+    /// was last shown (queue, progress %, repeat).
     stations: Vec<usize>,
     station: usize,
-    items: Vec<String>,
-    item: Option<String>,
-    craft_shown: (Vec<String>, u32, bool, usize),
+    items: Vec<(String, Option<String>)>,
+    item: Option<(String, Option<String>)>,
+    queue_pick: Option<usize>,
+    craft_shown: (Vec<kenshi_game::base::CraftOrder>, u32, bool, usize),
     /// The squads tab: each squad's name and people as drawn (and how many faces they had), the
     /// boxes shown (squad, box, name box, DELETE), the portraits (widget, person), the squads
     /// scrolled past, a portrait being dragged (person, its picture).
@@ -329,6 +337,152 @@ fn move_queued<T>(q: &mut Vec<T>, from: usize, to: usize) -> bool {
     true
 }
 
+/// F029666's line for an empty craft list (in "[" "]").
+const NO_CRAFTS: &str = "No items available to craft. You need to buy blueprints or research new items to craft them here";
+
+/// @fn F029666
+///
+/// A craft list item's name: the item's, a weapon's with ", " and its model's.
+fn craft_name(sim: &kenshi_game::sim::Sim, (item, model): &(String, Option<String>)) -> String {
+    let Some(r) = sim.data.get(item) else { return item.clone() };
+    match model.as_ref().and_then(|m| sim.data.get(m)) {
+        Some(m) if r.item_type() == Some(ItemType::Weapon) => format!("{}, {}", r.name, m.name),
+        _ => r.name.clone(),
+    }
+}
+
+/// "{1,num}" of a figure: whole numbers bare, others to two places with the trailing zeros
+/// dropped. (assumption) The locale's number format is not decompiled.
+fn num(v: f32) -> String {
+    if v == v.trunc() {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// "{1,num} hr" / "{1,num} hrs" (F050fd8 with the count). (assumption) One takes "hr".
+fn hours(v: f32) -> String {
+    format!("{} {}", num(v), if v == 1.0 { "hr" } else { "hrs" })
+}
+
+/// F024532: a quality's colour (MyGUI colours made at start, F162733 .. F162738): to 15 grey,
+/// to 35 pale, to 50 blue, to 65 green, to 80 orange, above gold.
+fn quality_colour(q: i32) -> &'static str {
+    match q {
+        i32::MIN..=15 => "#3f3f3f",
+        16..=35 => "#d8ccbf",
+        36..=50 => "#3f99b2",
+        51..=65 => "#66fc7f",
+        66..=80 => "#dd9b00",
+        _ => "#fcea0c",
+    }
+}
+
+/// @fn F029647
+///
+/// The craft figures of a craft list item (its mouse-over, "mouseOverCraftList"), the item as
+/// queued (F038264 / F029637): "Estimated Craft Time:" (#492620) its craft hours (whole); a
+/// weapon "-Materials Costs:" its "material cost"; armour "-Materials Cost:" (F029645) and
+/// "-Fabrics Cost:" (that x "fabrics amount").
+fn list_item_lines(sim: &kenshi_game::sim::Sim, _b: usize, item: &str, model: Option<String>) -> Vec<hud_ui::Row> {
+    let mut out = Vec::new();
+    let order = kenshi_game::base::CraftOrder::new(item, model);
+    let Some(it) = sim.craft_item(&order) else { return out };
+    let Some(r) = sim.data.get(item) else { return out };
+    let t = kenshi_game::production::craft_hours(&sim.data, &it) as i32 as f32;
+    out.push(hud_ui::row(format!("{}Estimated Craft Time:", DARK_RED_CODE), hours(t)));
+    match r.item_type() {
+        Some(ItemType::Armour) => {
+            let m = kenshi_game::production::materials_cost(r);
+            out.push(hud_ui::row("-Materials Cost:", num(m)));
+            let f = r.floats.get("fabrics amount").copied().unwrap_or(0.0);
+            out.push(hud_ui::row("-Fabrics Cost:", num(m * f)));
+        }
+        Some(ItemType::Weapon) => out.push(hud_ui::row("-Materials Costs:", format!("{}", r.ints.get("material cost").copied().unwrap_or(0)))),
+        _ => {}
+    }
+    out
+}
+
+/// #492620 (the game's colour string 0x141f49298) as a MyGUI tag.
+const DARK_RED_CODE: &str = "#492620";
+/// #59231a (0x141f492c0).
+const RED_CODE: &str = "#59231a";
+
+/// @fn F029665
+///
+/// A queue entry's figures: "State:" "In production...", or (#59231a) "Out of resources",
+/// "Output full", "Upgrade required"; "ETA:" its hours left (craft hours x (1 - progress), to
+/// a tenth; "<" before none); "-Current Smith:" the operator with " (skill: n)" (and the
+/// body's penalty, F047024, " (-n)"); a weapon "-Material Costs:" and "-Predicted Result:" the
+/// model F029660 gives at its level (#59231a when not the one queued); armour or a crossbow
+/// "-Predicted Result:" the grade (F046221, F029638) in its colour (F024532); a weapon, crossbow
+/// or armour "-Critical Success Chance:" (F029634, 0 .. 100 %).
+/// (stand-in) The ETA's rate is the operator's, as the sim works it (the entry's +0x30); the
+/// skill penalty is shown uncoloured (the rows colour a line's start only).
+fn queued_lines(sim: &kenshi_game::sim::Sim, b: usize, k: usize, q: &kenshi_game::base::CraftOrder) -> Vec<hud_ui::Row> {
+    use kenshi_game::production as pr;
+    let mut out = Vec::new();
+    let pb = &sim.buildings[b];
+    let Some(item) = sim.craft_item(q) else { return out };
+    let Some(r) = sim.data.get(&q.item) else { return out };
+    // the bench's state (+0x468)
+    let state = if pb.full {
+        Some("Output full")
+    } else if !sim.crafts(b).contains(&q.item) {
+        Some("Upgrade required")
+    } else if sim.data.get(&pb.record).and_then(|rec| pr::function_of(&sim.data, rec)).is_some_and(|(f, _)| {
+        f.refs("consumes").iter().enumerate().any(|(n, (it, v))| v[1] > 0 && pb.taken.get(n).copied().unwrap_or(0.0) <= 0.001 && stock(sim, it) == 0)
+    }) {
+        Some("Out of resources")
+    } else {
+        None
+    };
+    out.push(hud_ui::row("State:", state.map_or("In production...".to_string(), |s| format!("{RED_CODE}{s}"))));
+    let progress = if k == 0 { pb.made.first().copied().unwrap_or(0.0) } else { 0.0 };
+    let left = pr::craft_hours(&sim.data, &item) * (1.0 - progress);
+    let left = (left * 10.0) as i32 as f32 * 0.1;
+    out.push(hud_ui::row("ETA:", format!("{}{}", if left == 0.0 { "<" } else { "" }, hours(left))));
+    let smith = sim.operator_ids(b).first().copied();
+    let stat = sim.bench_stat(b);
+    if let (Some(s), Some(st)) = (smith, stat) {
+        let level = sim.smith_level(s, st) as i32;
+        let pen = sim.smith_penalty(s, st);
+        let pen = if pen != 0 { format!(" ({})", -pen) } else { String::new() };
+        out.push(hud_ui::row("-Current Smith:", format!("{} (skill: {level}{pen})", sim.folk[s].name)));
+        let level = sim.smith_level(s, st);
+        match r.item_type() {
+            Some(ItemType::Weapon) => {
+                let model = sim.best_model(b, Some(s), item.quality as i32);
+                let colour = if item.model.as_deref() != Some(model.as_str()) { RED_CODE } else { "#afa68b" };
+                out.push(hud_ui::row("-Material Costs:", format!("{}", r.ints.get("material cost").copied().unwrap_or(0))));
+                out.push(hud_ui::row("-Predicted Result:", format!("{colour}{}", sim.data.get(&model).map_or(model.clone(), |m| m.name.clone()))));
+            }
+            Some(ItemType::Armour | ItemType::Crossbow) => {
+                let g = pr::grade_quality(level, false);
+                out.push(hud_ui::row("-Predicted Result:", format!("{}{}", quality_colour(g as i32), kenshi_char::quality::grade_name(g))));
+            }
+            _ => {}
+        }
+        if matches!(r.item_type(), Some(ItemType::Weapon | ItemType::Armour | ItemType::Crossbow)) {
+            let order_first = pb.craft_queue.first() == Some(q);
+            // F029634 reads the bench's first entry
+            let chance = if order_first { sim.crit_chance(b, s) } else { pr::crit_chance(st as i32, level, item.quality as i32) };
+            let pct = ((chance * 100.0) as i32).clamp(0, 100);
+            out.push(hud_ui::row("-Critical Success Chance:", format!("{pct}%")));
+        }
+    }
+    out
+}
+
+/// What the player's built storage holds of `record`.
+fn stock(sim: &kenshi_game::sim::Sim, record: &str) -> u32 {
+    let count = |inv: &kenshi_char::inventory::Inventory| inv.sections.iter().flat_map(|s| s.items.iter()).filter(|p| p.item.record == record).map(|p| p.item.quantity).sum::<u32>();
+    sim.buildings.iter().filter(|o| o.done).filter_map(|o| o.storage.as_ref()).map(count).sum()
+}
+
 /// The crafting tab: the stations, the chosen one's items and queue, the repeat button, the
 /// item's description.
 fn redraw_crafting(commands: &mut Commands, o: &mut Open, game: &Game, gui: &GuiRes, assets: &AssetServer) {
@@ -344,9 +498,13 @@ fn redraw_crafting(commands: &mut Commands, o: &mut Open, game: &Game, gui: &Gui
         o.rows.push(list_rows(commands, l, STATIONS, &rows, (!rows.is_empty()).then_some(o.station), &font, (10.0, 17.0, 74.0, 65.0)));
     }
     let station = o.stations.get(o.station).copied();
-    o.items = station.map_or(Vec::new(), |b| sim.crafts(b));
+    o.items = station.map_or(Vec::new(), |b| sim.craft_list(b));
     if let Some(l) = o.ui.get("QueueItemsPanel") {
-        let rows: Vec<(String, bool)> = o.items.iter().map(|i| (name_of(i), true)).collect();
+        let rows: Vec<(String, bool)> = if o.items.is_empty() && station.is_some() {
+            vec![(format!("[{NO_CRAFTS}]"), true)]
+        } else {
+            o.items.iter().map(|i| (craft_name(sim, i), true)).collect()
+        };
         let chosen = o.item.as_ref().and_then(|c| o.items.iter().position(|i| i == c));
         o.rows.push(list_rows(commands, l, ITEMS, &rows, chosen, &font, (4.0, 2.0, 92.0, 96.0)));
     }
@@ -357,7 +515,7 @@ fn redraw_crafting(commands: &mut Commands, o: &mut Open, game: &Game, gui: &Gui
             pb.craft_queue
                 .iter()
                 .enumerate()
-                .map(|(k, i)| (name_of(i), String::new(), if k == 0 { pb.made.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) } else { 0.0 }))
+                .map(|(k, o)| (craft_name(sim, &(o.item.clone(), o.model.clone())), String::new(), if k == 0 { pb.made.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) } else { 0.0 }))
                 .collect()
         });
         let list_w = o.ui.sizes.get(&l).map_or(200.0, |s| s[0]);
@@ -373,11 +531,17 @@ fn redraw_crafting(commands: &mut Commands, o: &mut Open, game: &Game, gui: &Gui
     if let Some(root) = o.ui.get("Root.Caption") {
         commands.queue(SetCaption(root, "CRAFTING".to_string()));
     }
-    // the item: its name and description, then its station's ingredients for it
+    // the item: its name and description, then the craft's figures (F029647 for the craft list's
+    // item, F029665 for a queue entry chosen)
     let (Some(p1), Some(p2)) = (o.ui.get("QueueDescriptionPanel1"), o.ui.get("QueueDescriptionPanel2")) else { return };
     let mut left = Vec::new();
     let mut right = Vec::new();
-    if let Some(r) = o.item.as_ref().and_then(|i| sim.data.get(i)) {
+    let queued = station.zip(o.queue_pick).and_then(|(b, k)| sim.buildings[b].craft_queue.get(k).map(|q| (b, k, q.clone())));
+    let shown = match &queued {
+        Some((_, _, q)) => Some((q.item.clone(), q.model.clone())),
+        None => o.item.clone(),
+    };
+    if let Some(r) = shown.as_ref().and_then(|(i, _)| sim.data.get(i)) {
         left.push(hud_ui::row(r.name.to_uppercase(), ""));
         let text = r.strings.get("description").or(r.strings.get("Description")).cloned().unwrap_or_default();
         let mut line = String::new();
@@ -393,16 +557,11 @@ fn redraw_crafting(commands: &mut Commands, o: &mut Open, game: &Game, gui: &Gui
         if !line.is_empty() {
             left.push(hud_ui::row(line, ""));
         }
-        if let Some(b) = station
-            && let Some(rec) = sim.data.get(&sim.buildings[b].record)
-            && let Some((f, _)) = kenshi_game::production::function_of(&sim.data, rec)
-        {
-            for (k, (s, v)) in f.refs("consumes").iter().enumerate() {
-                let n = v[1].max(0) as f32 * 0.01;
-                right.push(hud_ui::row(if k == 0 { "Ingredients:" } else { "" }, format!("{n} x {}", name_of(s))));
-            }
+        match (&queued, station, &shown) {
+            (Some((b, k, q)), _, _) => right = queued_lines(sim, *b, *k, q),
+            (None, Some(b), Some((i, m))) => right = list_item_lines(sim, b, i, m.clone()),
+            _ => {}
         }
-        right.push(hud_ui::row("Value:", format!("c.{}", r.ints.get("value").copied().unwrap_or(0))));
     }
     commands.queue(hud_ui::SetRows { panel: p1, rows: left, font: o.fonts.0.clone(), label_colour: hud_ui::LIGHT, centre: false });
     commands.queue(hud_ui::SetRows { panel: p2, rows: right, font: o.fonts.0.clone(), label_colour: hud_ui::LIGHT, centre: false });
@@ -818,7 +977,7 @@ fn redraw_faction(commands: &mut Commands, o: &mut Open, game: &Game, gui: &GuiR
         // the game's colour 0x141f49360, #444444). (stand-in) A contract is
         // its leader and the hours it has left; an event is a campaign a dialogue set coming,
         // with the hours to it
-        let heading = |s: &str| hud_ui::Row { label: s.into(), value: String::new(), colour: hud_ui::GREY, tip: String::new(), button: None };
+        let heading = |s: &str| hud_ui::Row { label: s.into(), value: String::new(), colour: hud_ui::GREY, tip: String::new(), button: None, bar: None };
         rows.push(heading("---Active Contracts---"));
         let now = sim.hours_gone();
         for c in &sim.contracts {
@@ -1248,7 +1407,7 @@ pub fn update(
     rows: Query<(&Interaction, &ListRow)>,
     (mut wheel, time, portraits, laid): (MessageReader<bevy::input::mouse::MouseWheel>, Res<Time>, Res<super::portraits::Portraits>, Query<(&ComputedNode, &UiGlobalTransform)>),
     (ai_rows, queue_over, parts, mut scrolled): (Query<(&Interaction, &AiRow)>, Query<(&ListRow, &bevy::ui::RelativeCursorPosition)>, Query<&kenshi_gui::Parts>, MessageReader<kenshi_gui::GuiScroll>),
-    (mut edits, mut edits_done): (MessageReader<kenshi_gui::GuiEdit>, MessageReader<kenshi_gui::GuiEditDone>),
+    (mut edits, mut edits_done, header): (MessageReader<kenshi_gui::GuiEdit>, MessageReader<kenshi_gui::GuiEditDone>, kenshi_gui::WindowButtons),
 ) {
     let squad_edits: Vec<kenshi_gui::GuiEdit> = edits.read().cloned().collect();
     let mut squad_clicks: Vec<GuiClick> = Vec::new();
@@ -1319,8 +1478,9 @@ pub fn update(
             "MapZoomOutButton" => map_zoom = 1.0 / 1.5,
             "MapCenterButton" => map_centre = true,
             "QueueRepeat" => repeat = true,
-            // the window's header buttons (close, pin)
-            "Button" if win.open.as_ref().is_some_and(|o| o.ui.named.iter().any(|(_, e)| *e == c.widget)) => close = true,
+            // the window's X (the header button with the Event "close", F047288; the pin is
+            // (not ported))
+            "Button" if win.open.as_ref().is_some_and(|o| header.closes(c, &o.ui.roots)) => close = true,
             _ => {}
         }
     }
@@ -1354,7 +1514,7 @@ pub fn update(
         return;
     }
     if toggled {
-        let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+        let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
         let mut defs = gui.0.layout("Kenshi_OverviewWindow.layout");
         // the research and crafting tabs: the tab control's other items go, these become widgets
         fn research_only(d: &mut kenshi_gui::res::WidgetDef) {
@@ -1405,6 +1565,7 @@ pub fn update(
             station: station_request.and_then(|b| game.sim.crafting_benches().iter().position(|&s| s == b)).unwrap_or(0),
             items: Vec::new(),
             item: None,
+            queue_pick: None,
             craft_shown: Default::default(),
             map_zoom: 1.0,
             map_rect: None,
@@ -1503,7 +1664,9 @@ pub fn update(
         let cursor = windows.iter().next().and_then(|w| w.cursor_position());
         if let (Some((sz, at)), Some(c)) = (o.map_rect, cursor) {
             let inside = c.x >= at.x && c.y >= at.y && c.x <= at.x + sz.x && c.y <= at.y + sz.y;
-            if mouse.pressed(MouseButton::Left) && let Some(last) = o.map_drag {
+            // F035054 / F035074: the left or the middle button (MyGUI's 0 and 2)
+            let held = mouse.any_pressed([MouseButton::Left, MouseButton::Middle]);
+            if held && let Some(last) = o.map_drag {
                 let d = c - last;
                 let per_px = kenshi_world::WORLD_SIZE / (sz.x.max(sz.y) * o.map_zoom);
                 o.map_centre[0] -= d.x * per_px;
@@ -1511,7 +1674,7 @@ pub fn update(
                 o.map_drawn = -1.0;
             }
             // a drag starts only on the map itself
-            o.map_drag = mouse.pressed(MouseButton::Left).then_some(c).filter(|_| o.map_drag.is_some() || (mouse.just_pressed(MouseButton::Left) && inside));
+            o.map_drag = held.then_some(c).filter(|_| o.map_drag.is_some() || (mouse.any_just_pressed([MouseButton::Left, MouseButton::Middle]) && inside));
         }
         let now = time.elapsed_secs();
         if now - o.map_drawn > 0.25 {
@@ -1675,6 +1838,7 @@ pub fn update(
                     pb.made.clear();
                 }
             }
+            o.queue_pick = None;
         }
         changed = true;
     }
@@ -1683,6 +1847,10 @@ pub fn update(
         && let Some((_, row)) = rows.iter().find(|(i, r)| **i == Interaction::Pressed && (r.0 == QUEUE || r.0 == CRAFT_QUEUE))
     {
         o.queue_drag = Some((row.0, row.1));
+        if row.0 == CRAFT_QUEUE {
+            o.queue_pick = Some(row.1);
+            changed = true;
+        }
     }
     if let Some((tag, from)) = o.queue_drag
         && !mouse.pressed(MouseButton::Left)
@@ -1743,17 +1911,20 @@ pub fn update(
             (STATIONS, false) => {
                 o.station = row.1;
                 o.item = None;
+                o.queue_pick = None;
                 changed = true;
             }
             (ITEMS, false) => {
-                if let (Some(&b), Some(item)) = (o.stations.get(o.station), o.items.get(row.1).cloned()) {
-                    o.item = Some(item.clone());
-                    game.sim.buildings[b].craft_queue.push(item);
+                if let (Some(&b), Some((item, model))) = (o.stations.get(o.station), o.items.get(row.1).cloned()) {
+                    o.item = Some((item.clone(), model.clone()));
+                    o.queue_pick = None;
+                    game.sim.buildings[b].craft_queue.push(kenshi_game::base::CraftOrder::new(item, model));
                     changed = true;
                 }
             }
             (ITEMS, true) => {
                 o.item = o.items.get(row.1).cloned();
+                o.queue_pick = None;
                 changed = true;
             }
             (CRAFT_QUEUE, true) => {
@@ -1765,11 +1936,21 @@ pub fn update(
                             pb.made.clear();
                         }
                     }
+                    o.queue_pick = None;
                     changed = true;
                 }
             }
             _ => {}
         }
+    }
+    // (testing) KENSHI_CRAFT_PICK=k: the crafting tab's queue entry k chosen once there is one
+    if o.tab == 1
+        && o.queue_pick.is_none()
+        && let Some(k) = std::env::var("KENSHI_CRAFT_PICK").ok().and_then(|v| v.parse::<usize>().ok())
+        && o.stations.get(o.station).is_some_and(|&b| game.sim.buildings[b].craft_queue.len() > k)
+    {
+        o.queue_pick = Some(k);
+        changed = true;
     }
     // (testing) KENSHI_OVERVIEW_TAB=n: that tab once open
     if let Some(t) = std::env::var("KENSHI_OVERVIEW_TAB").ok().and_then(|v| v.parse::<u8>().ok())

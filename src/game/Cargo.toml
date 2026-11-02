@@ -1,6 +1,6 @@
 [package]
 name = "kenshi-game"
-version = "0.4.0-alpha"
+version = "0.5.0-alpha"
 description = "Kenshi's game: the simulation of a zone and the playable app"
 edition.workspace = true
 license.workspace = true
@@ -24,6 +24,8 @@ kenshi-physics = { path = "../physics" }
 kenshi-gui = { path = "../gui" }
 kenshi-audio = { path = "../audio" }
 bevy = { version = "=0.19.1", features = ["dds"] }
+# the Source trait's seek error, for the voices' filtered source (bevy_audio's own rodio)
+rodio = { version = "0.22", default-features = false }
 
 [[bin]]
 name = "kenshi"

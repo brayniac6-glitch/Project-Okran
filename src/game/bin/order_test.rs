@@ -771,6 +771,16 @@ pub fn script(mut s: Local<State>, mut game: ResMut<Game>) {
                     game.selected = vec![me];
                 }
             }
+            // (KENSHI_BUY=<frame>) then the building the selection stands in bought, its price
+            // given first (F044619 -> F037770)
+            if std::env::var("KENSHI_BUY").ok().and_then(|v| v.parse::<u32>().ok()) == Some(f)
+                && let Some(pl) = kenshi_world::interior::building_at(&game.sim.inner, game.sim.folk[me].mover.position_units())
+            {
+                game.sim.money += game.sim.building_price(pl);
+                let r = game.sim.buy_building(pl);
+                let left = game.sim.furn.iter().filter(|k| k.placement == pl && !k.gone).count();
+                log(format!("bought {pl}: {r:?}, furniture left {left}"));
+            }
         }
         "packbull" => {
             // the second character made a pack bull (its bags on), the first given meat to

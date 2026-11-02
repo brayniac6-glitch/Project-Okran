@@ -16,6 +16,55 @@ use kenshi_char::inventory::{Inventory, Item, Section};
 use crate::production::{functionality, take_one};
 use kenshi_data::{GameData, GameDataContainer, ItemType};
 
+/// One entry of a crafting bench's queue (F029637 makes it; CraftingBuilding +0x498): the item
+/// (its record), a weapon's model (the craft list's second record, a MATERIAL_SPECS_WEAPON: the
+/// weapon is made by PLAYER_WEAPONS in that model), and its critical success (+0x64: 2 not
+/// rolled yet, 1 rolled a critical, 0 rolled none; F029635 rolls it as its smith first works it,
+/// F029664 as it is finished if not yet).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "SavedCraftOrder")]
+pub struct CraftOrder {
+    pub item: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "unrolled")]
+    pub crit: u8,
+}
+
+fn unrolled() -> u8 {
+    2
+}
+
+impl CraftOrder {
+    /// A new entry (F029637 with the list's critical state 2: rolled when worked).
+    pub fn new(item: impl Into<String>, model: Option<String>) -> CraftOrder {
+        CraftOrder { item: item.into(), model, crit: 2 }
+    }
+}
+
+/// A queue entry as saved: older saves keep the item's record alone.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedCraftOrder {
+    Record(String),
+    Order {
+        item: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default = "unrolled")]
+        crit: u8,
+    },
+}
+
+impl From<SavedCraftOrder> for CraftOrder {
+    fn from(s: SavedCraftOrder) -> CraftOrder {
+        match s {
+            SavedCraftOrder::Record(item) => CraftOrder::new(item, None),
+            SavedCraftOrder::Order { item, model, crit } => CraftOrder { item, model, crit },
+        }
+    }
+}
+
 /// Inventory owners from here on are the player's buildings (`Sim::inv`).
 pub const BUILDING_OWNER: usize = 1 << 20;
 
@@ -84,17 +133,46 @@ impl BuildingClass {
         matches!(self, BuildingClass::Production | BuildingClass::Generator | BuildingClass::WindGenerator | BuildingClass::Torture | BuildingClass::RainCollector | BuildingClass::Farm)
     }
 
-    /// The building's type (Building +0x198, set by the constructors: 4 a ProductionBuilding and
-    /// those made with its constructor, 13 a farm, 3 a storage, 6 a crafting bench, 10 F029417's).
-    /// (assumption) 0 for the others (their constructors not read).
+    /// The building's type (Building +0x198, set by the constructors: 0 a plain Building
+    /// (F037841), 2 a UseableStuff (F029399), 4 a ProductionBuilding and those made with its
+    /// constructor (F029411), 13 a farm (F022915), 3 a storage (F029410), 5 a research bench
+    /// (F029408), 6 a crafting bench (F029669), 8 a turret (F033883), 10 F029417's, 11 a
+    /// LightBuilding (F037863); a gate 7 (F037864), a wall 9 (F038422) and a door 1 (F029394)
+    /// are not classes here). `Plain` is the plain Building for a building with no
+    /// functionality or BF_ANY / BF_FLUFF, else UseableStuff (`kind_of`).
     pub fn kind(self) -> i32 {
         match self {
             BuildingClass::Farm => 0xd,
             c if c.is_production() => 4,
             BuildingClass::Storage => 3,
+            BuildingClass::Research => 5,
             BuildingClass::Crafting => 6,
+            BuildingClass::Function12 => 8,
             BuildingClass::Furnace => 10,
+            BuildingClass::Function15 => 11,
             _ => 0,
+        }
+    }
+
+    /// The type of BUILDING record `b` (`kind`; a wall gate 7, a wall 9; a `Plain` one told
+    /// apart by its functionality's function as Building::create picks the class, the game
+    /// binary's building_ui::class_of: none, 0 or 0x12 a Building, 0; any other a
+    /// UseableStuff, 2).
+    pub fn kind_of(data: &GameDataContainer, b: &GameData) -> i32 {
+        let flag = |k: &str| b.bools.get(k).copied().unwrap_or(false);
+        if flag("is wall gate") {
+            return 7;
+        }
+        if flag("links together") {
+            return 9;
+        }
+        let class = BuildingClass::of(data, b);
+        if class != BuildingClass::Plain {
+            return class.kind();
+        }
+        match functionality(b).and_then(|r| data.get(r)).map(|f| f.ints.get("function").copied().unwrap_or(0)) {
+            None | Some(0) | Some(0x12) => 0,
+            _ => 2,
         }
     }
 }
@@ -203,6 +281,9 @@ pub struct PlayerBuilding {
     pub switched_on: bool,
     #[serde(default = "yes")]
     pub on_battery: bool,
+    /// A battery's charge (+0x3c4; F029342, saved as its "batterycharge", F029401).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub charge: f32,
     /// Its storage ("has inventory"): one section of "storage size width" x "height".
     #[serde(skip)]
     pub storage: Option<Inventory>,
@@ -239,12 +320,17 @@ pub struct PlayerBuilding {
     pub harvested: u32,
     #[serde(default)]
     pub work: f32,
+    /// A farm's crop eaten toward its next plant (+0x514, F022908: Task_EatingCrops adds to it;
+    /// at over 1 a plant is taken off, F022903).
+    #[serde(default)]
+    pub eaten: f32,
     /// A fuel generator's fuel left (in items' worth).
     #[serde(default)]
     pub fuel: f32,
-    /// A crafting bench's queue (item records) and whether it repeats (the crafting tab).
+    /// A crafting bench's queue (the crafting tab; CraftingBuilding +0x498, F029637) and
+    /// whether it repeats.
     #[serde(default)]
-    pub craft_queue: Vec<String>,
+    pub craft_queue: Vec<CraftOrder>,
     #[serde(default)]
     pub craft_repeat: bool,
     /// How hard it works now (0 .. 1: its power efficiency while it produces, a fuel generator
@@ -287,11 +373,84 @@ impl Sim {
     }
 }
 
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
 fn yes() -> bool {
     true
 }
 
+/// The interiors of the player's buildings: Building::registerWithTown (F037785) makes one for a
+/// record with an "interior" list, as for a town's building; each confirmed building's
+/// interior volume (kenshi_world::interior::interiors over its `placement`), whose `placement`
+/// is the building's index in `Sim::buildings`. Made again whenever the buildings change.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerInteriors {
+    key: Vec<(String, [i32; 3], i32)>,
+    pub inner: Vec<kenshi_world::interior::Interior>,
+}
+
+impl PlayerInteriors {
+    /// The building of the player's whose interior `at` (feet, units) is in (as
+    /// `kenshi_world::interior::building_at` for the town's).
+    pub fn building_at(&self, at: [f32; 3]) -> Option<usize> {
+        kenshi_world::interior::building_at(&self.inner, at)
+    }
+}
+
+impl Sim {
+    /// `PlayerInteriors` kept up with the player's buildings.
+    pub(crate) fn player_interiors_sync(&mut self) {
+        let key: Vec<(String, [i32; 3], i32)> = self
+            .buildings
+            .iter()
+            .map(|b| (if b.confirmed { b.record.clone() } else { String::new() }, b.at.map(|v| v as i32), (b.yaw * 1000.0) as i32))
+            .collect();
+        if key == self.player_interiors.key {
+            return;
+        }
+        let mut inner = Vec::new();
+        for (k, b) in self.buildings.iter().enumerate() {
+            if !b.confirmed || self.data.get(&b.record).is_none_or(|r| r.refs("interior").is_empty()) {
+                continue;
+            }
+            for mut i in kenshi_world::interior::interiors(&self.data, &self.res, std::slice::from_ref(&b.placement())) {
+                i.placement = k;
+                inner.push(i);
+            }
+        }
+        self.player_interiors = PlayerInteriors { key, inner };
+    }
+}
+
 impl PlayerBuilding {
+    /// The building as a world placement (its record, position and yaw), for what reads a
+    /// town's buildings (doors, interiors).
+    pub fn placement(&self) -> kenshi_world::Placement {
+        kenshi_world::Placement {
+            building: self.record.clone(),
+            position: self.at,
+            rotation: [(self.yaw * 0.5).cos(), 0.0, (self.yaw * 0.5).sin(), 0.0],
+            world_y: Some(self.at[1]),
+            interior: None,
+            exterior: None,
+            town: None,
+            inside: false,
+            squad: None,
+            residents: None,
+            locks: Vec::new(),
+            door_saved: Vec::new(),
+            destroyed: false,
+            power_on: None,
+            gets_battery: None,
+            battery_charge: None,
+            handle: None,
+            mounted: None,
+            parent: None,
+        }
+    }
+
     /// A new building of record `b` at `at` turned `yaw`, not yet confirmed.
     pub fn new(b: &GameData, at: [f32; 3], yaw: f32) -> PlayerBuilding {
         let int = |k: &str| b.ints.get(k).copied().unwrap_or(0);
@@ -319,6 +478,7 @@ impl PlayerBuilding {
             public: true,
             switched_on: true,
             on_battery: true,
+            charge: 0.0,
             progress: 0.0,
             used: 0,
             spare: Vec::new(),
@@ -336,6 +496,7 @@ impl PlayerBuilding {
             plants: Vec::new(),
             harvested: 0,
             work: 0.0,
+            eaten: 0.0,
             fuel: 0.0,
             craft_queue: Vec::new(),
             craft_repeat: false,
@@ -412,6 +573,8 @@ impl Sim {
         }
         let at = site.at;
         let ids: Vec<usize> = ids.iter().copied().filter(|&id| self.folk.get(id).is_some_and(|p| !p.down)).collect();
+        // (F039262) refused by those carrying none of the materials a site wanting them needs
+        let ids = self.refuse_orders(&ids, crate::jobs::BUILDING, crate::sim::Target::Building(b));
         self.order_task(&ids, crate::jobs::BUILDING, crate::sim::Target::Building(b), at);
     }
 
@@ -534,6 +697,9 @@ impl Sim {
         if site_b.progress >= site_b.total() as f32 - 1e-4 {
             site_b.done = true;
             site_b.progress = site_b.total() as f32;
+            // Building::setConstructionComplete (F037856) switches it on (vtable 0x318, F029284),
+            // which puts it on its power manager (F048871)
+            site_b.switched_on = true;
             work = BuildWork::Finished;
             if std::env::var("KENSHI_BUILD_DEBUG").is_ok() {
                 eprintln!("built {}", site_b.record);

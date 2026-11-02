@@ -96,8 +96,115 @@ pub fn get_up_time(len: f32, prone: bool) -> f32 {
     if prone { GET_UP_BLEND } else { GET_UP_BLEND.max(GET_UP_DONE * len) }
 }
 
+/// @fn F039255
+/// @fn F036820
+///
+/// Coming round, the character's update (F039255) orders its getting up through F036820 (the
+/// AI's orders cleared first, F036803: the running plan too; the order urgent, priority 1,
+/// any hour) and asks for a think: an animal (vtable 0x248) Getting up (65); a person by its
+/// stance (vtable 0x368): standing (0) Getting up, prone (2, legs collapsed) Waking up (52).
+/// (stand-in) The think the order asks for is taken as picking it (the only order, ranked
+/// first, F036926; the rewrite does not think while getting up): it is the running task until
+/// Task_GetUp's update ends it (F030813 -> F039098, `getting_up` run out), and the order goes.
+pub fn order_get_up(p: &mut Person, animal: bool, prone: bool) {
+    let task = if !animal && prone { WAKING_UP } else { GETTING_UP };
+    let t = Task { task, classification: 3, target: Target::None, target2: Target::None, priority: 1.0, pos: [0.0; 3], hours: (0, 100) };
+    p.ai.orders.clear();
+    p.ai.queue.clear();
+    p.ai.orders.push(t.clone());
+    p.ai.current = Some(t.clone());
+    p.ai.running = Some((task, Target::None));
+    p.ai.queue.push(t);
+}
+
+/// Task_GetUp's end (F030813 -> F039098): the getting up task off the plan and the orders.
+fn end_get_up(p: &mut Person) {
+    p.ai.orders.retain(|o| !matches!(o.task, WAKING_UP | GETTING_UP));
+    if p.ai.queue.first().is_some_and(|s| matches!(s.task, WAKING_UP | GETTING_UP)) {
+        p.ai.pop_front_task();
+    }
+}
+
+/// F040650's step length from which even one on screen takes the off-screen step (F024366):
+/// 0.5 s (0x14167e8d8).
+pub const OFFSCREEN_STEP: f32 = 0.5;
 pub const AT_LOCATION_SQ: f32 = 144.0;
 pub const AT_LOCATION_DY: f32 = 20.0;
+/// F038630's base reach (the global at 0x141e3c5d0: 7 units).
+const REACH_BASE: f32 = 7.0;
+
+
+/// @fn F031339
+/// @fn F037744
+/// @fn F037708
+///
+/// Task_UseBed's start (F031339): where one at `me` lies in bed `bed` (+0xa4: the bed's
+/// vtable 0x470, F037744, the use point from where it stands) and turned how (+0xb0: vtable
+/// 0x480, F037708: the turn of the use node nearest that point times the quaternion (w -0.707,
+/// 0, y 0.707, 0), so its local -x; with no use nodes the bed's own turn). Returns the point
+/// (units) and the facing (the turn's +z, flat).
+pub(crate) fn bed_pose(data: &GameDataContainer, bed: &Furniture, nodes: &[[f32; 3]], reserved: &[(u32, f64)], me: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let at = kenshi_world::nodes::use_point(nodes, reserved, bed.position, me);
+    let local = data.get(&bed.record).map(|r| kenshi_world::nodes::use_nodes(data, r)).unwrap_or_default();
+    let d = if local.is_empty() {
+        kenshi_world::nodes::rotate(bed.rotation, [0.0, 0.0, 1.0])
+    } else {
+        let d2 = |n: &[f32; 3]| (n[0] - at[0]).powi(2) + (n[1] - at[1]).powi(2) + (n[2] - at[2]).powi(2);
+        let mut k = 0;
+        for i in 1..nodes.len().min(local.len()) {
+            if d2(&nodes[i]) < d2(&nodes[k]) {
+                k = i;
+            }
+        }
+        kenshi_world::nodes::rotate(bed.rotation, kenshi_world::nodes::rotate(local[k].1, [-1.0, 0.0, 0.0]))
+    };
+    let l = d[0].hypot(d[2]);
+    (at, if l < 1e-4 { [0.0, 0.0, 1.0] } else { [d[0] / l, 0.0, d[2] / l] })
+}
+
+/// @fn F038630
+///
+/// isAtLocation (F038667, condition 1) of a building that is a piece of furniture (itemType 0,
+/// not foliage (+0xc0), not a door (+0x1a0), no door of its own (vtable 0x3e0), no parent
+/// building to make for first (vtable 0x2c8: none for every furniture class)): at once when it
+/// is the building I use (Character +0x300); else its point (F038518 -> vtable 0x470, F037744:
+/// `kenshi_world::nodes::use_point`, `q`) less than its use range away across the ground (the
+/// furniture classes' vtable 0x350: their +0x420, the functionality's "use range", F029399)
+/// doubled while I stand (F038667 passes AI vtable 0x40, F044457: not moving), and less than 45
+/// units above or below it when it stands in no building (vtable 0x1d8 NULL_ITEM, F037671) or
+/// is a "ceiling placement" (vtable 0x428), else 15 (0x1416a1b84 / 0x14168a258).
+/// (assumption) As `View::at_door`, the two sharing Character / Building vtable 0x60's answer
+/// (RootObject +0xa4, which lifts the height limit) is taken as never met.
+pub fn at_furniture(me: [f32; 3], moving: bool, using_it: bool, q: [f32; 3], f: &Furniture) -> bool {
+    if using_it {
+        return true;
+    }
+    let across = (q[0] - me[0]).hypot(q[2] - me[2]);
+    let dy = (q[1] - me[1]).abs();
+    let limit = if !f.inside || f.ceiling { 45.0 } else { 15.0 };
+    let range = if moving { f.use_range } else { f.use_range * 2.0 };
+    across < range && dy < limit
+}
+
+/// @fn F038630
+///
+/// isAtLocation (F038667, condition 1) of a character target (itemType 1): its position
+/// (vtable 0x40) against mine across the ground, within 7 x 2 (it carried or a ragdoll,
+/// F044938: +0x3d4, the animation's +0x59 / +0x5a) else 7 x 3, doubled while I stand (AI vtable
+/// 0x40, F044457: not moving), plus its radius (F039126), and less than 10 units above or below
+/// it (or 35 sharing RootObject +0xa4, vtable 0x60); failing that, within 7 x 1.6 across and
+/// less than 35 above or below (or sharing +0xa4 at any height). (assumption) +0xa4 is taken
+/// as never shared, as `View::at_door` takes it. (not ported) F037ffb's move of the target's
+/// point (the reachable point of an object): a character's own position is taken.
+pub fn person_in_reach(me: [f32; 3], moving: bool, at: [f32; 3], radius: f32, limp: bool) -> bool {
+    let mut reach = REACH_BASE * if limp { 2.0 } else { 3.0 };
+    if !moving {
+        reach *= 2.0;
+    }
+    let d = (at[0] - me[0]).hypot(at[2] - me[2]);
+    let dy = (at[1] - me[1]).abs();
+    (d < reach + radius && dy < 10.0) || (d < REACH_BASE * 1.6 && dy < 35.0)
+}
 /// atNode (F038684): within 0.95 of the node's radius, 50 up or down. The node radius
 /// (func 0x14002b175) is not read yet: 20 units.
 pub const NODE_RADIUS: f32 = 20.0;
@@ -144,6 +251,17 @@ pub const MOVING_TO_GATE: u16 = 121;
 /// "Moving to door" (82, Task_MoveToDoor F030740 .. F030743): to the door, done once at it (57).
 pub const MOVING_TO_DOOR: u16 = 82;
 pub const OPENING_DOOR: u16 = 72;
+/// The door chains' goals (crate::door_chains): "Open current door" (84), "Open destination
+/// door" (85), "Open gate" (122), "Assaulting town" (270); and the tasks done in the building I
+/// am in: "Moving to current door" (83, Task_MoveToDoor_CurrentLocation), "Opening door here"
+/// (74, Task_OpenDoor), "Unlocking door here" (80, Task_UnlockDoor).
+pub const OPEN_CURRENT_DOOR: u16 = 84;
+pub const OPEN_DESTINATION_DOOR: u16 = 85;
+pub const OPEN_GATE: u16 = 122;
+pub const ASSAULTING_TOWN: u16 = 270;
+pub const MOVING_TO_CURRENT_DOOR: u16 = 83;
+pub const OPENING_DOOR_HERE: u16 = 74;
+pub const UNLOCKING_DOOR_HERE: u16 = 80;
 /// AI_TASK "Opening up" (86: "Shop open up doors", a goal) and its "Unlocking door" (78 and
 /// 140, Task_UnlockDoor).
 pub const OPENING_UP: u16 = 86;
@@ -194,6 +312,16 @@ pub const GOING_TO_BED: u16 = 153;
 pub const GOING_TO_BED_SECURE: u16 = 239;
 pub const LOCKING_UP: u16 = 155;
 pub const ENTERING_BUILDING: u16 = 156;
+/// Waking up and Getting up (Task_GetUp, factory case 0x12 for both).
+pub const WAKING_UP: u16 = 52;
+pub const GETTING_UP: u16 = 65;
+/// Limb Jealousy (the factory's generic task, case 107; repertoire 0x20 only).
+pub const LIMB_JEALOUSY: u16 = 279;
+/// Leaving building (Task_LeaveBuilding, factory case 0x4b).
+pub const LEAVING_BUILDING: u16 = 200;
+/// "Ransacking town" (216, the town assault packages' "run around town looking for people"):
+/// a random building with an interior of the town (F047551), done once inside it (107).
+pub const RANSACKING_TOWN: u16 = 216;
 /// "Going home" (19): the home building as its target (F050303), done once inside it (18).
 pub const GOING_HOME: u16 = 19;
 pub const LOCKING_DOOR: u16 = 162;
@@ -303,6 +431,9 @@ pub enum Target {
     Store(usize),
     /// A building of the player's (by index; crate::jobs).
     Building(usize),
+    /// A building of the world (by zone placement index), doors or none (a ruin has none,
+    /// F037851).
+    Placed(usize),
     /// An item lying loose (`Sim::ground`, by its id: the item search F038632's, crate::jobs).
     Item(u64),
 }
@@ -335,15 +466,71 @@ pub struct DoorState {
     pub gone: bool,
 }
 
+/// How open a door is when the navmesh takes it as open (F029335, 0x141696c8c).
+pub const DOOR_NAV_OPEN: f32 = 0.6;
 pub const DOOR_CLOSED: i32 = 0;
 pub const DOOR_OPEN: i32 = 1;
 pub const DOOR_OPENING: i32 = 2;
 pub const DOOR_CLOSING: i32 = 3;
 
-/// How near a closed door someone walking has to come to open it (units).
-/// (assumption) Kenshi opens a door for a path that crosses it (Task_MoveToDoor, Task_OpenDoor,
-/// F030902 / F030903); here whoever walks within this of a closed door opens it.
+/// How near a door someone stands to count as the one who opened it (crate::intruders, twice
+/// this). (assumption) The door's opener is not recorded here.
 pub const DOOR_OPEN_REACH: f32 = 40.0;
+
+/// A door's reach (DoorStuff vtable 0x350, F029512: 0x1416ad4b0).
+pub const DOOR_AT_REACH: f32 = 25.0;
+/// A gate's door's reach (F029512 for a door whose building, +0x368, is of type 7, a
+/// GatewayBuilding: 0x1416a1b84).
+pub const GATE_AT_REACH: f32 = 45.0;
+
+/// @fn F029512
+///
+/// Door `d`'s reach: 45 units for a wall gate's, else 25.
+pub fn door_reach(d: &DoorState) -> f32 {
+    if d.door.gateway { GATE_AT_REACH } else { DOOR_AT_REACH }
+}
+
+/// @fn F030745
+///
+/// The point Task_MoveToDoor_Inside makes for (and AT_LOCATION_BUILDING_DOOR_INSIDE measures
+/// from, F038526): past door `d`'s inside point (+0x3c8) away from its outside (+0x3bc) by 0.7
+/// of the way between them (0x141696c70); (stand-in) the door's harness inside point while the
+/// gate codes have not placed them yet.
+pub fn door_inside_target(points: &[Option<([f32; 3], [f32; 3])>], doors: &[DoorState], d: usize) -> [f32; 3] {
+    match points.get(d).copied().flatten() {
+        Some((i, o)) => std::array::from_fn(|k| i[k] + (i[k] - o[k]) * 0.7),
+        None => doors[d].inside,
+    }
+}
+
+/// The point someone makes for to reach door `d` (F038629, `DoorChains::door_approach`): its
+/// inside or outside point, (stand-in) the door's position while the gate codes have not
+/// placed them yet.
+pub fn door_target(chains: &crate::door_chains::DoorChains, points: &[Option<([f32; 3], [f32; 3])>], doors: &[DoorState], me: usize, d: usize) -> [f32; 3] {
+    match points.get(d).copied().flatten() {
+        Some(p) => chains.door_approach(me, d, p),
+        None => doors[d].door.position,
+    }
+}
+
+/// @fn F030751
+///
+/// The point Task_MoveToDoor_Gate_ChooseSide (Moving to gate, 121) makes for: of a door shut
+/// (not broken, vtable 0x308, nor open, +0x380 1), past its inside point (+0x3c8) by 0.7 of the
+/// way from its outside (0x141696c70) when my code (Character vtable 0x118, `my_code`) is the
+/// door's own (+0x378), else past its outside point (+0x3bc) by 1.1 of the way from its inside
+/// (0x14169bb44); of a door open or broken, past its inside by 0.7. `points` are the door's
+/// (inside, outside).
+pub fn gate_side_target(facts: &crate::door_chains::DoorFacts, doors: &[DoorState], my_code: i32, d: usize, points: ([f32; 3], [f32; 3])) -> [f32; 3] {
+    let (i, o) = points;
+    let s = &doors[d];
+    let own = facts.door_codes.get(d).map_or(-1, |c| c.1);
+    if !s.broken && s.phase != DOOR_OPEN && my_code != own {
+        std::array::from_fn(|k| o[k] + (o[k] - i[k]) * 1.1)
+    } else {
+        std::array::from_fn(|k| i[k] + (i[k] - o[k]) * 0.7)
+    }
+}
 
 impl DoorState {
     /// A door as its zone left it (F029398: its saved "state", "doa", "broken", "wants lock"),
@@ -382,9 +569,10 @@ impl DoorState {
         s
     }
 
-    /// F029271: a closed door starts opening ("Door_Open").
+    /// F029271: a closed door starts opening ("Door_Open"); its lock is not asked (the
+    /// callers ask it first, as Task_OpenDoor's update does, F030903; its start does not).
     pub fn start_open(&mut self) -> bool {
-        if self.phase == DOOR_CLOSED && !(self.locked && self.level >= 1) {
+        if self.phase == DOOR_CLOSED {
             self.phase = DOOR_OPENING;
             return true;
         }
@@ -431,7 +619,7 @@ impl DoorState {
 
     /// Whether people can pass (F029335: the navmesh takes a door 0.6 open as open).
     pub fn passable(&self) -> bool {
-        self.gone || self.broken || self.open >= 0.6
+        self.gone || self.broken || self.open >= DOOR_NAV_OPEN
     }
 }
 
@@ -572,6 +760,9 @@ pub struct Person {
     pub caravan: Option<kenshi_ai::caravan::Caravan>,
     /// Whom it is giving first aid (Task_FirstAid).
     pub first_aid: Option<usize>,
+    /// Task_FirstAid's robot mode (+0x78) for that patient: repairing with a robot repair kit at
+    /// the robotics skill (F031333).
+    pub first_aid_robot: Option<usize>,
     /// Whom it is looting (Task_Loot_AI) and for how long it has been at it.
     pub loot: Option<(usize, f32)>,
     /// The player's "Follow" (order 0x1f) or "Bodyguard" (0x2d, true) order: whom it keeps up
@@ -608,9 +799,8 @@ pub struct Person {
     pub freeing: Option<(usize, crate::law::Lock)>,
     pub arrest: Option<crate::law::Arrest>,
     pub surrendered: bool,
-    /// Come round but staying down while enemies fight near ("Playing dead...": F047087's
-    /// "This person has regained consciousness but is staying down, waiting for all the
-    /// enemies to leave the area."); told to stand up ("Stand Up", order 0x1c).
+    /// The body state 1 (Character +0xe0, F039255): come round while sneaking and staying down
+    /// ("Playing dead...", F047087); told to stand up ("Stand Up", order 0x1c, F039262).
     pub playing_dead: bool,
     pub stand_up: bool,
     /// Where it is in the water (F039118, `water_state`: 0 dry, 1 shallow, 2 wading, 3 swimming)
@@ -692,7 +882,13 @@ pub struct Person {
     pub inside: Option<usize>,
     /// The bed the person lies in, and when they last got up (game hours).
     pub bed: Option<usize>,
+    /// Where and turned which way it lies in that bed (Task_UseBed +0xa4 / +0xb0: units, facing).
+    pub bed_pose: Option<([f32; 3], [f32; 3])>,
     pub woke_at: f64,
+    /// The state object's +0xb4 as Task_SleepOnFloor sets it (F031231): 1 sleeping on the
+    /// ground (task 175), 2 hiding (task 261, its +0xa3 set); 0 once the task ends (F031230 /
+    /// F031226). crate::law `floor_sleep_tick`.
+    pub floor_sleep: i32,
     /// The bed this person's plan is heading for (the package runtime's reservation, F052a3b).
     pub reserved_bed: Option<usize>,
     /// The squad's faction (string id).
@@ -708,18 +904,36 @@ pub struct Person {
     /// A shut gate (door) that stopped this person's last path, and their bashing at it
     /// (Task_BashDoor, F031240): seconds to the next blow.
     pub gate_in_way: Option<usize>,
+    /// The destination the last order set (F044462): its building (Character +0x420) and,
+    /// ordered to a place with no building, the gate code there (+0x440, F030336); 0 until
+    /// an order sets it (the character's setup F040021 clears it).
+    pub dest_building: Option<crate::door_chains::Bld>,
+    pub dest_code: i32,
     /// The AI's ignore map (AI +0x218, F044546 / F038789 / F036917): people it leaves alone,
     /// each with seconds left.
     pub ignored: Vec<(usize, f32)>,
     /// The sensor's memory (its knowledge entries, F046540): each one sensed, where it was
     /// last placed and when it was last sensed (sim seconds); not saved.
     pub sensed: Vec<(usize, [f32; 3], f32)>,
+    /// The sensor's aggressors list (CharSensor +0x50 = AI +0x78): emptied at each sensor
+    /// update (CharSensor::update F046548 sets its count +0x58 to 0) and filled only by the
+    /// crime's witness (F039340, crate::law `witness`) and the victim's notice (F039209,
+    /// `aggressor_notice`); read by the aggression flag (F033851), iAmBeingMeleeAttacked
+    /// general (F033835) and Self preservation (F038603). Not saved.
+    pub aggressors: Vec<usize>,
     /// The sensor's proximity list (CharSensor +0x68, F046548): those its mover pushes against
     /// (crate::crowd); not saved.
     pub near: Vec<usize>,
     /// CharSensor +0x94: the enemies its last sensor tick perceived standing (F046546); not
     /// saved.
     pub sensor_enemies: u32,
+    /// The knowledge entries' notice clocks (+0x3c, seconds; -1 as made, F046564): 5 s set by
+    /// F046543 with its flag (crate::law `sensor_notice`), run down by each perceive of the
+    /// one (F046546) by the time since the sensor's last update; above 0 the hearing chance
+    /// is doubled (F046538). Kept only with its entry in `sensed`; not saved.
+    pub notice: Vec<(usize, f32)>,
+    /// When its sensor last updated (sim seconds; the perceive's time step, F046546).
+    pub sensor_at: f32,
     /// The gate code it was last found in (Character +0xa0, F044467; crate::gate_codes); not
     /// saved: -1 until the codes are first worked out.
     pub area: i32,
@@ -742,13 +956,32 @@ pub struct Person {
     /// Character +0x2b0 as the last tick set it (F033851: an aggressor of mine close); a new
     /// one makes the AI think at once.
     pub aggressed: bool,
+    /// The weapon slot drawn by Task_EquipBestWeapon (F039274: +0x6d8): its section's name, ""
+    /// the bare hands (+0x6d0); none: the fighter's own choice (`equip`). Cleared on sheathing.
+    pub drawn: Option<String>,
+    /// The death clock (Character +0xd0, crate::corpses): the game hour the body's rotting is
+    /// counted from (0: not yet seen dead).
+    pub decay: f32,
+    /// Flies on the body (crate::corpses: the EFFECT and AMBIENT_SOUND F039237 adds).
+    pub flies: bool,
+    /// What an animal holds in its mouth (crate::mouth: its appearance's "mouth" section,
+    /// Character +0x448 +0xe8, F039123) and the game hour it was put there (+0x6e0, F039257).
+    pub mouth: Option<kenshi_char::inventory::Item>,
+    pub mouth_at: f64,
+    /// Character +0x1a9 as F039194 sets it each update (`Sim::screen_tick`): on screen, or
+    /// held active (the player's, a campaign squad's leader in a loaded zone).
+    pub on_screen: bool,
 }
 
 /// What the AI sees while it plans for one person.
 pub struct View<'a> {
     me: usize,
+    /// The AI's state flags (AI +0x200, crate::state_flags).
+    state_flags: u32,
     home: Option<usize>,
     pos: [f32; 3],
+    /// Moving (CharMovement +0x24, AI slot 8 F044457): isAtLocation's reach for a loose item.
+    moving: bool,
     nodes: &'a [Node],
     /// Each node's approach point: its position moved onto the navmesh (units), as the location
     /// check measures to an object's reachable point (F038630, func 0x140037ffb).
@@ -760,9 +993,17 @@ pub struct View<'a> {
     destination: Option<usize>,
     /// Everyone's position (units).
     positions: &'a [[f32; 3]],
-    /// The zone's furniture, its approach points (units) and who operates each.
+    /// Everyone's radius (F039126, units) and whether carried or a ragdoll (F044938), for
+    /// isAtLocation of a character (`person_in_reach`).
+    reach: &'a [(f32, bool)],
+    /// The zone's furniture and who operates each.
     furniture: &'a [Furniture],
-    furniture_approach: &'a [[f32; 3]],
+    /// Each furniture's use nodes and those reserved (`Sim::use_nodes`, F037744).
+    use_nodes: &'a [Vec<[f32; 3]>],
+    reserved: &'a [Vec<(u32, f64)>],
+    /// The furniture I use (lie in, operate): (assumption) Character +0x300, the hand
+    /// F038630 first compares with the building.
+    using: Option<usize>,
     operators: &'a [Option<usize>],
     /// The town's bars (placement indices) and the placements' positions.
     bars: &'a [usize],
@@ -776,10 +1017,18 @@ pub struct View<'a> {
     woke_at: f64,
     start_hour: f64,
     doors: &'a [DoorState],
+    /// The door chains' facts and the gate codes (crate::door_chains).
+    doorways: crate::door_chains::DoorChains<'a>,
     /// Each gate's guard spot and the way it faces out (`gate_spot`), by door.
     gate_spots: &'a HashMap<usize, ([f32; 3], [f32; 3])>,
+    /// Each door's inside and outside points (`Sim::door_points`).
+    door_points: &'a [Option<([f32; 3], [f32; 3])>],
     /// Beds already chosen by others (F052a3b's reservations).
     bed_taken: &'a [Option<usize>],
+    /// Each furniture's planners: those whose plan (orders, the task on, the queue) aims at it
+    /// as the tick began (the plan registry F028562 counts, as crate::camp_ai's
+    /// `claimed_by_others` reads it).
+    aimers: &'a [Vec<usize>],
     /// The characters this one knows of (its sensor's entries) and how many are enemies about
     /// (AI +0xbc).
     known: &'a [Known<usize>],
@@ -809,6 +1058,12 @@ pub struct View<'a> {
     talk: kenshi_ai::planner::TalkEvents,
     /// The raid goals' (crate::raid_ai).
     raid: &'a crate::raid_ai::RaidView,
+    /// The slaver camps' (crate::camp_ai).
+    camp: &'a crate::camp_ai::CampView,
+    /// The weapon checks and Finding weapon's targets (crate::weapons).
+    weapons: &'a crate::weapons::WeaponsView,
+    /// The town workers' and foragers' (crate::town_work).
+    town_work: &'a crate::town_work::TownWorkView,
     /// Its shopping list done (condition 85, F050255) and the item functions still wanted.
     shop_done: bool,
     shop_wants: Vec<i32>,
@@ -822,10 +1077,18 @@ pub struct View<'a> {
     /// A leg hurt (F050238; (assumption) its health under its most) and a first aid kit carried
     /// (condition 23).
     legs_hurt: bool,
+    /// Getting up (Character +0x278, Task_GetUp) and the stance (vtable 0x368: 0 standing, 2
+    /// prone, 3 down).
+    getting_up: bool,
+    stance: i32,
+    /// The maturity (Character vtable 0x398: 1 for people, an animal's growth).
+    maturity: f32,
     has_medkit: bool,
     public: &'a [crate::shopping::PublicBuilding],
     /// Who is knocked out.
     downs: &'a [bool],
+    /// Each one an animal with something in its mouth (crate::mouth, F039123).
+    mouths: &'a [bool],
     /// The ally Protect allies (15) and Protect close allies (143) would help, with the
     /// finder's score (F050285 / F050287), and whether a friendly known needs help (F050269).
     protect: [Option<(usize, f32)>; 2],
@@ -843,6 +1106,8 @@ pub struct View<'a> {
     /// (F047558: the one it is in, else the nearest within 3953 units).
     corpses: &'a [bool],
     caged: &'a [Option<(usize, usize)>],
+    /// In a cage (Character +0x2f8 2: held, not let out), by id.
+    in_cage: &'a [bool],
     disposals: &'a [(usize, Option<usize>)],
     town_factions: &'a [Option<String>],
     search_town: Option<usize>,
@@ -886,6 +1151,15 @@ pub struct View<'a> {
     factions: &'a [Option<String>],
     my_faction: Option<String>,
     mine: Option<&'a FactionRelations>,
+    /// The buildings with an interior (Building +0x1f0), by placement, and the building my
+    /// Ransacking town plan goes into (its Entering building step's).
+    interior_buildings: &'a [usize],
+    ransack_kept: Option<Target>,
+    /// The player's outpost I stand in (its radius), the player's buildings with an interior
+    /// (F037785) with the outpost each is of, and the building of the player's I am in.
+    my_outpost: Option<usize>,
+    player_houses: &'a [(usize, Option<usize>)],
+    inside_player: Option<usize>,
 }
 
 impl View<'_> {
@@ -893,8 +1167,11 @@ impl View<'_> {
         match t {
             Target::Node(n) => Some(self.approach[*n]),
             Target::Person(i) => Some(self.positions[*i]),
-            Target::Furniture(f) => Some(self.furniture_approach[*f]),
+            // F038518: the building's vtable 0x470 from where I stand (F037744)
+            Target::Furniture(f) => Some(kenshi_world::nodes::use_point(&self.use_nodes[*f], &self.reserved[*f], self.furniture[*f].position, self.pos)),
             Target::Door(d) => Some(self.doors[*d].inside),
+            // a building's position (vtable 0x40)
+            Target::Placed(b) => Some(self.placed_at[*b]),
             Target::Store(o) => self.stores.iter().find(|s| s.0 == *o).map(|s| s.1),
             Target::Building(b) => self.jobs.approach(*b, self.pos),
             Target::Item(i) => self.jobs.ground_at(*i),
@@ -914,13 +1191,36 @@ impl Agent for View<'_> {
             (p[0] - me[0]).powi(2) + (p[2] - me[2]).powi(2) < r2 && (p[1] - me[1]).abs() < dy
         };
         Some(match c {
+            // (crate::weapons) hasWeapon, isSubjectInInventory and the weapon in hand
+            c if crate::weapons::WeaponsView::claims(c) => return self.weapons.check(self.me, c, t),
+            // (crate::camp_ai) the slaver camps' conditions
+            c if self.camp.claims(c, t) => return self.camp.check(self.me, c, t),
             // (crate::raid_ai) the raid goals' conditions
             c if self.raid.claims(c, t) => return self.raid.check(self.me, c, t),
             // (crate::jobs) the player's jobs' conditions on buildings
             c if self.jobs.claims(self.me, c, t) => return self.jobs.check(self.me, self.pos, c, t),
+            // a loose item's: F038630's reach (no height)
+            1 if matches!(t, Target::Item(_)) => self.target_pos(t, pos).is_some_and(|p| crate::loot::item_in_reach(me, self.moving, p)),
+            // a character's: F038630's reach of a character
+            1 if matches!(t, Target::Person(_)) => match t {
+                Target::Person(x) => person_in_reach(me, self.moving, self.positions[*x], self.reach[*x].0, self.reach[*x].1),
+                _ => false,
+            },
+            // a furniture's: F038630's building test (`at_furniture`)
+            1 | 46 if matches!(t, Target::Furniture(_)) => match *t {
+                Target::Furniture(f) => {
+                    let q = kenshi_world::nodes::use_point(&self.use_nodes[f], &self.reserved[f], self.furniture[f].position, me);
+                    at_furniture(me, self.moving, self.using == Some(f), q, &self.furniture[f])
+                }
+                _ => false,
+            },
             1 | 46 => self
                 .target_pos(t, pos)
                 .is_some_and(|p| near(p, AT_LOCATION_SQ, AT_LOCATION_DY)),
+            // isNearTo (0x1405a3270: F038683 with 200)
+            28 => self
+                .target_pos(t, pos)
+                .is_some_and(|p| (p[0] - me[0]).hypot(p[2] - me[2]) < 200.0),
             // isWithin10Meters (F038683 with 100)
             40 => self
                 .target_pos(t, pos)
@@ -937,7 +1237,27 @@ impl Agent for View<'_> {
             5 | 24 | 25 | 26 | 162 => false,
             // IS_CARRYING_SOMETHING (F038574: Character +0x348)
             47 => self.carrying,
-            27 | 59 | 60 | 90 => true,
+            27 => true,
+            // the door chains (crate::door_chains): "I can't get there." (F038671), "I can't get
+            // out of here." (F038670), DESTINATION_NOT_BLOCKED_BY_FORTIFICATIONS (F038673)
+            59 => self.doorways.can_get_there(self.me, t, self.doors),
+            60 => self.doorways.can_get_out(self.me, t, self.doors),
+            90 => self.doorways.not_blocked(self.me, t),
+            // DOOR_IS_OPEN_HERE (F038693), "It's locked." here (F038694)
+            53 => self.doorways.open_here(self.me, self.doors),
+            55 => self.doorways.locked_here(self.me, self.doors),
+            // DOOR_IS_BROKEN (F038691): the target's door broken (vtable 0x308)
+            56 => self.doorways.door_of(t).is_some_and(|d| self.doors[d].broken),
+            // AT_CURRENT_LOCATION_BUILDING_DOOR (F038669: F038630's test of the door of the
+            // building I am in), as AT_LOCATION_BUILDING_DOOR below
+            58 => self.doorways.door_here(self.me).is_some_and(|d| self.at_door(d, me)),
+            // isBuildingDestroyed (F038576: Building vtable 0x330, +0x1a1): a door gone, a
+            // building of the player's down
+            163 => match *t {
+                Target::Door(d) => self.doors[d].gone,
+                Target::Building(b) => self.doorways.facts.player_down.get(b).copied().unwrap_or(false),
+                _ => false,
+            },
             // ALARMS_IN_THE_VICINITY (F038582, crate::law)
             130 => self.alarm_near,
             // atATown (F036791): in a town (Character +0x88); a nest is a town of its own
@@ -947,6 +1267,15 @@ impl Agent for View<'_> {
             85 => self.shop_done,
             // IS_WORKING / IS_WORKING_PRETEND: the check (0x1405974d0) answers false
             123 | 136 => false,
+            // farm has food (F047534, crate::town_work): a farm (the player's, or a town's:
+            // crate::town_production) with its crop on and not dying; am hungry (0x1408ca340):
+            // always
+            143 => match *t {
+                Target::Building(b) => self.jobs.sites.get(b).and_then(|s| s.farm).is_some_and(|(stage, death, ..)| crate::town_work::farm_has_food(stage, death)),
+                Target::Furniture(f) => self.town_work.town_farms.iter().any(|e| e.0 == f && e.2),
+                _ => false,
+            },
+            144 => true,
             // machineHasFreeOperatorSlot (F038577): a building target whose functionality
             // takes this operator
             73 => match t {
@@ -960,9 +1289,12 @@ impl Agent for View<'_> {
             // allDoorsLocked (F038525): the home has no unlocked door (the package runtime's
             // +0xe8 flag, read while inside the home, is taken to say the same)
             87 => self.home_unlocked_door().is_none(),
-            // I_AM_INSIDE_TARGET_BUILDING (F038614): a door's building, else the home
+            // I_AM_INSIDE_TARGET_BUILDING (F038614): the target building, a door's building,
+            // else the home
             107 => match t {
                 Target::Door(d) => self.inside == Some(self.doors[*d].door.placement),
+                Target::Placed(b) => self.inside == Some(*b),
+                Target::Building(b) => self.inside_player == Some(*b),
                 _ => self.inside.is_some() && self.inside == self.home,
             },
             // It's locked (F038646): a lock of level 1 or more, locked (and not broken)
@@ -970,32 +1302,29 @@ impl Agent for View<'_> {
                 Target::Door(d) => self.doors[*d].locked && self.doors[*d].level >= 1,
                 _ => false,
             },
-            // AT_LOCATION_BUILDING_DOOR_INSIDE (F038526): near the door's inside point
+            // AT_LOCATION_BUILDING_DOOR_INSIDE (F038526): within the door's reach (F029512,
+            // `DOOR_AT_REACH`) on the ground of the point past its inside (`door_inside_target`)
             111 => match t {
                 Target::Door(d) => {
-                    let q = self.doors[*d].inside;
-                    (q[0] - me[0]).hypot(q[2] - me[2]) < DOOR_REACH
+                    let q = door_inside_target(self.door_points, self.doors, *d);
+                    (q[0] - me[0]).hypot(q[2] - me[2]) < door_reach(&self.doors[*d])
                 }
                 _ => true,
             },
-            // DOOR_IS_OPEN (F038692): a door target standing open (or opening)
-            52 => match t {
-                Target::Door(d) => matches!(self.doors[*d].phase, DOOR_OPEN | DOOR_OPENING),
-                _ => false,
-            },
-            // It's locked. (54, as 112)
-            54 => match t {
-                Target::Door(d) => self.doors[*d].locked && self.doors[*d].level >= 1,
-                _ => false,
-            },
+            // DOOR_IS_OPEN (F038692): a building target's door (vtable 0x3e0; a door itself)
+            // open, or opening and over 0.8 open
+            52 => self.doorways.door_of(t).is_some_and(|d| crate::door_chains::DoorChains::door_open(d, self.doors)),
+            // It's locked. (54, F038645): a building target's lock (vtable 0x400: its door's
+            // +0x370) on (+0x20), not broken (F029312) and of some level
+            54 => self.doorways.door_of(t).is_some_and(|d| self.doors[d].locked && self.doors[d].level >= 1 && !self.doors[d].broken),
             // AT_LOCATION_BUILDING_DOOR (F038668) and AT_LOCATION_FORTIFICATION_GATE (91, the
-            // same test): at the target building's door, (assumption) within DOOR_OPEN_REACH of
-            // it or GATE_SPOT_REACH of a gate's guard spot
+            // same test): at the target building's door (F038630, `at_door`), or (stand-in)
+            // while the door's points are not known, within GATE_SPOT_REACH of a gate's guard spot
             57 | 91 => match t {
                 Target::Door(d) => {
-                    let q = self.doors[*d].door.position;
-                    (q[0] - me[0]).hypot(q[2] - me[2]) < DOOR_OPEN_REACH
-                        || self.gate_spots.get(d).is_some_and(|(s, _)| (s[0] - me[0]).hypot(s[2] - me[2]) < GATE_SPOT_REACH)
+                    self.at_door(*d, me)
+                        || (self.door_points.get(*d).copied().flatten().is_none()
+                            && self.gate_spots.get(d).is_some_and(|(s, _)| (s[0] - me[0]).hypot(s[2] - me[2]) < GATE_SPOT_REACH))
                 }
                 _ => false,
             },
@@ -1029,7 +1358,8 @@ impl Agent for View<'_> {
             6 => self.enemies == 0,
             // isAlliesFighting (F050269): a friendly known in need of help (F050268)
             12 => self.allies_fighting,
-            // gotAFoodItem (F038549: food among what it carries, its backpack's too);
+            // gotAFoodItem (F038549: food among what it carries, its backpack's too, or an
+            // animal's mouth holding anything, crate::mouth);
             // HAVE_SOME_LOOT_FROM (F038535): (assumption) the same, food taken
             149 => self.has_food,
             68 => self.has_food,
@@ -1101,11 +1431,17 @@ impl Agent for View<'_> {
                 OPENING_DOOR,
                 UNLOCKING_DOOR,
                 UNLOCKING_DOOR_2,
+                MOVING_TO_CURRENT_DOOR,
+                OPENING_DOOR_HERE,
+                UNLOCKING_DOOR_HERE,
                 GRABBING_FOOD,
                 LOOTING,
                 SLEEPING,
                 GETTING_OUT_OF_BED,
                 ENTERING_BUILDING,
+                LEAVING_BUILDING,
+                WAKING_UP,
+                GETTING_UP,
                 LOCKING_DOOR,
                 TO_DOOR_INSIDE,
                 crate::law::INVESTIGATING,
@@ -1114,10 +1450,23 @@ impl Agent for View<'_> {
             .contains(&d.task)
             && !crate::law::LAW_RUNNABLE.contains(&d.task)
             && !crate::raid_ai::RAID_RUNNABLE.contains(&d.task)
+            && !crate::camp_ai::CAMP_RUNNABLE.contains(&d.task)
+            && !crate::weapons::WEAPON_RUNNABLE.contains(&d.task)
+            && !crate::town_work::TOWN_WORK_RUNNABLE.contains(&d.task)
+            && !crate::mouth::MOUTH_RUNNABLE.contains(&d.task)
             && !crate::intruders::DOOR_RUNNABLE.contains(&d.task)
             && !crate::jobs::JOB_RUNNABLE.contains(&d.task)
             && !crate::talk::TALK_RUNNABLE.contains(&d.task)
         {
+            return 0.0;
+        }
+        // (crate::camp_ai) Locking door (77) is carried out on a cage only
+        if d.task == crate::camp_ai::LOCKING_DOOR && !matches!(t, Target::Furniture(_)) {
+            return 0.0;
+        }
+        // (crate::confiscation) Collecting item (3) is carried out on a character (Task_Loot_AI)
+        // or a loose item (Task_Pickup, F031289: crate::weapons' `pick_up`); on nothing else
+        if d.task == crate::confiscation::COLLECTING_ITEM && !matches!(t, Target::Person(_) | Target::Item(_)) {
             return 0.0;
         }
         match d.score {
@@ -1127,6 +1476,9 @@ impl Agent for View<'_> {
             Score::Method(15) => kenshi_ai::follow::score(None),
             // (crate::talk) the talk tasks' scores
             Score::Method(m) if crate::talk::TALK_SCORES.contains(&m) => self.talk_view.score(self.me, m),
+            // F038541: "Assaulting town" in a town of the player's my faction is not allied to
+            // (FactionRelations::isAlly, F041495)
+            Score::Method(68) => self.doorways.assault_score(self.town, self.mine.is_some_and(|r| r.is_ally(Some(PLAYER_FACTION)))),
             // F038650, a townsperson's: half-hearted for 20 game minutes after getting up
             // (the trouble score F038651 and the own-bed-in-home test are not ported)
             // F038650 for the player's people (crate::jobs): none carrying someone or with
@@ -1200,6 +1552,14 @@ impl Agent for View<'_> {
                 }
                 _ => 1.0,
             },
+            // F044475 (Collecting item): none while my character is out of it (Character vtable
+            // 0x30, F039191: down, dead or carried; the dead and the carried think no plans
+            // here), else 1
+            Score::Method(72) => {
+                if self.downs[self.me] { 0.0 } else { 1.0 }
+            }
+            // F038548, Picking up food (crate::town_work)
+            Score::Method(25) => self.town_work.pick_score(self.me),
             // F038547, Getting food: the AI's own score, 1, for any but the player's
             Score::Method(26) => {
                 if self.free_will { 1.0 } else { 0.0 }
@@ -1293,8 +1653,43 @@ impl Agent for View<'_> {
             // F030643: entering a building wanted unless already in it
             Score::Function(0x140317c00) => match t {
                 Target::Door(d) if self.inside == Some(self.doors[*d].door.placement) => 0.0,
+                Target::Placed(b) if self.inside == Some(*b) => 0.0,
                 _ => 1.0,
             },
+            // Playing 'Limbs' (278, AI slot 69, F038595): crate::mouth
+            Score::Method(69) => crate::mouth::playing_limbs_score(self.animal, self.my_faction.as_deref() == Some(PLAYER_FACTION), self.maturity, self.mouths[self.me]),
+            // Limb Jealousy (279, AI slot 70, F038596): of an animal (vtable 0x248), not the
+            // player's (its faction's +0x250) 1.2; the player's while its maturity (vtable
+            // 0x398) is 0.95 or under: 0.3 above 0.2, else 0.6; else 0
+            Score::Method(70) => {
+                if !self.animal {
+                    0.0
+                } else if self.my_faction.as_deref() != Some(PLAYER_FACTION) {
+                    1.2
+                } else if (self.maturity as f64) <= 0.95 {
+                    if (self.maturity as f64) > 0.2 { 0.3 } else { 0.6 }
+                } else {
+                    0.0
+                }
+            }
+            // F038573 Waking up: 1 while getting up (+0x278), else 0 when the stance (vtable
+            // 0x368) is above 2; F038572 Getting up: the same but 0 for any stance but standing
+            Score::Function(0x140598cc0) => {
+                if self.getting_up || self.stance <= 2 { 1.0 } else { 0.0 }
+            }
+            Score::Function(0x140598c80) => {
+                if self.getting_up || self.stance == 0 { 1.0 } else { 0.0 }
+            }
+            // F030644: leaving a building wanted while I am in it (I_AM_INSIDE_TARGET_BUILDING,
+            // F038614: the target building, a door's, else the home)
+            Score::Function(0x140317c40) => {
+                let inside = match t {
+                    Target::Door(d) => self.inside == Some(self.doors[*d].door.placement),
+                    Target::Placed(b) => self.inside == Some(*b),
+                    _ => self.inside.is_some() && self.inside == self.home,
+                };
+                if inside { 1.0 } else { 0.0 }
+            }
             // (crate::law) Arresting, Bounty hunting, lifting, watching slaves, put in cage
             Score::Method(32 | 33 | 59 | 61) | Score::Function(0x1405a1140 | 0x1405a13a0 | 0x14099e0a0) => self.law.score(self.me, d, t),
             // Medic (0x140998410): 0.05 with enemies about (AI +0xbc), 0.1 carrying someone
@@ -1311,6 +1706,8 @@ impl Agent for View<'_> {
             }
             // (crate::raid_ai) Retreating
             _ if crate::raid_ai::RaidView::scores(d) => self.raid.score(self.me, d, t),
+            // (crate::camp_ai) the slaver camps' goals
+            _ if crate::camp_ai::CampView::scores(d) => self.camp.score(self.me, d),
             // (crate::jobs) the player's jobs' steps
             _ if crate::jobs::JobsView::scores(d) => self.jobs.score(self.me, self.pos, d, t),
             _ => 0.0,
@@ -1324,6 +1721,21 @@ impl Agent for View<'_> {
             _ => None,
         };
         match d.task {
+            // Limb Jealousy (F050276): of the AI's known characters (+0x30), the first animal
+            // (vtable 0x248) holding an item in its mouth (F039123: its +0x448 +0xe8 inventory
+            // section of a weapon, armour, item, container, nest item, map item, crossbow or limb
+            // kind, crate::mouth); found, 1
+            LIMB_JEALOUSY => self.known.iter().find(|k| self.mouths[k.id]).map(|k| Target::Person(k.id)),
+            // Finding weapon (F050278): crate::weapons' finder
+            crate::weapons::FINDING_WEAPON => self.weapons.find(self.me),
+            // the door chains' finders (crate::door_chains): the building I am in (F038530),
+            // the target's (F038675), the gate on the way (F038674), the town's gate or wall
+            // (F038698); each a building, taken as its door. F038530 and F038675 always score
+            // 1: with no building, no target.
+            OPEN_CURRENT_DOOR => Some(self.doorways.door_here(self.me).map_or(Target::None, Target::Door)),
+            OPEN_DESTINATION_DOOR => Some(self.doorways.destination_door(self.me, t).map_or(Target::None, Target::Door)),
+            OPEN_GATE => self.doorways.gate_on_the_way(self.me, t, self.town, self.pos, self.doors).map(Target::Door),
+            ASSAULTING_TOWN => self.doorways.assault_target(self.me, t, self.town, self.pos, self.doors),
             // Wandering town: a random general node of the town (F050264 -> F031809)
             WANDERING_TOWN => keep(self, NODE_GENERAL).or_else(|| self.pick(NODE_GENERAL, false)),
             // Shopkeeper: a shopkeeper node, the home building's first (F050298 -> F050297)
@@ -1362,6 +1774,45 @@ impl Agent for View<'_> {
                 }
                 let b = open[((self.rng.next() * open.len() as f32) as usize).min(open.len() - 1)];
                 b.counter.map(|k| Target::Store(crate::loot::BOX_OWNER + k)).or(b.door.map(Target::Door))
+            }
+            // Ransacking town (F047551): of the town at my position (F051372; else the AI's
+            // +0x2f8 vfunc 0x78, taken as the same), BuildingFinder_OnesWithInteriors (F047537:
+            // a building with an interior, +0x1f0, not a wall, vtable 0x2c8) over its
+            // buildings, a random one (F051388); found, 1. The building itself is the target,
+            // doors or none (most of the Hub's are ruins, which F037851 gives no doors).
+            // A player's town (one of the player's outposts, its radius; (assumption) before a
+            // town I am also in, as the world's `place_at`) has the player's buildings of it
+            // (PlayerBuilding::outpost), those with an interior (F037785 made one for each
+            // placed building whose record has an "interior" list) and no wall.
+            // (assumption) The town's buildings in placement order. (stand-in) The building my
+            // plan already goes into, while it passes, is kept: the pick made afresh at each
+            // think (once a second here) would have raiders turn from building to building (as
+            // `worker_machine`).
+            RANSACKING_TOWN => {
+                let found: Vec<Target> = match self.my_outpost {
+                    Some(o) => self.player_houses.iter().filter(|h| h.1 == Some(o)).map(|h| Target::Building(h.0)).collect(),
+                    None => {
+                        let town = self.town?;
+                        self.interior_buildings
+                            .iter()
+                            .copied()
+                            .filter(|&b| self.placed_town.get(b).copied().flatten() == Some(town))
+                            .map(Target::Placed)
+                            .collect()
+                    }
+                };
+                if let Some(b) = self.ransack_kept
+                    && found.contains(&b)
+                {
+                    return Some(b);
+                }
+                let n = found.len();
+                let b = match n {
+                    0 => return None,
+                    1 => found[0],
+                    _ => found[((self.rng.next() * n as f32) as usize).min(n - 1)],
+                };
+                Some(b)
             }
             // Relaxing: the squad's package handler's chair (F050252 -> F029228)
             RELAXING => self.relax_chair().map(Target::Furniture),
@@ -1435,10 +1886,13 @@ impl Agent for View<'_> {
             )
             .map(Target::Store),
             // Turret guard (F047566): with a town to be in, the turret it has if free and in that
-            // town, else (F047713's search, (assumption) the nearest) a free one of the town;
+            // town, else a free one of the town by F047713 (`turret_pick`);
             // Turret home guard (F047567): a free turret of the home building
             MAN_THE_TURRETS | TURRET_HOME_GUARD => {
                 let free = |f: usize| self.operators[f].is_none_or(|o| o == self.me) && self.turret_taken[f].is_none_or(|o| o == self.me);
+                // (F047566's own turret and F047712's search: not one my AI ignores, F038789; the
+                // home guard's own, F047567, is not asked)
+                let heeded = |f: usize| !self.ignored.contains(&(crate::loot::BOX_OWNER + f));
                 // (F047712, BuildingFinderTurrets_Unused: a turret of the town I am in that I may
                 // use (F040005), or whose town's owners are my faction)
                 let fits = |f: usize, town: Option<usize>| {
@@ -1457,21 +1911,12 @@ impl Agent for View<'_> {
                 if let Target::Furniture(f) = *t
                     && let Some(&(_, town)) = self.turrets.iter().find(|(k, _)| *k == f)
                     && fits(f, town)
+                    && (d.task != MAN_THE_TURRETS || heeded(f))
                 {
                     return Some(*t);
                 }
-                let me = self.pos;
-                self.turrets
-                    .iter()
-                    .filter(|&&(f, town)| fits(f, town))
-                    .min_by(|a, b| {
-                        let d = |f: usize| {
-                            let q = self.furniture_approach[f];
-                            (q[0] - me[0]).hypot(q[2] - me[2])
-                        };
-                        d(a.0).total_cmp(&d(b.0))
-                    })
-                    .map(|&(f, _)| Target::Furniture(f))
+                let found: Vec<usize> = self.turrets.iter().filter(|&&(f, town)| fits(f, town) && heeded(f)).map(|&(f, _)| f).collect();
+                self.turret_pick(&found).map(Target::Furniture)
             }
             // Protect allies / Protect close allies: the ally most in need (F050285 / F050287)
             PROTECT_ALLIES => self.protect[0].map(|(x, _)| Target::Person(x)),
@@ -1507,6 +1952,7 @@ impl Agent for View<'_> {
                             carried: false,
                             lying: false,
                             ally: false,
+                            in_my_home_town: false,
                             squad_target: true,
                             swinging_at_me: false,
                             leash: LeashTarget { position: q, helpless: false, fighting_toward_me: false },
@@ -1517,12 +1963,12 @@ impl Agent for View<'_> {
             }
             // Staying home (F047556): furniture of the home building used for show, of the
             // functions mine, research, refinery, training, crafting and chair (the search's
-            // 0x2049a); Reigning (F047557): its throne (1 << 24); Sitting around (F047548): of
-            // the building I am in, a training dummy, chair or throne (0x1020080) no one uses.
-            // (assumption) The search's pick (F01e1e6) taken as the nearest free.
-            STAYING_HOME => self.furniture_for_show(0x2049a, self.home),
-            REIGNING => self.furniture_for_show(1 << 24, self.home),
-            SITTING_AROUND => self.furniture_for_show(0x1020080, self.inside).or_else(|| self.jobs.chair_for(self.me, self.pos).map(Target::Furniture)),
+            // 0x2049a); Reigning (F047557): its throne (1 << 24). Both search with
+            // BuildingFinder_SpecialFunction_Indoors (`home_furniture`). Sitting around
+            // (F047548): `sitting_target`.
+            STAYING_HOME => self.home_furniture(0x2049a),
+            REIGNING => self.home_furniture(1 << 24),
+            SITTING_AROUND => self.sitting_target(*t),
             // Find corpses (F047585): of the cages the AI searches (F047558 with the cage's bit:
             // those of the town searched, in their order) the first a dead one lies in; else
             // (F047575) the nearest dead one known that no one carries. (not ported) The claims
@@ -1633,6 +2079,9 @@ impl Agent for View<'_> {
                     .iter()
                     .copied()
                     .filter(|k| !self.ignored.contains(&k.id))
+                    // F038642 (Attacking others) passes over one in a cage (Character +0x2f8
+                    // 2); F038641 (Attacking enemies) has no such test
+                    .filter(|k| d.task != ATTACKING_NEUTRALS || !self.in_cage.get(k.id).copied().unwrap_or(false))
                     .collect();
                 let known = &near;
                 let hold = self.hold.map(|position| kenshi_ai::enemy::Hold { position });
@@ -1646,8 +2095,16 @@ impl Agent for View<'_> {
                 )
                 .map(Target::Person)
             }
+            // (crate::camp_ai) the slaver camps' finders
+            k if crate::camp_ai::CAMP_FINDERS.contains(&k) => self.camp.find_target(self.me, k),
             // (crate::raid_ai) the raid goals' finders
             t if crate::raid_ai::RAID_FINDERS.contains(&t) => self.raid.find_target(self.me, t),
+            // (crate::town_work) Worker (F047546 / F047547), Find crops (F047553), Picking up
+            // food (F050275), Fetch (F050259)
+            crate::town_work::WORKER | crate::town_work::WORKER_PRETEND => self.worker_machine(),
+            crate::town_work::FIND_CROPS => self.crops_to_eat(t),
+            crate::town_work::PICKING_UP_FOOD => self.town_work.food.get(&self.me).copied(),
+            crate::town_work::FETCH => self.town_work.fetch.get(&self.me).copied(),
             // (crate::jobs) the player's jobs' finders
             k if crate::jobs::JOB_FINDERS.contains(&k) => self.jobs.find_target(self.me, self.pos, k, t),
             // (crate::talk) the talk tasks' finders
@@ -1662,20 +2119,247 @@ impl Agent for View<'_> {
 }
 
 impl View<'_> {
-    /// The nearest free furniture of building `at` (a placement) whose BuildingFunction is in
-    /// `mask` (1 << function).
-    fn furniture_for_show(&self, mask: u32, at: Option<usize>) -> Option<Target> {
-        let at = at?;
-        let me = self.pos;
-        (0..self.furniture.len())
-            .filter(|&f| self.furniture[f].placement == at)
-            .filter(|&f| (0..32).contains(&self.furniture[f].function) && mask & (1 << self.furniture[f].function) != 0)
-            .filter(|&f| self.operators[f].is_none_or(|o| o == self.me))
-            .min_by(|&a, &b| {
-                let d = |f: usize| (self.furniture[f].position[0] - me[0]).hypot(self.furniture[f].position[2] - me[2]);
-                d(a).total_cmp(&d(b))
+    /// @fn F047546
+    /// @fn F047547
+    /// @fn F047580
+    /// @fn F051388
+    ///
+    /// Worker's finder (crate::town_work's notes): of the furniture of the nine zones about me
+    /// (F051406) in my town (Character +0x88; none: any), of a function in the mask 0x41a,
+    /// usable by me (F040005) or I a slave, not left alone by my AI (F038789) and with its
+    /// operator slot free (F038577), a random one (F051388: the view's rng). (stand-in) A
+    /// building's owners are its town's faction (`may_use`), and a town's furniture is built
+    /// (F047580's vtable 0x228 test). (not ported) F047580's 0.8-of-the-town-radius test of a
+    /// building with its +0xc0 flag (the flag's writer not found: taken as unset).
+    fn worker_machine(&mut self) -> Option<Target> {
+        let slave = self.town_work.slave.get(self.me).copied().unwrap_or(false);
+        let me_player = self.my_faction.as_deref() == Some(PLAYER_FACTION);
+        if let Some(t) = self.town {
+            let town_player = self.town_factions.get(t).cloned().flatten().as_deref() == Some(PLAYER_FACTION);
+            if town_player != me_player && !(me_player && slave) {
+                return None;
+            }
+        }
+        let zone = kenshi_world::zone_of(self.pos[0], self.pos[2]);
+        let found: Vec<usize> = (0..self.furniture.len())
+            .filter(|&f| {
+                let k = &self.furniture[f];
+                if !(0..32).contains(&k.function) || crate::town_work::WORKER_MASK & (1 << k.function) == 0 {
+                    return false;
+                }
+                let z = kenshi_world::zone_of(k.position[0], k.position[2]);
+                if (z.0 - zone.0).abs() > 1 || (z.1 - zone.1).abs() > 1 {
+                    return false;
+                }
+                let town = self.placed_town.get(k.placement).copied().flatten();
+                if self.town.is_some() && town != self.town {
+                    return false;
+                }
+                (slave || self.may_use(town)) && !self.ignored.contains(&(crate::loot::BOX_OWNER + f)) && self.operators[f].is_none_or(|o| o == self.me)
             })
-            .map(Target::Furniture)
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        // (stand-in) the machine my plan already works, while it passes, is kept: the random
+        // pick made afresh at each think (once a second here) would have workers hop from
+        // machine to machine, which Kenshi's do not (its think cadence is not traced)
+        if let Some(f) = self.town_work.working.get(self.me).copied().flatten()
+            && found.contains(&f)
+        {
+            return Some(Target::Furniture(f));
+        }
+        // (F051388: one alone is taken without a roll)
+        let n = found.len();
+        if n == 1 {
+            return Some(Target::Furniture(found[0]));
+        }
+        Some(Target::Furniture(found[((self.rng.next() * n as f32) as usize).min(n - 1)]))
+    }
+
+    /// @fn F047553
+    /// @fn F047638
+    ///
+    /// Find crops' finder (crate::town_work's notes): the town my squad's package works, else
+    /// the town I am in; of the player's, its outpost (Character +0x88 there). A farm target is
+    /// kept; else a random one (F051388) of the town's farms whose crop is on and not dying:
+    /// an NPC town's farms are its furniture with "farm data" (crate::town_production).
+    fn crops_to_eat(&mut self, t: &Target) -> Option<Target> {
+        let outpost = self.town_work.outpost.get(self.me).copied().flatten();
+        let town = self.package_town.or(self.town);
+        if town.is_none() && outpost.is_none() {
+            return None;
+        }
+        // F041488: the town's owners mine or an ally's
+        let owner = match town {
+            Some(k) => self.town_factions.get(k).cloned().flatten(),
+            None => Some(PLAYER_FACTION.to_string()),
+        };
+        if owner.is_some() && (owner == self.my_faction || self.mine.is_some_and(|r| r.is_ally(owner.as_deref()))) {
+            return None;
+        }
+        if let Target::Building(b) = *t
+            && self.jobs.sites.get(b).is_some_and(|s| s.farm.is_some())
+        {
+            return Some(*t);
+        }
+        if let Target::Furniture(f) = *t
+            && self.town_work.town_farms.iter().any(|e| e.0 == f)
+        {
+            return Some(*t);
+        }
+        if let Some(k) = town {
+            let found: Vec<usize> = self.town_work.town_farms.iter().filter(|e| e.1 == k && e.2).map(|e| e.0).collect();
+            if found.is_empty() {
+                return None;
+            }
+            let n = found.len();
+            if n == 1 {
+                return Some(Target::Furniture(found[0]));
+            }
+            return Some(Target::Furniture(found[((self.rng.next() * n as f32) as usize).min(n - 1)]));
+        }
+        let outpost = if town.is_some() { None } else { outpost };
+        let found: Vec<usize> = (0..self.jobs.sites.len())
+            .filter(|&b| {
+                let s = &self.jobs.sites[b];
+                outpost.is_some() && s.outpost == outpost && s.done && s.farm.is_some_and(|(stage, death, ..)| crate::town_work::farm_has_food(stage, death))
+            })
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let n = found.len();
+        if n == 1 {
+            return Some(Target::Building(found[0]));
+        }
+        Some(Target::Building(found[((self.rng.next() * n as f32) as usize).min(n - 1)]))
+    }
+
+    /// @fn F047555
+    /// @fn F047580
+    /// @fn F051388
+    ///
+    /// BuildingFinder_SpecialFunction_Indoors (vtable 0x1416bf898), as Staying home (F047556)
+    /// and Reigning (F047557) make it: the furniture of my squad home's interior (the home's
+    /// +0x1f0, F037759) whose BuildingFunction (vtable 0x2f0, F023157) is in `mask`, of my home
+    /// town (the finder's +0x38: Ownerships +0x30, F023168 the building's town) when I have one,
+    /// usable by me (F040005) or I a slave (F039148 == 1), not left alone by my AI (F038789:
+    /// AI +0x20 with the building's handle) and with a user's place free for me (the
+    /// functionality's vtable 0x500, F023204: I use it, or its users under its maximum); a
+    /// random one of them (F051388: the view's rng; one alone is taken without a roll).
+    /// (stand-in) A building's owners are its town's faction (`may_use`; so an owned mine stays
+    /// BF_MINE, F038478), and a town's furniture is built (vtable 0x228). (not ported, as in
+    /// `worker_machine`) F047580's 0.8-of-the-town-radius test of a building with its +0xc0
+    /// flag (the flag's writer not found: taken as unset).
+    fn home_furniture(&mut self, mask: u32) -> Option<Target> {
+        let home = self.home?;
+        let slave = self.town_work.slave.get(self.me).copied().unwrap_or(false);
+        let found: Vec<usize> = (0..self.furniture.len())
+            .filter(|&f| {
+                let k = &self.furniture[f];
+                if k.placement != home || !(0..32).contains(&k.function) || mask & (1 << k.function) == 0 {
+                    return false;
+                }
+                let town = self.placed_town.get(k.placement).copied().flatten();
+                if self.home_town.is_some() && town != self.home_town {
+                    return false;
+                }
+                (slave || self.may_use(town)) && !self.ignored.contains(&(crate::loot::BOX_OWNER + f)) && self.operators[f].is_none_or(|o| o == self.me)
+            })
+            .collect();
+        match found.len() {
+            0 => None,
+            1 => Some(Target::Furniture(found[0])),
+            n => Some(Target::Furniture(found[((self.rng.next() * n as f32) as usize).min(n - 1)])),
+        }
+    }
+
+    /// @fn F047548
+    /// @fn F051407
+    /// @fn F047580
+    /// @fn F028562
+    ///
+    /// Sitting around's finder. In a town (Character vtable 0x78) only: for one not of the
+    /// player's faction (Faction +0x250 unset), my home town or a town of my squad home's
+    /// faction (F040006: (assumption) the home town's, else my own, as `may_use` takes it);
+    /// for the player's, a town of the player's. Past those tests, a target given is kept
+    /// (score 1: F047548 searches only for a target of type 0xb, none). Else
+    /// BuildingFinder_SpecialFunction (vtable 0x1416bf858) over the town's buildings (F051407:
+    /// the town's vtable 0x2c8 hands each to the finder): F047580 lists the furniture of the
+    /// town whose function is in the mask (0x1020080: training dummy, chair, throne; one of
+    /// the player's, F046535, leaves the dummy out: 0x1020000), usable by me (F040005) or I a
+    /// slave, not left alone by my AI (F038789) and with a user's place free (vtable 0x500).
+    /// Of the list, in its order, the first whose owners are my faction or my squad home's
+    /// with no other's plan on it (F028562 below 1).
+    /// (stand-in) A building's owners are its town's faction, a town's furniture is built,
+    /// and the town's buildings come in the zone's furniture order. Others' plans are as they
+    /// stood at the tick's start (`aimers`). (not ported, as in `worker_machine`) F047580's
+    /// 0.8-of-the-town-radius test of a building with its +0xc0 flag.
+    fn sitting_target(&mut self, given: Target) -> Option<Target> {
+        let town = self.town?;
+        let me_player = self.my_faction.as_deref() == Some(PLAYER_FACTION);
+        let town_faction = self.town_factions.get(town).cloned().flatten();
+        let home_faction = self.home_town.and_then(|t| self.town_factions[t].clone()).or(self.my_faction.clone());
+        if me_player {
+            if town_faction.as_deref() != Some(PLAYER_FACTION) {
+                return None;
+            }
+        } else if Some(town) != self.home_town && (town_faction.is_none() || town_faction != home_faction) {
+            return None;
+        }
+        if given != Target::None {
+            return Some(given);
+        }
+        let mask: u32 = if me_player { 0x1020000 } else { 0x1020080 };
+        let slave = self.town_work.slave.get(self.me).copied().unwrap_or(false);
+        (0..self.furniture.len()).map(Target::Furniture).find(|&tf| {
+            let Target::Furniture(f) = tf else { return false };
+            let k = &self.furniture[f];
+            if !(0..32).contains(&k.function) || mask & (1 << k.function) == 0 {
+                return false;
+            }
+            let owner_town = self.placed_town.get(k.placement).copied().flatten();
+            if owner_town != Some(town) {
+                return false;
+            }
+            if !((slave || self.may_use(owner_town)) && !self.ignored.contains(&(crate::loot::BOX_OWNER + f)) && self.operators[f].is_none_or(|o| o == self.me)) {
+                return false;
+            }
+            let owners = owner_town.and_then(|t| self.town_factions[t].clone());
+            (owners.is_some() && (owners == self.my_faction || owners == home_faction))
+                && self.aimers.get(f).is_none_or(|a| a.iter().all(|&x| x == self.me))
+        })
+    }
+
+    /// @fn F047713
+    ///
+    /// BuildingFinderTurrets_Unused's pick of the turrets it listed (F047712): for a finder whose
+    /// faction (+0x28) is not the player's (Faction +0x250 unset), the nearest to me, by the
+    /// squared distance from my position (+0x08) to the turret's (vtable 0x40), the first of
+    /// equals kept. For the player's: with enemies known, the one whose gun scores best
+    /// against them; else a random one (F0336b8 over the list).
+    /// (stand-in) The player's with enemies: the nearest too (the gun's score against each
+    /// enemy, the turret weapon's vtable 0x30 and the range falloff F04e8b4, needs the turret
+    /// guns' ranges, which crate::turrets does not keep).
+    fn turret_pick(&mut self, found: &[usize]) -> Option<usize> {
+        if found.is_empty() {
+            return None;
+        }
+        let player = self.my_faction.as_deref() == Some(PLAYER_FACTION);
+        if player && self.enemies == 0 {
+            let n = found.len();
+            if n == 1 {
+                return Some(found[0]);
+            }
+            return Some(found[((self.rng.next() * n as f32) as usize).min(n - 1)]);
+        }
+        let me = self.pos;
+        let d2 = |f: usize| {
+            let q = self.furniture[f].position;
+            (q[0] - me[0]).powi(2) + (q[1] - me[1]).powi(2) + (q[2] - me[2]).powi(2)
+        };
+        found.iter().copied().min_by(|&a, &b| d2(a).total_cmp(&d2(b)))
     }
 
     /// @fn F040005
@@ -1707,6 +2391,22 @@ impl View<'_> {
     }
 
     /// F047549's door: of the home, the first door not locked.
+    /// @fn F038630
+    ///
+    /// isAtLocation of a door (a building that is a part, +0x1a0): at its point to make for
+    /// (F038629, `DoorChains::door_approach`; the door's position before its points are
+    /// known), within its reach on the ground (DoorStuff vtable 0x350, F029512: 45 units for a
+    /// door of a building of type 7 (+0x198: GatewayBuilding's constructor F037864 sets it, a
+    /// wall gate), else 25, `door_reach`) doubled (F038668 passes its vtable 0x40's answer as the third argument: (assumption)
+    /// false), and less than 130 units (0x1416ad834) above or below it. (assumption) The
+    /// test's first part, the two sharing Character / Building vtable 0x60's answer (which
+    /// lifts the height limit), is taken as never met.
+    fn at_door(&self, d: usize, me: [f32; 3]) -> bool {
+        let q = door_target(&self.doorways, self.door_points, self.doors, self.me, d);
+        let r = (q[0] - me[0]).hypot(q[2] - me[2]) < door_reach(&self.doors[d]) * 2.0 && (q[1] - me[1]).abs() < 130.0;
+        r
+    }
+
     fn home_unlocked_door(&self) -> Option<usize> {
         let home = self.home?;
         (0..self.doors.len()).find(|&d| {
@@ -1815,6 +2515,16 @@ impl View<'_> {
 }
 
 impl Mind for View<'_> {
+    /// F039861: the repertoire of the AI's state flags (+0x200, crate::state_flags): an animal's
+    /// own flag 0x20, a person's 1; in a cage 4, on a prisoner post or carried 0x10, the legs
+    /// collapsed 0x40.
+    fn repertoire(&self) -> kenshi_ai::planner::Repertoire {
+        kenshi_ai::planner::Repertoire::for_flags(self.state_flags)
+    }
+    /// F030716: a goal the repertoire does not offer is never made, for anyone.
+    fn repertoire_filters(&self) -> bool {
+        true
+    }
     fn hour(&self) -> i32 {
         (self.start_hour + self.now).rem_euclid(24.0) as i32
     }
@@ -1929,8 +2639,13 @@ impl Sim {
                 if left >= 0.0 {
                     continue;
                 }
-                let gone = self.folk.get(who).is_none_or(|w| w.dead);
-                let there = self.folk.get(who).map(|w| w.mover.position_units());
+                // a furniture's (BOX_OWNER + its index): its position (vfunc 0x38)
+                let furniture = who.checked_sub(crate::loot::BOX_OWNER).and_then(|f| self.furn.get(f));
+                let gone = if who >= crate::loot::BOX_OWNER { furniture.is_none() } else { self.folk.get(who).is_none_or(|w| w.dead) };
+                let there = match furniture {
+                    Some(f) => Some(f.position),
+                    None => self.folk.get(who).map(|w| w.mover.position_units()),
+                };
                 let reach = |p: [f32; 3]| self.nav.closest_point(p.map(|v| v * METRES), 50.0).map(|f| f.0);
                 let reachable = gone || there.and_then(|t| Some((reach(me)?, reach(t)?))).is_some_and(|(a, b)| self.nav.reachable(a, b));
                 if reachable {
@@ -2015,6 +2730,31 @@ fn stand_on_ground(pos: &mut [f32; 3], terrain: &mut Terrain, nav: &NavWorld) {
         if pos[1] - ground < 2.0 {
             pos[1] = ground;
         }
+    }
+}
+
+/// @fn F040642
+///
+/// The body's height (CharMovement +0xc8) after its mover stepped (`pos` in metres: the mover's
+/// place on the navmesh): F040642's ray from 20 units over the mover, against the building
+/// solids (`crate::law::ground_ray`; outdoors the ground too, and for one on screen a solid
+/// under the ground gives way to it). The mover steers on the navmesh; the body stands where the ray meets:
+/// outdoor stairs and ramps whose navmesh is a slope over the ground are stood on, not the
+/// ground beneath them. A ray that meets nothing keeps the height.
+/// (stand-in) Kenshi's mover keeps its navmesh height (AICharacter +0x24) apart from the body's;
+/// here the one place holds the body's, the next step taking the navmesh's again (`walk_step`).
+/// Without the buildings' solids (headless) `stand_on_ground` stands in for the ray.
+fn stand_body(pos: &mut [f32; 3], inside: bool, on_screen: bool, terrain: &mut Terrain, nav: &NavWorld, obstacles: &crate::law::Obstacles) {
+    if obstacles.is_none() {
+        if !inside {
+            stand_on_ground(pos, terrain, nav);
+        }
+        return;
+    }
+    let at = pos.map(|v| v / METRES);
+    let ground = if inside { None } else { terrain.height_at(at[0], at[2]).ok() };
+    if let Some((y, _)) = crate::law::ground_ray(obstacles, at, inside, ground, on_screen) {
+        pos[1] = y * METRES;
     }
 }
 
@@ -2124,7 +2864,7 @@ fn ditch_loot(p: &mut Person, into: &mut kenshi_char::inventory::Inventory) {
 
 /// A body destroyed (F044557, "incinerated or cooked": the object deleted): gone from the
 /// world, out of its world squad, its home and cage.
-fn destroy_body(folk: &mut [Person], world: &mut crate::world::World, w: usize) {
+pub(crate) fn destroy_body(folk: &mut [Person], world: &mut crate::world::World, w: usize) {
     let Some(p) = folk.get_mut(w) else { return };
     p.carried_by = None;
     p.away = true;
@@ -2156,6 +2896,18 @@ fn shooting_at(f: &[kenshi_combat::arena::Fighter], k: usize) -> bool {
 /// town assault packages (signal func 20 war assault, 29 passing town assault, 30 occupy town,
 /// 31 protect player base, 32 cannibal raid) only become active against a player's town, which
 /// the rewrite has none of, so the highest of the others runs.
+/// @fn F038271
+///
+/// Where createRandomSquad puts a squad's `n`-th one (counting from 0, the leader; one count
+/// over the leaders, the squad, the choose-from list and the animals): the squad's position
+/// (units) plus ((n mod 8) x `step`, 0, (n / 8) x `step` + (n and 1)). `step` is 3, 5 for the
+/// "animals2" ones. No clearance between them; AICharacter's constructor (F024360) then puts
+/// each on the navmesh.
+pub(crate) fn squad_slot(at: [f32; 3], n: u32, step: f32) -> [f32; 3] {
+    let (col, row) = ((n % 8) as f32, (n / 8) as f32);
+    [at[0] + col * step, at[1], at[2] + row * step + (n & 1) as f32]
+}
+
 pub(crate) fn running_package<'a>(data: &'a GameDataContainer, t: &kenshi_data::GameData) -> Option<&'a kenshi_data::GameData> {
     let packs: Vec<(&kenshi_data::GameData, i32)> =
         t.refs("AI packages").iter().filter_map(|(s, v)| Some((data.get(s)?, v[0]))).collect();
@@ -2200,8 +2952,14 @@ pub struct Sim {
     pub folk: Vec<Person>,
     pub furn: Vec<Furniture>,
     pub furniture_approach: Vec<[f32; 3]>,
+    /// Each furniture's use nodes (Building +0x2f8, world units) and those reserved (+0x300:
+    /// node index and the game hour, F037758); see `kenshi_world::nodes::use_point`.
+    pub use_nodes: Vec<Vec<[f32; 3]>>,
+    pub node_reserved: Vec<Vec<(u32, f64)>>,
     pub inner: Vec<kenshi_world::interior::Interior>,
     pub inside_point: Vec<Option<[f32; 3]>>,
+    /// The player's buildings' interiors (crate::base).
+    pub player_interiors: crate::base::PlayerInteriors,
     pub manager: PathManager<usize>,
     pub nav: NavWorld,
     pub operators: Vec<Option<usize>>,
@@ -2265,7 +3023,20 @@ pub struct Sim {
     pub gate_generation: u64,
     pub door_codes: Vec<(i32, i32)>,
     pub gate_states: Vec<u8>,
+    /// Each door's doorway as last set on the navmesh (open or shut, F029335 / F032194; none
+    /// yet), and the navmesh's generation then (crate::doors::sync_doorways).
+    pub doorway_open: Vec<Option<bool>>,
+    pub doorway_tiles: u64,
+    /// Whether shut doors shut their doorways on the navmesh (crate::doors::sync_doorways), as
+    /// in Kenshi: on, unless KENSHI_DOORWAYS=0 (testing). Off, `door_points` stay empty and the
+    /// door goals fall back to the door's position and inside point.
+    pub doorways_on_navmesh: bool,
+    /// Each door's inside (+0x3c8) and outside (+0x3bc) points (units, F029383), as the gate
+    /// codes last gathered them (crate::gate_codes).
+    pub door_points: Vec<Option<([f32; 3], [f32; 3])>>,
     pub building_codes: Vec<i32>,
+    /// What the planner's door chains read (crate::door_chains).
+    pub door_facts: crate::door_chains::DoorFacts,
     /// Loose items picked up by the planner's Task_Pickup (crate::jobs), who and what, for their
     /// sound (the game's sound system takes them).
     pub ground_pickups: Vec<(usize, String)>,
@@ -2283,6 +3054,14 @@ pub struct Sim {
     /// BiomeManager's cells' squads (`cells`: F048125, F048126).
     pub cells: crate::cells::Cells,
     pub camera_focus: Option<[f32; 3]>,
+    /// The camera's frustum as the game draws it (each plane's normal and offset, world units:
+    /// inside where normal . p + d >= 0); none run headless.
+    pub camera_frustum: Option<[[f32; 4]; 6]>,
+    /// The "npc range" option (0x1421334c8, settings.cfg; F032944's default 3000).
+    pub npc_range: f32,
+    /// Where the game's camera starts with none of the player's people to look at: the scene's
+    /// origin, the zone's placements' centre on the ground (render::zone::load_zone_at).
+    pub start_focus: Option<[f32; 3]>,
     pub camera_zone: Option<(i32, i32)>,
     pub fast_zone_hopping: bool,
     pub zones_driven: bool,
@@ -2331,16 +3110,6 @@ pub struct Sim {
     pub research_message: Option<String>,
     /// The research rate now (the window's "CURRENT RATE"): the operators' sum.
     pub research_rate: f32,
-    /// The base's power: supplied and drawn (units), the batteries' charge and capacity (unit
-    /// hours), and whether the draw is met.
-    pub power_supply: f32,
-    pub power_demand: f32,
-    pub battery: f32,
-    pub battery_capacity: f32,
-    /// What is supplied over what is drawn, at most 1 (F037662), and the same without the
-    /// batteries' help (for the consumers that may not run off them, F029341).
-    pub power_eff: f32,
-    pub power_eff_mains: f32,
     /// The base's name and whether it is open to the public (the HUD's town panel, F043042).
     /// "Outpost" until named. Open to the public: Kenshi reads the flag only in the wandering
     /// traders' town finder (F048860, town types 2 3 5 6), which never picks a player town (type
@@ -2396,9 +3165,28 @@ pub struct Sim {
     pub prospect_result: Option<crate::prospect::ProspectResult>,
     /// Each cage's half size across (units, from its mesh): where its door lets out.
     pub cage_reach: HashMap<usize, f32>,
-    /// What the town's machines worked by slaves have made: each furniture's part-made products
-    /// and its storage (crate::slavery::slave_work_tick).
+    /// What the town's machines worked by slaves made, in an older save: each furniture's
+    /// part-made products and its storage, put into the machine as it is set up
+    /// (crate::town_production).
     pub machine_stock: HashMap<usize, (Vec<f32>, kenshi_char::inventory::Inventory)>,
+    /// The towns' machines, farms and generators by furniture (crate::town_production), how
+    /// much of the furniture was looked at for them, and each town's power and batteries.
+    pub town_machines: std::collections::BTreeMap<usize, crate::base::PlayerBuilding>,
+    pub town_machines_seen: usize,
+    /// The towns' LightBuildings (BF_LIGHT furniture) by furniture, found as the town machines
+    /// are (crate::town_production): their power managers' consumers; with whether each stands
+    /// inside a building (F029294's test).
+    pub town_lights: Vec<(usize, bool)>,
+    pub town_power: std::collections::BTreeMap<usize, crate::town_production::TownPower>,
+    /// Each town battery's charge (+0x3c4) by furniture (crate::town_production).
+    pub battery_charge: std::collections::BTreeMap<usize, f32>,
+    /// Each town consumer's (town machine's or turret's furniture) power this frame as its
+    /// town's power manager shared it (F048864): (need, supplied).
+    pub town_power_given: std::collections::BTreeMap<usize, (f32, f32)>,
+    /// The town beds the player's people paid for (crate::bed_rental, F031337).
+    pub bed_rents: crate::bed_rental::BedRents,
+    /// The town buildings the player bought (crate::buy_building, F044619).
+    pub bought: std::collections::BTreeSet<crate::buy_building::BuildingKey>,
     pub dialog_memory: crate::dialogue::DialogMemory,
     /// The weather and ground of the zones round the player's characters, and the effects that
     /// hurt, as the game tells them each frame (crate::hazards); the acid shelters' records.
@@ -2433,6 +3221,8 @@ pub struct Sim {
     pub npc_talks: Vec<(crate::dialogue::Conversation, Vec<crate::dialogue::Effect>)>,
     /// Lines said aloud (speaker, text), for the game to show over their heads (`speech`).
     pub said: Vec<(usize, String)>,
+    /// When the last refused order was said aloud (game hours; F039206's timer, crate::order_refusal).
+    pub order_line_at: f64,
     /// Lines of a conversation the player's dialogue window shows (F040861): into the log, not
     /// over a head (crate::conversation).
     pub logged: Vec<(usize, String)>,
@@ -2440,6 +3230,11 @@ pub struct Sim {
     pub ground: Vec<crate::loot::GroundItem>,
     /// (testing) Plan steps of each task dropped for want of an executor, counted.
     pub dropped_steps: HashMap<u16, u32>,
+    /// The character manager's list of those to think at once (+0x170): a plan let go
+    /// (F036902) adds its character (up to 0x97, each once); two are served a frame (F044300 ->
+    /// F044299). (stand-in) A served character thinks in that tick's think pass, after its
+    /// body and AI updates, not before them.
+    pub rethinks: std::collections::VecDeque<usize>,
     /// Each squad's (platoon's) SQUAD_TEMPLATE, and when a "regenerates" one last got a member
     /// back (game hours; `regenerate_tick`).
     pub squad_template: HashMap<usize, String>,
@@ -2456,6 +3251,14 @@ pub struct Sim {
     pub law_state: crate::law::LawState,
     /// The raid and return goals (crate::raid_ai).
     pub raid_state: crate::raid_ai::RaidState,
+    /// The slaver camps' routines (crate::camp_ai).
+    pub camp_state: crate::camp_ai::CampState,
+    /// The weapon checks and finder's targets for the AI (`weapons`).
+    pub weapons_view: crate::weapons::WeaponsView,
+    /// The town workers' and foragers' finders' view (crate::town_work).
+    pub town_work_view: crate::town_work::TownWorkView,
+    /// The light each one stands in and the placed lights (crate::light, F039237 / F051584).
+    pub light_state: crate::light::LightState,
     /// What the talk tasks read each second (crate::talk).
     pub talk_view: crate::talk::TalkView,
     /// The talk tasks running (crate::talk).
@@ -2527,6 +3330,25 @@ impl Sim {
         let mut placed = kenshi_world::read_zone(install, zx, zy)
             .map(|z| placements(&z))
             .unwrap_or_default();
+        // the game's camera start with no one of the player's (`Sim::start_focus`): the
+        // placements' centre (the zone's centre with none) on the ground
+        let start_focus = {
+            let c = |i: i32| i as f32 * kenshi_world::ZONE_SIZE - kenshi_world::WORLD_SIZE / 2.0 + kenshi_world::ZONE_SIZE / 2.0;
+            let (cx, cz) = if placed.is_empty() {
+                (c(zx), c(zy))
+            } else {
+                let k = placed.len() as f32;
+                (placed.iter().map(|p| p.position[0]).sum::<f32>() / k, placed.iter().map(|p| p.position[2]).sum::<f32>() / k)
+            };
+            Terrain::open(install).ok().and_then(|mut t| t.height_at(cx, cz).ok()).map(|y| [cx, y, cz])
+        };
+        // the "npc range" option (settings.cfg, else F032944's 3000)
+        let npc_range = kenshi_io::cfg::text(install, "settings.cfg")
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("npc range"))
+            .and_then(|(_, v)| v.trim().parse::<f32>().ok())
+            .unwrap_or(3000.0);
         // and the buildings its foliage makes (F041802: the resource rocks)
         let foliage_data = kenshi_world::foliage::FoliageData::load(install, &data, WATER_LEVEL).map(std::sync::Arc::new);
         if let (Some(fd), Ok(mut t)) = (&foliage_data, Terrain::open(install)) {
@@ -2650,6 +3472,8 @@ impl Sim {
                     .map_or(f.position, |(_, q)| q.map(|v| v / METRES))
             })
             .collect();
+        let use_nodes: Vec<Vec<[f32; 3]>> = furn.iter().map(|f| kenshi_world::nodes::furniture_use_nodes(&data, &f.record, f.position, f.rotation)).collect();
+        let node_reserved: Vec<Vec<(u32, f64)>> = vec![Vec::new(); furn.len()];
         // (harness) a building's inside point: the first of its furniture standing inside its
         // interior volume, on the navmesh; a door's inside point: 25 units from the door toward it
         let inside_point: Vec<Option<[f32; 3]>> = (0..placed.len())
@@ -2707,11 +3531,9 @@ impl Sim {
                      platoon: Option<usize>|
          -> usize {
             let id = folk.len();
+            // at its place in the squad's grid (`squad_slot`, given by the caller in `at`)
             let p = at.map(|v| v * METRES);
-            let jitter = [rng.next() * 6.0 - 3.0, 0.0, rng.next() * 6.0 - 3.0];
-            let start = nav
-                .closest_point([p[0] + jitter[0], p[1], p[2] + jitter[2]], 50.0)
-                .map_or(p, |(_, q)| q);
+            let start = nav.closest_point(p, 50.0).map_or(p, |(_, q)| q);
             let mut mover = Mover::for_character(&race, start.map(|v| v / METRES), 1.0, 1.0, false);
             mover.position = start;
             mover.set_max_speed(walk);
@@ -2800,6 +3622,7 @@ impl Sim {
                 weapon_idle: 0.0,
                 caravan: None,
                 first_aid: None,
+                first_aid_robot: None,
                 loot: None,
                 escort: None,
                 build: None,
@@ -2837,7 +3660,9 @@ impl Sim {
                 operating: None,
                 inside: None,
                 bed: None,
+                bed_pose: None,
                 woke_at: -100.0,
+                floor_sleep: 0,
                 reserved_bed: None,
                 faction: None,
                 down: false,
@@ -2845,10 +3670,15 @@ impl Sim {
                 player: false,
                 rethink: false,
                 gate_in_way: None,
+                dest_building: None,
+                dest_code: 0,
                 ignored: Vec::new(),
                 sensed: Vec::new(),
+                aggressors: Vec::new(),
                 near: Vec::new(),
                 sensor_enemies: 0,
+                notice: Vec::new(),
+                sensor_at: 0.0,
                 area: -1,
                 fight_path: Vec::new(),
                 bash_order: None,
@@ -2858,6 +3688,12 @@ impl Sim {
                 stalk: None,
                 roads: Default::default(),
                 aggressed: false,
+                drawn: None,
+                decay: 0.0,
+                flies: false,
+                mouth: None,
+                mouth_at: 0.0,
+                on_screen: false,
             });
             id
         };
@@ -2889,9 +3725,10 @@ impl Sim {
             let pid = platoons.len();
             let mut members = vec![];
             for _ in 0..leaders {
+                let k = members.len() as u32;
                 members.push(spawn(
                     folk,
-                    at,
+                    squad_slot(at, k, 3.0),
                     home,
                     package_goals(&data, package, Role::Leader),
                     rng,
@@ -2901,9 +3738,10 @@ impl Sim {
             }
             let leader = members.first().copied();
             for _ in 0..squad {
+                let k = members.len() as u32;
                 members.push(spawn(
                     folk,
-                    at,
+                    squad_slot(at, k, 3.0),
                     home,
                     package_goals(&data, package, Role::Squad),
                     rng,
@@ -3026,8 +3864,9 @@ impl Sim {
                 });
                 let pid = platoons.len();
                 let mut members = vec![];
-                for _ in 0..n {
-                    let id = spawn(&mut folk, centre, None, vec![], &mut rng, None, Some(pid));
+                for k in 0..n {
+                    // (assumption) the player's squad laid out as F038271 lays out a squad
+                    let id = spawn(&mut folk, squad_slot(centre, k as u32, 3.0), None, vec![], &mut rng, None, Some(pid));
                     folk[id].player = true;
                     folk[id].role = 8;
                     folk[id].faction = Some(PLAYER_FACTION.to_string());
@@ -3365,6 +4204,7 @@ impl Sim {
         let shop_kits = kits.clone();
         let mut sim = Sim {
             dropped_steps: HashMap::new(),
+            rethinks: std::collections::VecDeque::new(),
             data: data_arc.clone(),
             res: std::sync::Arc::new(res),
             animal_clips: HashMap::new(),
@@ -3379,8 +4219,11 @@ impl Sim {
             folk,
             furn,
             furniture_approach,
+            use_nodes,
+            node_reserved,
             inner,
             inside_point,
+            player_interiors: Default::default(),
             manager,
             nav,
             operators,
@@ -3433,7 +4276,12 @@ impl Sim {
             gate_generation: 0,
             door_codes: Vec::new(),
             gate_states: Vec::new(),
+            doorway_open: Vec::new(),
+            doorway_tiles: 0,
+            doorways_on_navmesh: !std::env::var("KENSHI_DOORWAYS").is_ok_and(|v| v == "0"),
+            door_points: Vec::new(),
             building_codes: Vec::new(),
+            door_facts: Default::default(),
             ground_pickups: Vec::new(),
             dismantled: 0,
             buildings_changed: false,
@@ -3442,6 +4290,9 @@ impl Sim {
             live_zones: Default::default(),
             cells: Default::default(),
             camera_focus: None,
+            camera_frustum: None,
+            npc_range,
+            start_focus,
             camera_zone: None,
             fast_zone_hopping: false,
             zones_driven: false,
@@ -3466,6 +4317,14 @@ impl Sim {
             prospect_result: None,
             cage_reach: HashMap::new(),
             machine_stock: HashMap::new(),
+            town_machines: Default::default(),
+            town_machines_seen: 0,
+            town_lights: Vec::new(),
+            town_power: Default::default(),
+            battery_charge: Default::default(),
+            town_power_given: Default::default(),
+            bed_rents: Default::default(),
+            bought: Default::default(),
             start_slaves: true,
             slave_squads: kits.iter().filter(|(_, t)| data_arc.get(t).is_some_and(|r| !r.refs("slaves").is_empty())).cloned().collect(),
             prisoner_squads: kits.iter().filter(|(_, t)| data_arc.get(t).is_some_and(|r| !r.refs("prisoners").is_empty())).cloned().collect(),
@@ -3481,6 +4340,10 @@ impl Sim {
             recognition: Default::default(),
             law_state: Default::default(),
             raid_state: Default::default(),
+            camp_state: Default::default(),
+            weapons_view: Default::default(),
+            town_work_view: Default::default(),
+            light_state: Default::default(),
             talk_view: Default::default(),
             talk_state: Default::default(),
             equip_seen: Vec::new(),
@@ -3500,6 +4363,7 @@ impl Sim {
             mem_down: Vec::new(),
             npc_talks: Vec::new(),
             said: Vec::new(),
+            order_line_at: 0.0,
             logged: Vec::new(),
             ground: Vec::new(),
             next_ground: 0,
@@ -3521,12 +4385,6 @@ impl Sim {
             research_paid: false,
             research_message: None,
             research_rate: 0.0,
-            power_supply: 0.0,
-            power_demand: 0.0,
-            battery: 0.0,
-            battery_capacity: 0.0,
-            power_eff: 1.0,
-            power_eff_mains: 1.0,
             outpost_name: "Outpost".into(),
             player_squads: Vec::new(),
             faction_name: String::new(),
@@ -3624,63 +4482,22 @@ impl Sim {
                     sim.assign_dialogue(id, Some(t), id == *start);
                 }
             }
-            sim.open_shop(*start, t);
+            if let Some(r) = data_arc.get(t).filter(|_| *start < end.min(sim.folk.len())) {
+                let home = sim.folk.get(*start).and_then(|p| p.home);
+                sim.squad_made_stock(r, home, Some(*start));
+            }
+        }
+        // the start zone's squads made with no people (no AI package, or none in it): their
+        // buildings stocked (F038271)
+        for pi in 0..sim.placed.len() {
+            if sim.folk.iter().any(|p| p.home == Some(pi)) {
+                continue;
+            }
+            if let Some(r) = sim.placed[pi].squad.as_deref().and_then(|s| data_arc.get(s)) {
+                sim.squad_made_stock(r, Some(pi), None);
+            }
         }
         sim
-    }
-
-    /// Slavers (Capture Slaves, 167; Carry wounded slaves, 168) pick up the knocked out who are
-    /// not theirs (F047573's test), within 400 units, one each, and carry them on with the squad
-    /// (cages and shackles are `slavery`'s). (stand-in) run as a routine, not planned: the
-    /// finder reads the known characters, nearest, where this looks 400 units about.
-    fn capture_tick(&mut self) {
-        let catchers: Vec<usize> = self
-            .folk
-            .iter()
-            .filter(|p| p.captures && !p.down && !p.dead && p.carrying.is_none() && p.pickup.is_none() && !p.player)
-            .map(|p| p.id)
-            .collect();
-        if std::env::var("KENSHI_CAPTURE_DEBUG").is_ok() {
-            let downs: Vec<usize> = self.folk.iter().filter(|p| p.down).map(|p| p.id).collect();
-            eprintln!("capture: catchers {catchers:?}, down {downs:?}");
-        }
-        for c in catchers {
-            let at = self.folk[c].mover.position_units();
-            let faction = self.folk[c].faction.clone();
-            // F038655, the Kidnapper's score: none while two of the squad already carry someone,
-            // and only with a cage to take them to (F047589, the building finder of
-            // functionality 8, BF_CAGE: any within reach)
-            if self.folk[c].duties & DUTY_KIDNAPS != 0 {
-                let platoon = self.folk[c].platoon;
-                let carrying = self.folk.iter().filter(|p| p.platoon == platoon && p.carrying.is_some()).count();
-                let caged = faction.as_deref().is_some_and(|f| self.free_cage(f, at, true).is_some());
-                if carrying > 1 || !caged {
-                    continue;
-                }
-            }
-            let taken: Vec<usize> = self.folk.iter().filter_map(|p| p.pickup).collect();
-            // F047573 (Capturing slave's finder): one lying down, not held, not an animal, not
-            // a lawman, trader or diplomat (NPC class 1, 3, 5), not a slave (state 1), not
-            // crippled, the nearest
-            let class = |p: &Person| p.character.as_deref().and_then(|c| self.data.get(c)).and_then(|c| c.ints.get("NPC class").copied()).unwrap_or(0);
-            let prey = self
-                .folk
-                .iter()
-                .filter(|p| p.down && !p.dead && p.carried_by.is_none() && p.prison.is_none() && p.race.is_none() && p.faction != faction && !taken.contains(&p.id))
-                .filter(|p| !matches!(class(p), 1 | 3 | 5) && !p.slave.as_ref().is_some_and(|s| s.state == crate::slavery::IS_SLAVE))
-                .filter(|p| !(self.limb_lost(p.id, 2) || self.limb_lost(p.id, 3) || (self.limb_lost(p.id, 0) && self.limb_lost(p.id, 1))))
-                .map(|p| (p.id, p.mover.position_units()))
-                .filter(|(_, q)| (q[0] - at[0]).hypot(q[2] - at[2]) < 400.0)
-                .min_by(|a, b| {
-                    let d = |q: &[f32; 3]| (q[0] - at[0]).hypot(q[2] - at[2]);
-                    d(&a.1).total_cmp(&d(&b.1))
-                })
-                .map(|(id, _)| id);
-            if let Some(v) = prey {
-                eprintln!("t {:.1} person {c} goes to capture {v}", self.t);
-                self.order_pickup(&[c], v);
-            }
-        }
     }
 
     /// Person `id` becomes the ANIMAL_CHARACTER `animal`: its race's body, size and movement, a
@@ -3757,7 +4574,9 @@ impl Sim {
 
     /// Person `id` keeps the shop of SQUAD_TEMPLATE `template` when the template has vendor
     /// lists: stocked now (F049418), restocked every "vendors refresh time" game hours.
-    pub fn open_shop(&mut self, id: usize, template: &str) {
+    /// `special`: the squad was made with its building, so the template's special items go in
+    /// (`trade::restock`).
+    pub fn open_shop(&mut self, id: usize, template: &str, special: bool) {
         let data = self.data.clone();
         let Some(t) = data.get(template) else { return };
         if t.refs("vendors").is_empty() || id >= self.folk.len() {
@@ -3765,7 +4584,7 @@ impl Sim {
         }
         let town = kenshi_world::town::current_town(&self.towns, self.folk[id].mover.position_units(), None);
         let rng = &mut self.rng;
-        let (stock, money) = crate::trade::restock(&data, t, &self.price_c, &self.trade_prices, town, &mut || rng.next());
+        let (stock, money) = crate::trade::restock(&data, t, &self.price_c, &self.trade_prices, town, special, &mut || rng.next());
         let every = t.ints.get("vendors refresh time").copied().unwrap_or(24).max(1) as f64;
         let now = self.hours_gone();
         if std::env::var("KENSHI_SHOP_DEBUG").is_ok() {
@@ -3797,17 +4616,35 @@ impl Sim {
     pub fn buy(&mut self, trader: usize, idx: usize, person: usize, to: usize, at: Option<(u32, u32)>) -> Result<i32, String> {
         let Some(shop) = self.folk[trader].shop.as_ref() else { return Err("not a trader".into()) };
         let Some(item) = shop.stock.sections[0].items.get(idx).map(|p| p.item.clone()) else { return Err("no such item".into()) };
+        // F042770 / F042775 refuse with F042740's lines (crate::refusal): out of trading range
+        // (F042701), a section that does not take it, no room, can't afford
+        if !self.trading_range(person, trader) {
+            self.refuse(crate::refusal::Refusal::OutOfRange);
+            return Err("out of trading range".into());
+        }
+        if let Some(r) = self.drop_refusal(person, to, &item) {
+            self.refuse(r);
+            return Err(r.text().into());
+        }
+        let shop = self.folk[trader].shop.as_ref().expect("shop");
         // F042770 / F042775: buyback (what the player sold here) goes back at the sale price
         // (the item's price with the side flag flipped by a buyback count, F042723)
         let price = self.price(&item, shop.town, item.buyback == 0) * item.quantity as i32;
         if self.money < price {
+            self.refuse(crate::refusal::Refusal::CantAfford);
             return Err(format!("can't afford {} (c.{price}, have c.{})", item.name, self.money));
         }
         let inv = &self.folk[person].inventory;
         let Some(sec) = inv.sections.get(to) else { return Err("no such section".into()) };
         let (x, y) = match at {
             Some(c) => c,
-            None => sec.first_fit(&item).ok_or("no room")?,
+            None => match sec.first_fit(&item) {
+                Some(c) => c,
+                None => {
+                    self.refuse(crate::refusal::Refusal::NoRoom);
+                    return Err("no room".into());
+                }
+            },
         };
         if !sec.takes(&item) || !sec.fits(&item, x, y, None) {
             return Err("doesn't fit there".into());
@@ -3822,26 +4659,49 @@ impl Sim {
     }
 
     /// Stealing ("Hold down the ALT key to steal items", F024551): `person` takes the trader's
-    /// item `idx` without paying, a crime against the trader's faction while it is seen
-    /// (`law`); trains thievery.
+    /// item `idx` without paying (F042770's stealing branch): out of trading range (F042701)
+    /// refused; a stealing crime against the trader's faction, on the trader (F046495, crime 3;
+    /// looting, 10, from one down that F044502 does not let take it: (stand-in) a trader down
+    /// counts as looted); no room refused; then the catch (F044510): caught, "Got caught
+    /// stealing." and the item stays.
     pub fn steal(&mut self, trader: usize, idx: usize, person: usize, to: usize, at: Option<(u32, u32)>) -> Result<(), String> {
         let Some(shop) = self.folk[trader].shop.as_ref() else { return Err("not a trader".into()) };
         let Some(item) = shop.stock.sections[0].items.get(idx).map(|p| p.item.clone()) else { return Err("no such item".into()) };
+        if !self.trading_range(person, trader) {
+            self.refuse(crate::refusal::Refusal::OutOfRange);
+            return Err("out of trading range".into());
+        }
+        if let Some(r) = self.drop_refusal(person, to, &item) {
+            self.refuse(r);
+            return Err(r.text().into());
+        }
+        if !self.folk[trader].dead {
+            let faction = self.folk[trader].faction.clone();
+            let crime = if self.folk[trader].down { kenshi_ai::CrimeEnum::CrimeLooting } else { kenshi_ai::CrimeEnum::CrimeStealing };
+            self.commit_crime_on(person, crime, faction.as_deref(), Some(trader));
+        }
         let inv = &self.folk[person].inventory;
         let Some(sec) = inv.sections.get(to) else { return Err("no such section".into()) };
         let (x, y) = match at {
             Some(c) => c,
-            None => sec.first_fit(&item).ok_or("no room")?,
+            None => match sec.first_fit(&item) {
+                Some(c) => c,
+                None => {
+                    self.refuse(crate::refusal::Refusal::NoRoom);
+                    return Err("no room".into());
+                }
+            },
         };
         if !sec.takes(&item) || !sec.fits(&item, x, y, None) {
             return Err("doesn't fit there".into());
         }
+        if self.stealing_caught(person, trader, &item) {
+            self.refuse(crate::refusal::Refusal::CaughtStealing);
+            return Err("caught stealing".into());
+        }
         let shop = self.folk[trader].shop.as_mut().expect("shop");
         let item = shop.stock.take(0, idx).expect("item");
         let _ = self.folk[person].inventory.put(to, item, x, y);
-        let faction = self.folk[trader].faction.clone();
-        self.commit_crime(person, kenshi_ai::CrimeEnum::CrimeStealing, faction.as_deref());
-        self.arena.f[person].skills.train(kenshi_char::StatsEnumerated::StatThieving, 10.0, 1.0);
         Ok(())
     }
 
@@ -3851,11 +4711,32 @@ impl Sim {
         let Some(item) = self.folk[person].inventory.sections.get(from).and_then(|s| s.items.get(idx)).map(|p| p.item.clone()) else {
             return Err("no such item".into());
         };
-        let Some(shop) = self.folk[trader].shop.as_ref() else { return Err("not a trader".into()) };
+        if self.folk[trader].shop.is_none() {
+            return Err("not a trader".into());
+        }
+        // F042770 / F042775 refuse with F042740's lines (crate::refusal): out of trading range
+        // (F042701); caught selling stolen goods (F044501); goods illegal in the town to a
+        // trader who does not buy them (F044516); the shopkeeper can't afford it.
+        // (not ported) F042774's "Fence it anyway?" question before a risky sale
+        if !self.trading_range(person, trader) {
+            self.refuse(crate::refusal::Refusal::OutOfRange);
+            return Err("out of trading range".into());
+        }
+        if self.fencing_caught(trader, person, &item) {
+            self.refuse(crate::refusal::Refusal::CaughtSellingStolen);
+            return Err("caught selling stolen goods".into());
+        }
+        if !self.smuggling_ok(trader, person, &item) {
+            self.refuse(crate::refusal::Refusal::AttemptedSmuggling);
+            return Err("attempted smuggling".into());
+        }
+        let shop = self.folk[trader].shop.as_ref().expect("shop");
         // F042770 / F042775: what the player bought here sells back at its buying price
         let price = self.price(&item, shop.town, item.buyback != 0) * item.quantity as i32;
         if shop.money < price {
-            return Err(format!("the trader can't afford {} (c.{price}, has c.{})", item.name, shop.money));
+            let has = shop.money;
+            self.refuse(crate::refusal::Refusal::ShopkeeperCantAfford);
+            return Err(format!("the trader can't afford {} (c.{price}, has c.{has})", item.name));
         }
         // a full shop grows a row band for it ((stand-in) the game's trader grid scrolls)
         let sec = &shop.stock.sections[0];
@@ -3889,7 +4770,8 @@ impl Sim {
             .filter_map(|p| p.shop.as_ref().filter(|s| s.restock_at <= now).map(|s| (p.id, s.template.clone())))
             .collect();
         for (id, t) in due {
-            self.open_shop(id, &t);
+            // F036680 -> F036677(0): no special items
+            self.open_shop(id, &t, false);
         }
     }
 
@@ -3916,7 +4798,12 @@ impl Sim {
     /// weapon slot (none: unarmed) and the armour worn.
     pub fn equip(&mut self, id: usize) {
         let inv = &self.folk[id].inventory;
-        let weapon = inv.equipped().find(|i| i.kind == Some(kenshi_data::ItemType::Weapon)).cloned();
+        // the slot Task_EquipBestWeapon drew (crate::weapons; "" the bare hands), else the first
+        // weapon equipped
+        let weapon = match self.folk[id].drawn.as_deref() {
+            Some(s) => inv.section(s).and_then(|k| inv.sections[k].items.first()).map(|i| i.item.clone()).filter(|i| i.kind == Some(kenshi_data::ItemType::Weapon)),
+            None => inv.equipped().find(|i| i.kind == Some(kenshi_data::ItemType::Weapon)).cloned(),
+        };
         // (the worn backpack too: its modifiers, kenshi_combat::armour::BagMods)
         let armour: Vec<kenshi_char::inventory::Item> = inv.equipped().filter(|i| matches!(i.kind, Some(kenshi_data::ItemType::Armour | kenshi_data::ItemType::Container))).cloned().collect();
         let Some(race) = self.data.get(&self.race_record).cloned() else { return };
@@ -3976,12 +4863,48 @@ impl Sim {
     }
 
     fn order(&mut self, ids: &[usize], task: u16, target: Target, pos: [f32; 3]) {
+        self.order_picked(ids, task, target, pos, None);
+    }
+
+    /// F044462's destination for a building picked: itself, unless a gateway (vtable 0x3d8).
+    fn picked_destination(&self, b: usize) -> Option<crate::door_chains::Bld> {
+        let gateway = self.door_facts.gateway.get(b).copied().unwrap_or(false);
+        (!gateway).then_some(crate::door_chains::Bld::Placed(b))
+    }
+
+    /// @fn F044462
+    ///
+    /// An order (F039263), with the building the cursor picked (`picked`, a placement), sets
+    /// the character's destination (F044462): a picked building of its own (not a part, no
+    /// parent, +0x238 none) is the building (+0x420) unless it is a gateway (vtable 0x3d8:
+    /// none); else the target's building (its vtable 0x1d8); with neither, no building and the
+    /// gate code at the place (+0x440, F030336), which is kept otherwise.
+    fn order_picked(&mut self, ids: &[usize], task: u16, target: Target, pos: [f32; 3], picked: Option<usize>) {
+        let dest = match (picked, target) {
+            (Some(b), _) => Some(self.picked_destination(b)),
+            (None, Target::None) => None,
+            (None, _) => {
+                let chains = crate::door_chains::DoorChains { facts: &self.door_facts, gates: &self.gate_codes };
+                Some(ids.first().and_then(|&me| chains.target_building(me, &target)))
+            }
+        };
+        let place_code = (picked.is_none() && target == Target::None).then(|| self.nav.code_at(pos.map(|v| v * METRES)));
         for &id in ids {
             let Some(p) = self.folk.get_mut(id) else {
                 continue;
-            };            // the downed, and prisoners in their cage, take no orders (a slave let out does)
-            if p.down || p.prison.as_ref().is_some_and(|pr| !pr.out) {
+            };            // the downed, and prisoners in their cage, take no orders (a slave let out does);
+            // one playing dead does (F039205: an order to move gets it up)
+            if (p.down && !p.playing_dead) || p.prison.as_ref().is_some_and(|pr| !pr.out) {
                 continue;
+            }
+            if p.playing_dead {
+                p.stand_up = true;
+            }
+            if let Some(b) = dest {
+                p.dest_building = b;
+            }
+            if let Some(c) = place_code {
+                (p.dest_building, p.dest_code) = (None, c);
             }
             p.ai.orders = vec![Task {
                 task,
@@ -4014,8 +4937,12 @@ impl Sim {
     pub fn order_stop(&mut self, ids: &[usize]) {
         for &id in ids {
             let Some(at) = self.folk.get(id).map(|p| p.mover.position) else { continue };
+            // (assumption) a stop sets no destination (F044462 is the orders' to places and
+            // things): the one the last order set stays
+            let dest = (self.folk[id].dest_building, self.folk[id].dest_code);
             self.order(&[id], MOVING, Target::None, at);
             self.folk[id].ai.orders.clear();
+            (self.folk[id].dest_building, self.folk[id].dest_code) = dest;
         }
     }
 
@@ -4023,6 +4950,26 @@ impl Sim {
     /// section `from` item `idx` of `giver` into section `to` of `taker` at cell `at` (None: the
     /// first place it fits).
     pub fn transfer(&mut self, giver: usize, from: usize, idx: usize, taker: usize, to: usize, at: Option<(u32, u32)>) -> Result<(), String> {
+        // F042770 / F042775 (crate::refusal): two characters out of trading range (F042701),
+        // the drop's own checks; a money item (item function 14) into the player's side turns
+        // into cats (F043897) and is gone
+        if giver < self.folk.len() && taker < self.folk.len() && !self.trading_range(giver, taker) {
+            self.refuse(crate::refusal::Refusal::OutOfRange);
+            return Err("out of trading range".into());
+        }
+        if let Some(item) = self.inv(giver).and_then(|i| i.sections.get(from)).and_then(|s| s.items.get(idx)).map(|p| p.item.clone()) {
+            if self.is_money(&item) && self.folk.get(taker).is_some_and(|p| p.player) {
+                if let Some(g) = self.inv_mut(giver) {
+                    let _ = g.take(from, idx);
+                }
+                self.money_item(&item);
+                return Ok(());
+            }
+            if let Some(r) = self.drop_refusal(taker, to, &item) {
+                self.refuse(r);
+                return Err(r.text().into());
+            }
+        }
         // (law) the player's people taking from a town's or a shop's container: stealing
         if self.folk.get(taker).is_some_and(|p| p.player)
             && giver < crate::loot::BAG_OWNER
@@ -4122,7 +5069,13 @@ impl Sim {
 
     /// Order characters to a point (units): Moving (1).
     pub fn order_move(&mut self, ids: &[usize], to: [f32; 3]) {
-        self.order(ids, MOVING, Target::None, to);
+        self.order_move_picked(ids, to, None);
+    }
+
+    /// A move order with the building the cursor picked (`picked`, F045576 -> F039264 ->
+    /// F044462: the destination building).
+    fn order_move_picked(&mut self, ids: &[usize], to: [f32; 3], picked: Option<usize>) {
+        self.order_picked(ids, MOVING, Target::None, to, picked);
         // the mode's cap (CharMovement +0xbc): run uncapped, walk 15; the character's own move
         // speed limits it each tick
         let mode = if self.player_run {
@@ -4151,6 +5104,18 @@ impl Sim {
         }
     }
 
+    /// Orders 3 (sneak) and 4 (stop sneaking) to the player's people of `ids` (F039205: the
+    /// stealth flag +0xd4; 4 also has one lying in the body state 1 get up: playing dead ends).
+    pub fn set_sneak(&mut self, ids: &[usize], on: bool) {
+        for &i in ids {
+            if let Some(p) = self.folk.get_mut(i)
+                && p.player
+            {
+                p.sneaking = on;
+            }
+        }
+    }
+
     /// Pick someone up: the first character goes to them and lifts them over its left
     /// shoulder (a knocked-out person not already carried; the carrier's hands not full).
     pub fn order_pickup(&mut self, ids: &[usize], whom: usize) {
@@ -4167,14 +5132,16 @@ impl Sim {
     }
 
     /// Order the first of `ids` free to give `patient` first aid (Task_FirstAid): it walks
-    /// there and treats them ([`Sim::first_aid_tick`]).
+    /// there and treats them ([`Sim::first_aid_tick`]). Those with no medkit refuse (F039262,
+    /// crate::order_refusal).
     pub fn order_first_aid(&mut self, ids: &[usize], patient: usize) {
-        let Some(&id) = ids.iter().find(|&&i| self.folk.get(i).is_some_and(|p| !p.down && p.carrying.is_none())) else {
-            return;
-        };
         if self.folk.get(patient).is_none_or(|p| p.dead) {
             return;
         }
+        let free: Vec<usize> = ids.iter().copied().filter(|&i| self.folk.get(i).is_some_and(|p| !p.down && p.carrying.is_none())).collect();
+        let Some(&id) = self.refuse_orders(&free, crate::order_refusal::FIRST_AID, Target::Person(patient)).first() else {
+            return;
+        };
         if id != patient {
             let at = self.folk[patient].mover.position_units();
             self.order_move(&[id], at);
@@ -4186,6 +5153,8 @@ impl Sim {
     /// start (F031292: the crime, the victim's notice, the alarm) as it is lifted is
     /// crate::law's (`kidnaps_tick`).
     pub fn order_kidnap(&mut self, ids: &[usize], victim: usize) {
+        // (F039262) Lifting/Snatching Order (0xe1) refused without the carrying arm
+        let ids = &self.refuse_orders(ids, crate::order_refusal::LIFTING_SNATCHING_ORDER, Target::Person(victim))[..];
         self.order_pickup(ids, victim);
         if let Some(k) = ids.iter().copied().find(|&i| self.folk[i].pickup == Some(victim)) {
             self.law_state.kidnaps.retain(|&(a, _)| a != k);
@@ -4196,9 +5165,13 @@ impl Sim {
     /// @fn F031333
     ///
     /// Task_FirstAid each tick: a medic beside its patient (within 30 units, (assumption) the
-    /// reach) treats them with the kit in its inventory with the fewest charges left (F031039;
-    /// a robot repair kit for a robot) at its medic skill (x0.8 on itself) (F031038); the
-    /// kit's charges run down, a used-up kit leaves the stack. Done when everything is treated.
+    /// reach) treats them with the kit in its inventory with the fewest charges left (F031039)
+    /// at its medic skill (x0.8 on itself) (F031038); the kit's charges run down, a used-up kit
+    /// leaves the stack. Its robot mode (+0x78, F031333): on from the start for a robot race's
+    /// patient; else turned on once the flesh is done (F031038's second pass) or with no first
+    /// aid kit left: then a robot repair kit ("item function" 12) at the robotics skill treats
+    /// the robotic parts (F040454: a robot race's, or a part with a robotic limb on). Done when
+    /// the robot pass finishes, or in robot mode with no robot kit.
     pub fn first_aid_tick(&mut self, dt: f32) {
         for id in 0..self.folk.len() {
             let Some(patient) = self.folk[id].first_aid else { continue };
@@ -4223,8 +5196,15 @@ impl Sim {
             }
             // the patient remembers who saved it (LT_MY_LIFESAVER)
             self.remember(patient, id, crate::dialogue::LT_MY_LIFESAVER);
+            // robot mode for this patient (a robot race's from the start)
+            if self.folk[id].first_aid_robot.is_some_and(|w| w != patient) {
+                self.folk[id].first_aid_robot = None;
+            }
+            if self.arena.f[patient].body.robot {
+                self.folk[id].first_aid_robot = Some(patient);
+            }
+            let robot = self.folk[id].first_aid_robot == Some(patient);
             // the kit: the medical kit with the fewest charges left (F031039)
-            let robot = false;
             let kit_at = self.folk[id]
                 .inventory
                 .sections
@@ -4234,13 +5214,29 @@ impl Sim {
                 .filter_map(|(s, i, p)| p.item.medkit.filter(|k| k.robot == robot && 0.0 < k.charges).map(|k| (s, i, k)))
                 .min_by(|x, y| x.2.charges.total_cmp(&y.2.charges));
             let kit = kit_at.map(|(_, _, k)| kenshi_char::medical::Kit { quality: k.quality, robot: k.robot });
-            let mut skill = self.arena.f[id].level(kenshi_char::StatsEnumerated::StatMedic);
+            // no kit: a player's medic turns to robot mode (none there either: done)
+            if kit.is_none() && self.folk[id].player {
+                if robot {
+                    self.folk[id].first_aid = None;
+                    self.folk[id].first_aid_robot = None;
+                } else {
+                    self.folk[id].first_aid_robot = Some(patient);
+                }
+                continue;
+            }
+            let mut skill = self.arena.f[id].level(if robot { kenshi_char::StatsEnumerated::StatRobotics } else { kenshi_char::StatsEnumerated::StatMedic });
             if id == patient {
                 skill *= 0.8;
             }
             let player = self.folk[id].player;
             let c = self.first_aid_c;
-            let r = self.arena.f[patient].medical.first_aid(skill, kit, player, robot, &c, dt);
+            let race_robot = self.arena.f[patient].body.robot;
+            let mut r = self.arena.f[patient].medical.first_aid(skill, kit, player, robot, race_robot, &c, dt);
+            // the flesh done: the robot pass next (F031038 returns the mode it was in)
+            if r.done && !robot {
+                r.done = false;
+                self.folk[id].first_aid_robot = Some(patient);
+            }
             if let Some((s, i, _)) = kit_at
                 && 0.0 < r.drained
             {
@@ -4259,6 +5255,7 @@ impl Sim {
             }
             if r.done {
                 self.folk[id].first_aid = None;
+                self.folk[id].first_aid_robot = None;
                 // a medic of the world goes back to what its package has it do
                 if !self.folk[id].player {
                     self.folk[id].ai.orders.clear();
@@ -4347,10 +5344,11 @@ impl Sim {
     /// when it strips the body (F031331: +0x81, a body not of the player's faction; +0x83 clear,
     /// the looter's hunger cap, F039188, 2.8 or more) the rest again, the armour worn (mode 3)
     /// and the backpack again; then it is done.
+    /// At the end the looter's squad tags the body ST_HAS_BEEN_LOOTED (F040863 with 6).
     /// (not ported) F031331's other tests of +0x81 (Character +0x5bc set: strips; the
     /// looter's AI +0x28 object's +0x90 above 0: does not) and of +0x83 (the looter's squad of
     /// type 8); the crime of looting when seen and the "is butchering" message for the player's
-    /// animals; the end's F040863 (looter, body, 6).
+    /// animals.
     pub fn looting_tick(&mut self, dt: f32) {
         for id in 0..self.folk.len() {
             let Some((target, t)) = self.folk[id].loot else { continue };
@@ -4409,6 +5407,9 @@ impl Sim {
                     self.loot_bag(target, id);
                 }
                 self.looted_by.insert((id, target));
+                // the end: my squad tags the body ST_HAS_BEEN_LOOTED (F040863 with 6), what
+                // isSubjectInInventory (F038631) reads
+                self.tag_short(id, target, kenshi_ai::PerceptionShortTerm::StHasBeenLooted);
                 self.folk[id].loot = None;
                 self.folk[id].rethink = true;
                 if std::env::var("KENSHI_LOOT_DEBUG").is_ok() {
@@ -4460,6 +5461,15 @@ impl Sim {
         false
     }
 
+    /// The AI state flags of person `id` (AI +0x200, crate::state_flags): carried, held in a cage
+    /// or on a post (its functionality's "restrains movement"), the legs collapsed.
+    pub fn state_flags(&self, id: usize) -> u32 {
+        let p = &self.folk[id];
+        let held = p.prison.as_ref().filter(|c| !c.out).and_then(|c| self.furn.get(c.cage)).map(|f| crate::state_flags::restrains_movement(&self.data, &f.record));
+        let prone = !p.down && !p.dead && self.arena.f.get(p.id).is_some_and(|f| f.prone());
+        crate::state_flags::state_flags(p.race.is_some(), p.carried_by.is_some(), held, prone)
+    }
+
     /// (testing) Knock someone out where they stand.
     pub fn knock_out(&mut self, id: usize) {
         let t = self.t;
@@ -4489,6 +5499,7 @@ impl Sim {
         stand_on_ground(&mut p.mover.position, &mut self.terrain, &self.nav);
         f.mover.position = p.mover.position;
         p.getting_up = get_up_time(len, f.prone());
+        order_get_up(p, f.body.animal, f.prone());
         p.rethink = true;
     }
 
@@ -4569,23 +5580,34 @@ impl Sim {
     /// tab's formation option), its
     /// first member leading, turned from -x to the way from the group's middle to the point as
     /// F030760 turns a platoon's; each member's spot goes onto the navmesh.
+    /// The building clicked goes with every member's spot (F045573 passes it on, F045576).
+    /// (stand-in) The building whose interior holds the place clicked, as the cursor's pick
+    /// (the building under it) is not passed down here.
     pub fn order_move_squad(&mut self, ids: &[usize], to: [f32; 3]) {
+        let picked = kenshi_world::interior::building_at(&self.inner, to);
         for (i, spot) in self.squad_spots(ids, to) {
-            self.order_move(&[i], spot);
+            self.order_move_picked(&[i], spot, picked);
         }
     }
 
     /// The move order held on the cursor: each character's standing move order (and the step
     /// under way) takes its new spot in the formation without stopping; one with no move order
     /// is ordered afresh.
+    /// A standing move order redirected sets its destination again (F039264 -> F044462).
     pub fn steer_move_squad(&mut self, ids: &[usize], to: [f32; 3]) {
+        let picked = kenshi_world::interior::building_at(&self.inner, to);
         for (i, spot) in self.squad_spots(ids, to) {
-            let p = &mut self.folk[i];
-            let ordered = p.ai.orders.first().is_some_and(|o| o.task == MOVING && o.target == Target::None);
-            if !ordered || p.down {
-                self.order_move(&[i], spot);
+            let ordered = self.folk[i].ai.orders.first().is_some_and(|o| o.task == MOVING && o.target == Target::None);
+            if !ordered || self.folk[i].down {
+                self.order_move_picked(&[i], spot, picked);
                 continue;
             }
+            let dest = match picked {
+                Some(b) => (self.picked_destination(b), self.folk[i].dest_code),
+                None => (None, self.nav.code_at(spot.map(|v| v * METRES))),
+            };
+            let p = &mut self.folk[i];
+            (p.dest_building, p.dest_code) = dest;
             p.ai.orders[0].pos = spot;
             if let Some(q) = p.ai.queue.first_mut()
                 && q.task == MOVING
@@ -4789,9 +5811,14 @@ impl Sim {
         }
         // the turrets and who mans them (crate::turrets)
         self.sync_turrets();
+        // whose race each one's equipment sections answer to (crate::refusal)
+        self.sync_wearers();
         let hunger_c = self.hunger_c;
         let hunger_caps = self.hunger_caps();
         prof.mark("sim: pre: turrets, hunger");
+        // who is on screen (Character +0x1a9, F039194)
+        self.screen_tick();
+        let screen = self.screen_view();
         // what target scoring reads of each (kenshi_combat::arena::Targeting)
         for id in 0..self.folk.len() {
             let crippled = self.limb_lost(id, 2) || self.limb_lost(id, 3) || (self.limb_lost(id, 0) && self.limb_lost(id, 1));
@@ -4860,7 +5887,7 @@ impl Sim {
         // (the refineries and crafting benches are ProductionBuilding / CraftingBuilding, as
         // F038257 makes them by function: vtable 0x2f8 set)
         let machine_of = |f: i32| f == 4 || f == 10;
-        for (k, b) in self.boxes.iter().enumerate() {
+        for (k, b) in self.boxes.iter().enumerate().filter(|(_, b)| !b.gone) {
             stores.push((crate::loot::BOX_OWNER + k, by(b.at.position), has_food(&b.inventory)));
             let town = self.placed_town.get(b.at.placement).copied().flatten().or_else(|| current_town(&self.towns, b.at.position, None));
             let owner = town.and_then(|t| self.towns[t].faction.clone()).or_else(|| {
@@ -4933,6 +5960,21 @@ impl Sim {
         // in kept (F044467, crate::gate_codes)
         self.gate_codes_tick();
         self.keep_areas();
+        self.refresh_door_facts();
+        self.player_interiors_sync();
+        // Task_UseBed's start for the player's people planned into a town bed (crate::bed_rental)
+        self.use_bed_tick();
+        // F044300 -> F044299: two of the manager's list (+0x170) think at once
+        for _ in 0..2 {
+            if let Some(i) = self.rethinks.pop_front()
+                && let Some(p) = self.folk.get_mut(i)
+            {
+                p.rethink = true;
+            }
+        }
+        // the sensor updates of this tick's thinks (F036928 -> CharSensor::tick F046551 ->
+        // update F046548): the aggressors list emptied, then the witness calls
+        self.sensor_witness_pass(tick);
         prof.mark("sim: pre: gate codes");
         let placed_town = self.placed_town.clone();
         // each town's gateways (F038707 keeps a character within 300 units of one in that town):
@@ -4954,6 +5996,7 @@ impl Sim {
             .boxes
             .iter()
             .enumerate()
+            .filter(|(_, b)| !b.gone)
             .filter(|(_, b)| {
                 self.data
                     .get(&b.at.record)
@@ -4975,8 +6018,12 @@ impl Sim {
         let (day, hour_now) = self.day_hour();
         // F040015: everyone else's built-in goals: Self preservation (urgent, priority 1) and
         // its race's "AI Goals" (F036828: "Heal my legs when crippled", animals' feeding, ...),
-        // by race. (not ported) Idleness's own entry (the task system idles anyway) and the
-        // faction's "AI Goals" for a character without its own (Character +0x210 unidentified).
+        // by race. (not ported) Each goal is made by the AI's task repertoire (+0x2a8,
+        // TaskRepertoire::create F030716 makes none of a task its repertoire does not offer,
+        // vfunc 8), whose mask bits are not settled here (animals' Eat corpse is 0x61, without
+        // the bit taken as the animal one); Idleness's own entry (the task system idles
+        // anyway) and the faction's "AI Goals" for a character without its own (Character
+        // +0x210 unidentified).
         prof.mark("sim: pre: shops");
         let mut race_goals: HashMap<String, [Vec<Task<Target>>; 4]> = HashMap::new();
         // (each one's race as it is drawn, `race_of`)
@@ -5008,8 +6055,45 @@ impl Sim {
         let temp_enemies = self.temp_enemies();
         // each furniture's function (BUILDING "function"), for who sits on a chair (crate::crowd)
         let furn_functions: Vec<i32> = self.furn.iter().map(|f| f.function).collect();
+        // the buildings with an interior (F047537's +0x1f0 test: Building::registerWithTown,
+        // F037785, makes it for a record with an "interior" list, ruin or not) that are no
+        // wall (vtable 0x2c8, WallBuilding: "links together")
+        let interior_buildings: Vec<usize> = (0..self.placed.len())
+            .filter(|&i| {
+                self.data
+                    .get(&self.placed[i].building)
+                    .is_some_and(|r| !r.refs("interior").is_empty() && !r.bools.get("links together").copied().unwrap_or(false))
+            })
+            .collect();
+        // the player's buildings with an interior (as `interior_buildings`, F037785 for each
+        // placed one) and the outpost each is of; the building of the player's each one is in
+        let player_houses: Vec<(usize, Option<usize>)> = (0..self.buildings.len())
+            .filter(|&k| {
+                let b = &self.buildings[k];
+                b.confirmed
+                    && self
+                        .data
+                        .get(&b.record)
+                        .is_some_and(|r| !r.refs("interior").is_empty() && !r.bools.get("links together").copied().unwrap_or(false))
+            })
+            .map(|k| (k, self.buildings[k].outpost))
+            .collect();
+        let inside_player: Vec<Option<usize>> = self.folk.iter().map(|p| if p.away { None } else { self.player_interiors.building_at(p.mover.position_units()) }).collect();
+        let house_at: Vec<[f32; 3]> = self.buildings.iter().map(|b| b.at).collect();
+        let outpost_at = self.outposts.clone();
+        // the use nodes' reservations lapse (F037743)
+        let hours_gone = self.hours_gone();
+        for r in self.node_reserved.iter_mut() {
+            kenshi_world::nodes::lapse_use_nodes(r, hours_gone);
+        }
+        // the loaded zones goTo reads (F040653): their groups (F051571) and the zones whose
+        // navmesh is in; none loaded (a run with no one to load them round): every zone as one
+        self.manager.area = (!self.live_zones.is_empty()).then(|| kenshi_world::navmesh::LoadedArea::new(self.live_zones.keys().copied(), self.nav.tiles.iter().copied()));
+        // the AI state flags (crate::state_flags): carried, held in a cage or on a post (its
+        // functionality's "restrains movement"), the legs collapsed
+        let state_flags: Vec<u32> = (0..self.folk.len()).map(|i| self.state_flags(i)).collect();
         let Sim {
-            data: _,
+            data,
             general,
             approach,
             arena,
@@ -5019,7 +6103,9 @@ impl Sim {
             door_states,
             folk,
             furn,
-            furniture_approach,
+            furniture_approach: _,
+            use_nodes,
+            node_reserved,
             inner,
             inside_point,
             manager,
@@ -5039,18 +6125,30 @@ impl Sim {
             law_state,
             boxes,
             raid_state,
+            camp_state,
+            weapons_view,
+            town_work_view,
+            light_state,
             jobs_state,
             talk_view,
             gate_codes,
+            door_facts,
+            door_points,
+            barrier_of,
+            cells,
+            live_zones,
+            placed_town,
+            rethinks,
             ..
         } = self;
         prof.mark("sim: pre: temp enemies");
         let now = t as f64 / hour_secs;
         let positions: Vec<[f32; 3]> = folk.iter().map(|p| p.mover.position_units()).collect();
         let downs: Vec<bool> = folk.iter().map(|p| p.down).collect();
+        let mouths: Vec<bool> = folk.iter().map(|p| p.race.is_some() && p.mouth.is_some()).collect();
         let folk_away: Vec<bool> = folk.iter().map(|p| p.away).collect();
         // what the sensor reads of each (F046498's target, F046538's noise, crate::law)
-        let noises: Vec<crate::law::Noise> = folk.iter().map(|p| crate::law::noise(p, &arena.f[p.id], law_state.weather.get(p.id).copied().unwrap_or_default())).collect();
+        let noises: Vec<crate::law::Noise> = folk.iter().map(|p| crate::law::noise(p, &arena.f[p.id], law_state)).collect();
         // (crate::disguise, F046494) one disguised passes as its disguise's faction, a slave as
         // its owners'
         let factions: Vec<Option<String>> = folk
@@ -5058,8 +6156,10 @@ impl Sim {
             .map(|p| p.disguised.clone().or_else(|| p.slave.as_ref().filter(|s| s.state == crate::slavery::IS_SLAVE).map(|s| s.faction.clone())).or_else(|| p.faction.clone()))
             .collect();
         let internal: Vec<[f32; 3]> = folk.iter().map(|p| p.mover.position).collect();
-        // (stand-in for the squad's target squad, F038606's first exception, not ported) each
-        // squad's fights: those its people fight and those fighting them; a squad mate knows of
+        // the town each stands in (Character vtable 0x78, F039145), for F038606's first exception
+        let folk_towns: Vec<Option<usize>> = folk.iter().map(|p| p.town).collect();
+        // (stand-in for the squad's target squad, F044506's Assault / Attacking Squad finder,
+        // not ported: no goal here hands a squad a target squad) each squad's fights: those its people fight and those fighting them; a squad mate knows of
         // them too
         let mut squad_fights: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, q) in folk.iter().enumerate() {
@@ -5176,6 +6276,7 @@ impl Sim {
                 Some((c, current_town(towns, furn.get(c)?.position, None)?))
             })
             .collect();
+        let in_cage: Vec<bool> = folk.iter().map(|p| p.prison.as_ref().is_some_and(|pr| !pr.out)).collect();
         let disposals: Vec<(usize, Option<usize>)> = furn
             .iter()
             .enumerate()
@@ -5201,39 +6302,16 @@ impl Sim {
         //
         // Each one's aggression flag (Character +0x2b0: isAggressionTowards, conditions 16 / 39,
         // and Self preservation's score F038603), set each update of the character (F039255):
-        // one of its AI's aggressors (the AI's +0x78 list: those melee-attacking it, whose count
-        // is iAmBeingMeleeAttacked general, F033835, and which F039210 also hands the
-        // attackers-of finder) within 40 units (1600 squared, in 3D), standing (+0xe0 under 3),
+        // one of its AI's aggressors (the AI's +0x78 list, whose count is iAmBeingMeleeAttacked
+        // general, F033835, and which F039210 also hands the attackers-of finder) within 40 units (1600 squared, in 3D), standing (+0xe0 under 3),
         // in no bed or cage (+0x2f8 0), not getting up (+0x278) and not carried (+0x3d4).
-        // (assumption) The list, whose writer is not found, taken as those whose fight is on it
-        // (their focus or combat target, not running off through the fight) and those whose
-        // plan's Attacking step is on it; none in a region cut off from it (F038557: its gate
-        // code and mine, F044467 / F044464, differ and are not openly joined, F030342; crate::
-        // gate_codes). F038603 reads the list too: one within 181 units
-        // (33000 squared) whose state +0x1a0 +0xa0 is above 0 ((assumption) taken as its being
-        // in a fight on someone).
-        let mut aggressors: Vec<Vec<usize>> = vec![Vec::new(); folk.len()];
-        for i in 0..folk.len() {
-            let f = &arena.f[i];
-            if f.active
-                && !f.ordered_away
-                && !folk[i].down
-                && let Some(v) = f.focus.or(f.combat.target)
-                && v < folk.len()
-                && v != i
-            {
-                aggressors[v].push(i);
-            }
-            if let Some(s) = folk[i].ai.queue.first()
-                && s.task == ATTACKING
-                && let Target::Person(v) = s.target
-                && v < folk.len()
-                && v != i
-                && !aggressors[v].contains(&i)
-            {
-                aggressors[v].push(i);
-            }
-        }
+        // The list is the sensor's kept one (`Person::aggressors`: crate::law's witness, F039340,
+        // and the victim's notice, F039209; emptied at each sensor update, F046548); none in a
+        // region cut off from it (F038557: its gate code and mine, F044467 / F044464, differ and
+        // are not openly joined, F030342; crate::gate_codes). F038603 reads the list too: one
+        // within 181 units (33000 squared) whose state +0x1a0 +0xa0 is above 0 ((assumption)
+        // taken as its being in a fight on someone).
+        let aggressors: Vec<Vec<usize>> = folk.iter().map(|p| p.aggressors.iter().copied().filter(|&a| a < folk.len()).collect()).collect();
         let aggressive: Vec<bool> = (0..folk.len()).map(|i| arena.f[i].active && !arena.f[i].ordered_away && fight_target[i].is_some()).collect();
         let aggression: Vec<bool> = (0..folk.len())
             .map(|me| {
@@ -5272,13 +6350,40 @@ impl Sim {
                 }
             })
             .collect();
+        let person_reach: Vec<(f32, bool)> = proximity.iter().zip(folk.iter()).map(|(s, p)| (s.radius, p.carried_by.is_some() || p.down || p.dead)).collect();
+        // whose plans aim at each furniture (F028562's registry, `View::aimers`)
+        let mut aimers: Vec<Vec<usize>> = vec![Vec::new(); furn_functions.len()];
+        for p in folk.iter().filter(|p| !p.dead) {
+            let aims = p.ai.orders.iter().map(|s| s.target).chain(p.ai.current.as_ref().map(|c| c.target)).chain(p.ai.queue.iter().map(|s| s.target));
+            for t in aims {
+                if let Target::Furniture(f) = t
+                    && let Some(a) = aimers.get_mut(f)
+                    && !a.contains(&p.id)
+                {
+                    a.push(p.id);
+                }
+            }
+        }
+        // the platoons' member counts (the platoon's +0x58, F046508's test)
+        let mut platoon_size: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for q in folk.iter() {
+            if let Some(pl) = q.platoon {
+                *platoon_size.entry(pl).or_default() += 1;
+            }
+        }
         prof.mark("sim: setup");
-        // think once a second, staggered by person
+        // (the two of the manager's list served this frame were marked before the sensor pass)
+        // think once a second, staggered by person; between thinks the body's and AI's updates
+        // when a step ended, a plan ended or a step waits to start (F036910 / F036917)
         for p in folk.iter_mut() {
-            if tick % 60 != (p.id as u64 * 7) % 60 && !p.rethink {
+            let scheduled = tick % 60 == (p.id as u64 * 7) % 60 || p.rethink;
+            if !scheduled && !p.ai.pending_check && !p.ai.ended && !p.ai.unstarted() {
                 continue;
             }
             p.rethink = false;
+            // a check between thinks (F036907) leaves the sensor as it was: what it senses is
+            // the think's
+            let kept = (!scheduled).then(|| (p.near.clone(), p.sensed.clone(), p.sensor_enemies));
             if p.down || p.getting_up > 0.0 || p.away {
                 // still somewhere: the knocked out carried out of a building are out of it
                 if p.down && !p.away {
@@ -5303,7 +6408,7 @@ impl Sim {
                 indoors: p.inside.is_some(),
                 flag_1e0: false,
                 out: false,
-                light: dl,
+                light: light_state.of(p.id, dl),
                 has_78: false,
             };
             let range = vision_range(vision_mult, false, dl);
@@ -5311,9 +6416,23 @@ impl Sim {
             p.near = crate::crowd::proximity(p.id, &proximity, range);
             let mine = p.faction.as_ref().map(|f| &relations[f]);
             let mut known: Vec<Known<usize>> = vec![];
+            // F038606's first exception: my squad's home town (F044526 +0x30, as the View's
+            // `home_town`)
+            let my_home_town = homeless_home.get(&p.id).copied().or_else(|| p.home.and_then(|h| placed_town.get(h).copied().flatten()));
             let mut enemies = 0;
+            // F046548 -> F046508: one of the player's squads' members updating (crate::law
+            // `GroupSense`), then those its squad saw are candidates however far (F046600)
+            let group = if p.player && scheduled { p.platoon } else { None };
+            if let Some(pl) = group {
+                law_state.group_sense.entry(pl).or_default().member_update(p.id, platoon_size.get(&pl).copied().unwrap_or(0));
+            }
+            let dt_sensor = t - p.sensor_at;
+            if scheduled {
+                p.sensor_at = t;
+            }
             for (q, &at) in positions.iter().enumerate() {
-                if q == p.id || (at[0] - me[0]).hypot(at[2] - me[2]) > range {
+                let group_seen = group.is_some_and(|pl| law_state.group_sense.get(&pl).is_some_and(|g| g.seen.contains_key(&q)));
+                if q == p.id || (!group_seen && (at[0] - me[0]).hypot(at[2] - me[2]) > range) {
                     if q != p.id && std::env::var("TOWN_FIGHT_DEBUG").is_ok_and(|w| w == p.id.to_string()) && factions[q] != p.faction {
                         eprintln!("  {} out of range of {q}: {:.0} > {range:.0}, me {me:?} at {at:?}", p.id, (at[0] - me[0]).hypot(at[2] - me[2]));
                     }
@@ -5332,13 +6451,50 @@ impl Sim {
                     sneaking: n.sneaking && !n.fighting,
                     moving: n.speed > 1.0,
                     stealth: n.stealth,
-                    light: dl,
+                    light: light_state.of(q, dl),
                 };
+                // F046498 asks for both one's light (+0xdc)
+                if kenshi_ai::perception::wants_light(&observer, &target) {
+                    light_state.ask(&[p.id, q]);
+                }
                 let d2 = (at[0] - me[0]).powi(2) + (at[1] - me[1]).powi(2) + (at[2] - me[2]).powi(2);
                 // (crate::law) the line of sight (F046499) for those F046539 casts it to; the
                 // noise (F046538)
-                let seen = sees(&observer, &target, dl) && crate::law::in_sight(&arena.obstacles, &noises[p.id], me, n, at);
-                if !seen && !(p.bed.is_none() && crate::law::hear_roll(p.id, q, t, &noises[p.id], d2, n, |b| crate::law::building_open_in(door_states, b))) {
+                // F046539: one my squad saw (GroupSense, vtable 0) is seen within twice the
+                // vision range (3D), not otherwise tested
+                let seen = if group_seen {
+                    d2 < (range * 2.0).powi(2)
+                } else {
+                    sees(&observer, &target, dl) && crate::law::in_sight(&arena.obstacles, &noises[p.id], me, n, at)
+                };
+                // (crate::law) asleep in a bed: the whole radius, on a coin flip; doubled for one
+                // noticed (the entry's +0x3c, F046538)
+                let noticed = p.notice.iter().any(|e| e.0 == q && 0.0 < e.1);
+                let heard = !seen && {
+                    let (heard, woke) = crate::law::hear(p.id, q, t, &noises[p.id], d2, n, noticed, |b| crate::law::building_open_in(door_states, b));
+                    if woke {
+                        law_state.woke.push((p.id, q));
+                    }
+                    heard
+                };
+                if scheduled {
+                    // F046546: my squad's GroupSense told (vtable 0x10 seen, 0x18 heard), then
+                    // the entry's notice clock run down
+                    if let Some(g) = group.and_then(|pl| law_state.group_sense.get_mut(&pl)) {
+                        if seen {
+                            g.seen.insert(q, 2);
+                        }
+                        if heard {
+                            g.heard.insert(q, 2);
+                        }
+                    }
+                    if let Some(e) = p.notice.iter_mut().find(|e| e.0 == q)
+                        && 0.0 < e.1
+                    {
+                        e.1 -= dt_sensor;
+                    }
+                }
+                if !seen && !heard {
                     if std::env::var("TOWN_FIGHT_DEBUG").is_ok_and(|w| w == p.id.to_string())
                         && factions[q] != p.faction
                     {
@@ -5374,6 +6530,7 @@ impl Sim {
                     carried: false,
                     lying: downs[q],
                     ally: !hostile,
+                    in_my_home_town: my_home_town.is_some() && folk_towns[q] == my_home_town,
                     squad_target: false,
                     swinging_at_me: false,
                     leash: LeashTarget {
@@ -5435,6 +6592,7 @@ impl Sim {
                     carried: false,
                     lying: downs[q],
                     ally: !hostile,
+                    in_my_home_town: my_home_town.is_some() && folk_towns[q] == my_home_town,
                     squad_target: false,
                     swinging_at_me: false,
                     leash: LeashTarget { position: e.1, helpless: downs[q], fighting_toward_me: false },
@@ -5442,6 +6600,8 @@ impl Sim {
                 true
             });
             known.extend(remembered);
+            // an entry forgotten takes its notice clock with it
+            p.notice.retain(|e| p.sensed.iter().any(|k| k.0 == e.0));
             // the hold stance gives one of the player's people the goal Attacking enemies
             // (F039205 order 0xc -> F036811: added by classification, 3, priority 1, hours 0-100,
             // unless held, F036802; F036801 takes it away with the stance), so it goes for
@@ -5529,6 +6689,7 @@ impl Sim {
                         carried: false,
                         lying: false,
                         ally: false,
+                        in_my_home_town: my_home_town.is_some() && folk_towns[e] == my_home_town,
                         squad_target: true,
                         swinging_at_me: false,
                         leash: LeashTarget { position: at, helpless: false, fighting_toward_me: false },
@@ -5606,8 +6767,10 @@ impl Sim {
             };
             let mut v = View {
                 me: p.id,
+                state_flags: state_flags.get(p.id).copied().unwrap_or(crate::state_flags::HUMAN),
                 home: p.home,
                 pos: p.mover.position_units(),
+                moving: crate::loot::is_moving(&p.mover),
                 nodes: general,
                 approach,
                 owners,
@@ -5616,8 +6779,11 @@ impl Sim {
                 town: p.town,
                 destination: p.destination,
                 positions: &positions,
+                reach: &person_reach,
                 furniture: furn,
-                furniture_approach,
+                use_nodes,
+                reserved: node_reserved,
+                using: p.bed.or(p.operating),
                 operators,
                 bars,
                 placed_at,
@@ -5631,12 +6797,16 @@ impl Sim {
                 home_area: p.home.and_then(|h| placed_town.get(h).copied().flatten()).map(|t| (towns[t].position, towns[t].radius())),
                 leader: p.role == 5,
                 legs_hurt: arena.f[p.id].medical.parts.iter().any(|q| q.kind == 1 && q.health() < q.max_health()),
+                getting_up: p.getting_up > 0.0,
+                maturity: arena.f[p.id].body.maturity,
+                stance: if p.down { 3 } else if arena.f[p.id].prone() { 2 } else { 0 },
                 has_medkit: p.inventory.sections.iter().any(|s| s.items.iter().any(|i| i.item.medkit.is_some())),
                 in_bed: p.bed,
                 woke_at: p.woke_at,
                 start_hour,
                 doors: door_states,
                 bed_taken,
+                aimers: &aimers,
                 known: &known,
                 enemies,
                 free_will: !p.player,
@@ -5649,6 +6819,9 @@ impl Sim {
                 talk_view,
                 talk: kenshi_ai::planner::TalkEvents { plan: p.ai.talk_event, ..Default::default() },
                 raid: &raid_state.view,
+                camp: &camp_state.view,
+                weapons: weapons_view,
+                town_work: town_work_view,
                 hold: if p.stance.hold { p.hold_at } else { None },
                 turrets: &turrets,
                 turret_taken: &turret_taken,
@@ -5656,10 +6829,12 @@ impl Sim {
                 store_info: &store_info,
                 package_town: package_towns.get(p.id).copied().flatten(),
                 animal: p.race.is_some(),
-                has_food: p.inventory.sections.iter().chain(p.inventory.bag().into_iter().flat_map(|b| b.sections.iter())).any(|s| s.items.iter().any(|i| i.item.food.is_some())),
+                has_food: p.inventory.sections.iter().chain(p.inventory.bag().into_iter().flat_map(|b| b.sections.iter())).any(|s| s.items.iter().any(|i| i.item.food.is_some()))
+                    || (p.race.is_some() && p.mouth.is_some()),
                 hunger: (arena.f[p.id].medical.hunger.level, arena.f[p.id].medical.hunger.queued),
                 ignored: p.ignored.iter().map(|i| i.0).collect(),
                 downs: &downs,
+                mouths: &mouths,
                 protect: [protect_any, protect_close],
                 allies_fighting,
                 obedient,
@@ -5668,6 +6843,7 @@ impl Sim {
                 carrying_dead: p.carrying.is_some_and(|w| dead[w]),
                 corpses: &corpses,
                 caged: &caged,
+                in_cage: &in_cage,
                 disposals: &disposals,
                 town_factions: &town_factions,
                 home_town: homeless_home.get(&p.id).copied().or_else(|| p.home.and_then(|h| placed_town.get(h).copied().flatten())),
@@ -5676,6 +6852,8 @@ impl Sim {
                 ditch_to: if carries_loot(p) { ditch_candidates(p, &storages, boxes, towns, &placed_town, &stores) } else { vec![] },
                 store_state: &store_state,
                 gate_spots: &gate_spots,
+                door_points,
+                doorways: crate::door_chains::DoorChains { facts: door_facts, gates: gate_codes },
                 search_town: p.town.or_else(|| {
                     let me = p.mover.position_units();
                     let d2 = |q: [f32; 3]| (q[0] - me[0]).powi(2) + (q[1] - me[1]).powi(2) + (q[2] - me[2]).powi(2);
@@ -5690,6 +6868,21 @@ impl Sim {
                 factions: &factions,
                 my_faction: p.faction.clone(),
                 mine,
+                interior_buildings: &interior_buildings,
+                ransack_kept: if p.ai.current.as_ref().is_some_and(|c| c.task == RANSACKING_TOWN) {
+                    p.ai.queue.iter().find(|s| s.task == ENTERING_BUILDING).and_then(|s| match s.target {
+                        Target::Placed(_) | Target::Building(_) => Some(s.target),
+                        _ => None,
+                    })
+                } else {
+                    None
+                },
+                my_outpost: {
+                    let (me, r) = (p.mover.position_units(), kenshi_world::town::radius(1, 1.0));
+                    (0..outpost_at.len()).find(|&o| (outpost_at[o][0] - me[0]).hypot(outpost_at[o][2] - me[2]) < r)
+                },
+                player_houses: &player_houses,
+                inside_player: inside_player[p.id],
             };
             if std::env::var("TOWN_FIGHT_DEBUG").is_ok_and(|w| w == p.id.to_string()) {
                 let pos = v.pos;
@@ -5719,18 +6912,41 @@ impl Sim {
             if let Ok(w) = std::env::var("KENSHI_PLAN_DEBUG")
                 && let [who, task, b] = w.split(':').collect::<Vec<_>>()[..]
                 && who == p.id.to_string()
-                && let (Ok(task), Ok(b)) = (task.parse::<u16>(), b.parse::<usize>())
+                && let (Ok(task), Some(b)) = (task.parse::<u16>(), b.parse::<usize>().ok().or((b == "none").then_some(usize::MAX)))
             {
                 let pos = v.pos;
                 let mut pl = kenshi_ai::planner::Planner::new(&mut v, kenshi_ai::planner::Repertoire::Human);
-                let r = pl.plan(task, Target::Building(b), pos);
+                let r = pl.plan(task, if b == usize::MAX { Target::None } else { Target::Building(b) }, pos);
                 eprintln!(
                     "plan {task} on {b}: {:?}; nodes {:?}",
                     r.as_ref().map(|plan| plan.iter().map(|&n| (pl.nodes[n].task, pl.nodes[n].target, pl.nodes[n].score)).collect::<Vec<_>>()),
                     pl.nodes.iter().map(|n| (n.task, n.target, n.score, n.branches.iter().map(|b| b.0).collect::<Vec<_>>())).collect::<Vec<_>>()
                 );
             }
-            p.ai.think(&mut v);
+            kenshi_ai::task_system::DEBUG_WHO.store(p.id, std::sync::atomic::Ordering::Relaxed);
+            // the body's update first (F036910): a plan that ended let go (F036902), a step
+            // that ended or a goal step reached (F036909 -> F036907); then the AI's (F036917:
+            // the check counter reset, a new decision asked for with nothing running or no
+            // goal, a step not started checked again); then the think (F044300's order)
+            p.ai.plan_ended(&mut v);
+            if p.ai.pending_check {
+                if scheduled && std::env::var("KENSHI_QUEUE_DEBUG").is_ok() {
+                    eprintln!("queue: t {now:.1} person {}: step check before the think, queue {:?}", p.id, p.ai.queue.iter().map(|q| q.task).collect::<Vec<_>>());
+                }
+                p.ai.step_ended(&mut v);
+            }
+            p.ai.ai_update(&mut v);
+            if scheduled {
+                p.ai.think(&mut v);
+            }
+            if std::mem::take(&mut p.ai.rethink_asked) && rethinks.len() < 0x97 && !rethinks.contains(&p.id) {
+                rethinks.push_back(p.id);
+            }
+            if let Some((near, sensed, enemies)) = kept {
+                p.near = near;
+                p.sensed = sensed;
+                p.sensor_enemies = enemies;
+            }
             if std::env::var("TOWN_FIGHT_DEBUG").is_ok_and(|w| w == p.id.to_string()) {
                 eprintln!(
                     "t {t:.1} person {}: knows {}, enemies {enemies}, goal {:?}, queue {:?}",
@@ -5851,7 +7067,8 @@ impl Sim {
                 legs_fit,
                 leg(1) > 0.0,
                 leg(2) > 0.0,
-                1.0,
+                // the four limbs' robotic swimming factors (F047058)
+                f.medical.robot_limbs(&[1, 2], kenshi_char::StatsEnumerated::StatSwimming as i32),
                 load,
                 hunger,
             );
@@ -5859,7 +7076,8 @@ impl Sim {
                 run_speed: if f.run > 0.0 { f.run } else { run },
                 legs: legs_fit,
                 hunger,
-                equipment: 1.0,
+                // the legs' robotic athletics factors (F047064)
+                equipment: f.medical.robot_limbs(&[1], kenshi_char::StatsEnumerated::StatAthletics as i32),
                 load,
                 mult: 1.0,
                 sneaking: p.sneaking.then_some(stealth),
@@ -5881,8 +7099,11 @@ impl Sim {
                 let was = p.getting_up;
                 p.getting_up = (p.getting_up - dt).max(0.0);
                 // up again (Task_GetUp's end, F031044): one on hold holds where it got up
-                if was > 0.0 && p.getting_up == 0.0 && p.stance.hold {
-                    p.hold_at = Some(p.mover.position_units());
+                if was > 0.0 && p.getting_up == 0.0 {
+                    if p.stance.hold {
+                        p.hold_at = Some(p.mover.position_units());
+                    }
+                    end_get_up(p);
                 }
                 stop(&mut p.mover, &mut p.pathing);
             }
@@ -5992,19 +7213,21 @@ impl Sim {
             let Some(step) = p.ai.queue.first().cloned() else {
                 continue;
             };
-            if p.down || p.getting_up > 0.0 || p.away {
+            // a step the queue check did not start: the body has no task to update (F039101)
+            if p.down || p.getting_up > 0.0 || p.away || p.ai.unstarted() {
                 continue;
             }
             match step.task {
                 MOVING => {
                     let goal = match step.target {
                         Target::Node(n) => approach[n],
-                        Target::Furniture(f) => furniture_approach[f],
+                        // F038629 for a furniture: its vtable 0x470 from where I stand (F037744)
+                        Target::Furniture(f) => kenshi_world::nodes::use_point(&use_nodes[f], &node_reserved[f], furn[f].position, p.mover.position_units()),
                         Target::Door(d) => door_states[d].inside,
                         Target::Store(o) => match stores.iter().find(|s| s.0 == o) {
                             Some(s) => s.1,
                             None => {
-                                p.ai.queue.remove(0);
+                                p.ai.pop_front_task();
                                 continue;
                             }
                         },
@@ -6012,7 +7235,7 @@ impl Sim {
                         Target::Building(b) => match jobs_state.view.approach(b, p.mover.position_units()) {
                             Some(q) => q,
                             None => {
-                                p.ai.queue.remove(0);
+                                p.ai.pop_front_task();
                                 continue;
                             }
                         },
@@ -6020,24 +7243,32 @@ impl Sim {
                         Target::Item(i) => match jobs_state.view.ground_at(i) {
                             Some(q) => q,
                             None => {
-                                p.ai.queue.remove(0);
+                                p.ai.pop_front_task();
                                 continue;
                             }
                         },
                         // an ordered point (the task's position)
                         Target::None if step.pos != [0.0; 3] => step.pos,
-                        // (assumption) a character: where it stands, for the talk tasks' way to
-                        // their target (Talking 159's condition 1, crate::talk). (not ported)
-                        // Moving to a character before any other step: it is passed over
-                        Target::Person(e) if p.ai.queue.get(1).is_some_and(|s| crate::talk::TALK_RUNNABLE.contains(&s.task)) => positions[e],
+                        // a character: where it stands (Task_Move's start F031315 goes to its
+                        // target object whatever it is, F04b2db; its update F030731 asks the
+                        // target's move functor, +0x78)
+                        Target::Person(e) => positions[e],
                         _ => {
-                            p.ai.queue.remove(0);
+                            p.ai.pop_front_task();
                             continue;
                         }
                     };
                     let me = p.mover.position_units();
-                    let there =
-                        (goal[0] - me[0]).powi(2) + (goal[2] - me[2]).powi(2) < AT_LOCATION_SQ;
+                    // Moving is done at isAtLocation (F038667): a loose item's by F038630's reach
+                    let there = if matches!(step.target, Target::Item(_)) {
+                        crate::loot::item_in_reach(me, crate::loot::is_moving(&p.mover), goal)
+                    } else if let Target::Person(e) = step.target {
+                        person_in_reach(me, crate::loot::is_moving(&p.mover), goal, person_reach[e].0, person_reach[e].1)
+                    } else if let Target::Furniture(f) = step.target {
+                        at_furniture(me, crate::loot::is_moving(&p.mover), p.bed.or(p.operating) == Some(f), goal, &furn[f])
+                    } else {
+                        (goal[0] - me[0]).powi(2) + (goal[2] - me[2]).powi(2) < AT_LOCATION_SQ && (goal[1] - me[1]).abs() < AT_LOCATION_DY
+                    };
                     // (stand-in) a character moved off the point ordered: ordered again
                     let chase = matches!(step.target, Target::Person(_)) && !p.pathing.pending && p.run_goal.is_none_or(|o| (o[0] - goal[0]).hypot(o[2] - goal[2]) > 50.0);
                     if chase && !there {
@@ -6045,14 +7276,26 @@ impl Sim {
                         p.run_goal = Some(goal);
                     }
                     if there {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                         // the ordered move is done: its speed goes with it
                         if step.target == Target::None {
                             p.ordered_cap = None;
                             p.mover.set_max_speed(walk);
                         }
+                        // Task_Move's end (F030732): an NPC back to walking (setMoveSpeed 0)
+                        if matches!(step.target, Target::Person(_)) && !p.player {
+                            p.mover.set_max_speed(walk);
+                        }
                     } else if !p.started {
+                        // F031315: a character target moving faster than 20 (its speed,
+                        // vtable 0x48, constant 0x141683188) is run after (setMoveSpeed 2)
+                        // (assumption) its speed is the measured one (+0xb8)
+                        if let Target::Person(e) = step.target
+                            && bodies[e].speed > 20.0
+                        {
+                            p.mover.set_max_speed(speed_limit(p.own_speed, MoveSpeed::Run.cap(15.0).unwrap(), None));
+                        }
                         let ok = p.pathing.go_to(p.id, &p.mover, goal, false, manager);
                         if std::env::var("TOWN_DEBUG").is_ok() {
                             eprintln!(
@@ -6066,7 +7309,31 @@ impl Sim {
                             );
                         }
                         p.started = true;
-                    } else if !p.pathing.pending && p.pathing.follow.is_none() {
+                    } else if !p.pathing.pending && p.pathing.follow.is_none() && !(matches!(step.target, Target::Furniture(_)) && crate::loot::is_moving(&p.mover)) {
+                        // F038630 for a furniture: the mover there (CharMovement vtable 0x60,
+                        // F040636: no path, or its path done and not moving) and its destination (F040629, +0xdc) its vtable 0x470 point
+                        // or one of its use nodes (F031790), yet not at the location: "Task
+                        // impossible: <me> can't get to <it>" (F031a5c), F044546 with the
+                        // destination: a building with a free use node (F037753, asked first)
+                        // only has the node nearest the destination reserved (F037758), else it
+                        // is left alone for 20 s; and the plan ends (F036890)
+                        if let Target::Furniture(f) = step.target
+                            && let Some(dest) = p.pathing.last_goal
+                            && (dest == goal || use_nodes[f].contains(&dest))
+                        {
+                            let free = kenshi_world::nodes::has_free_use_node(&use_nodes[f], &node_reserved[f]);
+                            kenshi_world::nodes::reserve_use_node(&use_nodes[f], &mut node_reserved[f], dest, hours_gone);
+                            if !free {
+                                let k = crate::loot::BOX_OWNER + f;
+                                match p.ignored.iter_mut().find(|i| i.0 == k) {
+                                    Some(i) => i.1 = IGNORE_SECONDS,
+                                    None => p.ignored.push((k, IGNORE_SECONDS)),
+                                }
+                            }
+                            if std::env::var("TOWN_DEBUG").is_ok() {
+                                eprintln!("t {t:.1} Task impossible: person {} can't get to furniture {f} ({}) at {:?}, free node {free}", p.id, furn[f].name, dest.map(|v| v.round()));
+                            }
+                        }
                         // the path ended short of the location, or none was found: stop here
                         if std::env::var("TOWN_DEBUG").is_ok() {
                             eprintln!(
@@ -6085,29 +7352,41 @@ impl Sim {
                 // Shopping (118): the generic task (factory case 107) carries nothing out: the
                 // goal is held for its duration (0.25 .. 1.5 hours, F036895)
                 SHOPPING => {
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 // Task_Shopping (119): crate::shopping's shopping_tick
                 SHOPPING_VISIT => {}
-                // Moving to gate (121): to the gate's guard spot; there, done; the way failing
-                // short of it ends the plan
-                // Moving to door (82, Task_MoveToDoor): walks to the door (its position, the
-                // vtable +0x40 point), done within reach of it (57, AT_LOCATION_BUILDING_DOOR);
-                // there it faces the door (F030743). (assumption) The plain door point, not the
-                // inside / outside / gate-side variants (F030745 .. F030752)
-                MOVING_TO_DOOR => {
-                    let Target::Door(d) = step.target else {
-                        p.ai.queue.remove(0);
+                // Moving to door (82, Task_MoveToDoor, factory case 0x21, F030739): its start
+                // (F030742) goes to the door with the step's position (F030741, +0x58: none for
+                // a planned step, F030718), which for a door is the point F038629 picks, its
+                // inside or outside (`door_target`); done at it (57, AT_LOCATION_BUILDING_DOOR,
+                // F038630 `at_door`), there it faces the door's centre (F030743, +0x3b0).
+                // Moving to current door (83, Task_MoveToDoor_CurrentLocation, case 0x22,
+                // F030753): the same to the door of the building I am in (F031318: Character
+                // vtable 0x1d8, its door)
+                MOVING_TO_DOOR | MOVING_TO_CURRENT_DOOR => {
+                    let door = if step.task == MOVING_TO_CURRENT_DOOR {
+                        p.inside.and_then(|b| door_facts.doors_of.get(&crate::door_chains::Bld::Placed(b))).and_then(|v| v.first().copied())
+                    } else {
+                        match step.target {
+                            Target::Door(d) => Some(d),
+                            _ => None,
+                        }
+                    };
+                    let Some(d) = door else {
+                        p.ai.pop_front_task();
                         continue;
                     };
-                    let q = door_states[d].door.position;
+                    let chains = crate::door_chains::DoorChains { facts: door_facts, gates: gate_codes };
+                    let q = door_target(&chains, door_points, door_states, p.id, d);
                     let me = p.mover.position_units();
-                    let (dx, dz) = (q[0] - me[0], q[2] - me[2]);
-                    if dx.hypot(dz) < DOOR_OPEN_REACH {
+                    if (q[0] - me[0]).hypot(q[2] - me[2]) < door_reach(&door_states[d]) * 2.0 && (q[1] - me[1]).abs() < 130.0 {
+                        let c = door_states[d].door.centre;
+                        let (dx, dz) = (c[0] - me[0], c[2] - me[2]);
                         let l = dx.hypot(dz).max(1e-3);
                         p.facing = [dx / l, 0.0, dz / l];
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                     } else if !p.started {
                         p.pathing.go_to(p.id, &p.mover, q, false, manager);
@@ -6117,35 +7396,55 @@ impl Sim {
                         p.started = false;
                     }
                 }
+                // Moving to gate (121, Task_MoveToDoor_Gate_ChooseSide, factory case 0x32,
+                // F030750): to the point its vtable 0x40 gives (F030751, `gate_side_target`), done
+                // at the gate (91, AT_LOCATION_FORTIFICATION_GATE: F038630, or (assumption) the
+                // guard spot's reach while the door's points are not known); the way failing
+                // short of it ends the plan
                 MOVING_TO_GATE => {
-                    let Some(&(spot, _)) = (match step.target {
-                        Target::Door(d) => gate_spots.get(&d),
-                        _ => None,
-                    }) else {
-                        p.ai.queue.remove(0);
+                    let Target::Door(d) = step.target else {
+                        p.ai.pop_front_task();
                         continue;
                     };
                     let me = p.mover.position_units();
-                    let there = (spot[0] - me[0]).powi(2) + (spot[2] - me[2]).powi(2) < AT_LOCATION_SQ * 1.5;
+                    let (q, there) = match (door_points.get(d).copied().flatten(), gate_spots.get(&d)) {
+                        (Some(pts), _) => {
+                            let chains = crate::door_chains::DoorChains { facts: door_facts, gates: gate_codes };
+                            let a = door_target(&chains, door_points, door_states, p.id, d);
+                            (gate_side_target(door_facts, door_states, p.area, d, pts), (a[0] - me[0]).hypot(a[2] - me[2]) < DOOR_AT_REACH * 2.0 && (a[1] - me[1]).abs() < 130.0)
+                        }
+                        (None, Some(&(spot, _))) => (spot, (spot[0] - me[0]).powi(2) + (spot[2] - me[2]).powi(2) < AT_LOCATION_SQ * 1.5),
+                        (None, None) => {
+                            p.ai.pop_front_task();
+                            continue;
+                        }
+                    };
                     if there {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                     } else if !p.started {
-                        p.pathing.go_to(p.id, &p.mover, spot, false, manager);
+                        p.pathing.go_to(p.id, &p.mover, q, false, manager);
                         p.started = true;
                     } else if !p.pathing.pending && p.pathing.follow.is_none() {
                         p.ai.queue.clear();
                         p.started = false;
                     }
                 }
-                // Gate guard (180, Task_ManTheGate F031164): at the gate's guard spot, facing out
-                // (the gate object +0x3bc / +0x3c8); away from it, planned again
+                // Gate guard (180, Task_ManTheGate F031164): its start walks to the gate's door's
+                // outside point (+0x3bc, the movement's vtable 0x90) facing out (+0x3bc - +0x3c8);
+                // (stand-in) while the door's points are not known, the guard spot
+                // (`GATE_SPOT_OUT`) and its facing. Away from it, planned again
                 GATE_GUARD => {
-                    let Some(&(spot, out)) = (match step.target {
-                        Target::Door(d) => gate_spots.get(&d),
-                        _ => None,
-                    }) else {
-                        p.ai.queue.remove(0);
+                    let Target::Door(d) = step.target else {
+                        p.ai.pop_front_task();
+                        continue;
+                    };
+                    let Some((spot, out)) = door_points.get(d).copied().flatten().map(|(i, o)| {
+                        let (dx, dz) = (o[0] - i[0], o[2] - i[2]);
+                        let l = dx.hypot(dz).max(1e-3);
+                        (o, [dx / l, 0.0, dz / l])
+                    }).or_else(|| gate_spots.get(&d).copied()) else {
+                        p.ai.pop_front_task();
                         continue;
                     };
                     let me = p.mover.position_units();
@@ -6153,32 +7452,71 @@ impl Sim {
                         p.ai.queue.clear();
                         p.started = false;
                     } else if !p.started {
-                        stop(&mut p.mover, &mut p.pathing);
+                        if (spot[0] - me[0]).hypot(spot[2] - me[2]) > DOOR_AT_REACH {
+                            p.pathing.go_to(p.id, &p.mover, spot, false, manager);
+                        } else {
+                            stop(&mut p.mover, &mut p.pathing);
+                        }
                         p.facing = out;
                         p.started = true;
                     }
                 }
-                // Unlocking door (78 / 140, Task_UnlockDoor): at the door, its lock undone; done
-                UNLOCKING_DOOR | UNLOCKING_DOOR_2 => {
+                // Unlocking door (78 / 140, and 80 here: Task_UnlockDoor): at the door, its lock
+                // undone; done
+                UNLOCKING_DOOR | UNLOCKING_DOOR_2 | UNLOCKING_DOOR_HERE => {
                     if let Target::Door(d) = step.target
                         && let Some(s) = door_states.get_mut(d)
                     {
                         s.locked = false;
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
-                // Opening door (72, Task_OpenDoor): the door starts opening; done
-                OPENING_DOOR => {
-                    if let Target::Door(d) = step.target
-                        && let Some(s) = door_states.get_mut(d)
-                        && !s.broken
-                        && !matches!(s.phase, DOOR_OPEN | DOOR_OPENING)
-                    {
-                        s.start_open();
+                // Opening door (72, and 74 here: Task_OpenDoor): the target building's door
+                // (vtable 0x3e0); its start (F030902) opens it (F029271) whatever its lock;
+                // each update (F030903), locked (its lock +0x370 on, F029312 not broken, of
+                // some level), the plan ends (+0x26d); else facing it, it is opened (F029271)
+                // until broken or open (+0x380 1), then done (F036886). So a plan that starts
+                // with Opening door (a redundant chain, F037066) opens a locked door, as in
+                // Kenshi. (not ported) The residents' building's alert (its +0xd0 entry's
+                // +0xf8, F03e3b0) for one not of the player's faction.
+                OPENING_DOOR | OPENING_DOOR_HERE => {
+                    let Some(d) = (match step.target {
+                        Target::Door(d) if d < door_states.len() => Some(d),
+                        _ => None,
+                    }) else {
+                        p.ai.pop_front_task();
+                        p.started = false;
+                        continue;
+                    };
+                    let s = &mut door_states[d];
+                    if !p.started {
+                        if s.start_open() && std::env::var("KENSHI_DOOR_DEBUG").is_ok() {
+                            eprintln!("t {t:.1} door: {} opens door {d} (task {}, goal {:?}, start)", p.id, step.task, p.ai.current.as_ref().map(|c| (c.task, c.target)));
+                        }
+                        p.started = true;
                     }
-                    p.ai.queue.remove(0);
-                    p.started = false;
+                    if s.locked && s.level >= 1 && !s.broken {
+                        p.ai.queue.clear();
+                        p.started = false;
+                        continue;
+                    }
+                    let q = s.door.centre;
+                    let me = p.mover.position_units();
+                    let (dx, dz) = (q[0] - me[0], q[2] - me[2]);
+                    let l = dx.hypot(dz);
+                    if l > 1e-3 {
+                        p.facing = [dx / l, 0.0, dz / l];
+                    }
+                    if s.broken || s.phase == DOOR_OPEN {
+                        p.ai.pop_front_task();
+                        p.started = false;
+                    } else {
+                        if s.start_open() && std::env::var("KENSHI_DOOR_DEBUG").is_ok() {
+                            eprintln!("t {t:.1} door: {} opens door {d} (task {}, goal {:?})", p.id, step.task, p.ai.current.as_ref().map(|c| (c.task, c.target)));
+                        }
+                        p.started = true;
+                    }
                 }
                 // the player's jobs' steps: crate::jobs' `jobs_tick`
                 _ if crate::jobs::runs_here(&step) => {}
@@ -6191,7 +7529,7 @@ impl Sim {
                     {
                         fills.push((p.id, k));
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 // Disposing of corpse (136, Task_FeedCorpseIntoMachine: F031295, F031334): at the
@@ -6202,7 +7540,7 @@ impl Sim {
                     if let Some(w) = p.carrying.take() {
                         fed.push(w);
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 // Fixing Legs (269): Task_FirstAid on oneself (`first_aid_tick`)
@@ -6210,7 +7548,7 @@ impl Sim {
                     if p.first_aid.is_none() {
                         p.first_aid = Some(p.id);
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 STAND_AT_NODE => {
@@ -6229,28 +7567,94 @@ impl Sim {
                 }
                 ENTERING_BUILDING | TO_DOOR_INSIDE => {
                     // Task_EnterBuilding: path to a point inside the door's building, done once
-                    // inside; moving to a door from inside: to its inside point
-                    let Target::Door(d) = step.target else {
-                        p.ai.queue.remove(0);
+                    // inside; Task_MoveToDoor_Inside (163, case 0x3e, F030744): its start
+                    // (F030746) goes to the point past the door's inside (F030745,
+                    // `door_inside_target`), done at it (AT_LOCATION_BUILDING_DOOR_INSIDE,
+                    // F038526: within the door's reach). Task_EnterBuilding's start (F030850)
+                    // takes the target's building (a door's, F03f954), doors or none, and goes
+                    // to its position (vtable 0x40); (stand-in) to its inside point (harness,
+                    // `inside_point`) when it has one, the building's origin lying in its walls.
+                    // A building of the player's (no navmesh of its own here: its walls cut
+                    // none) is gone to at its position (vtable 0x40), done once inside its
+                    // interior (`PlayerInteriors`).
+                    if let (ENTERING_BUILDING, Target::Building(b)) = (step.task, step.target) {
+                        if inside_player[p.id] == Some(b) || b >= house_at.len() {
+                            p.ai.pop_front_task();
+                            p.started = false;
+                        } else if !p.started {
+                            p.pathing.go_to(p.id, &p.mover, house_at[b], false, manager);
+                            p.started = true;
+                        } else if !p.pathing.pending && p.pathing.follow.is_none() {
+                            p.ai.queue.clear();
+                            p.started = false;
+                        }
                         continue;
+                    }
+                    let (b, d) = match step.target {
+                        Target::Door(d) => (door_states[d].door.placement, Some(d)),
+                        Target::Placed(b) if step.task == ENTERING_BUILDING => (b, None),
+                        _ => {
+                            p.ai.pop_front_task();
+                            continue;
+                        }
                     };
-                    let b = door_states[d].door.placement;
                     let (goal, done) = if step.task == ENTERING_BUILDING {
                         (
-                            inside_point[b].unwrap_or(door_states[d].inside),
+                            inside_point[b].unwrap_or(d.map_or(placed_at[b], |d| door_states[d].inside)),
                             p.inside == Some(b),
                         )
-                    } else {
-                        let q = door_states[d].inside;
+                    } else if let Some(d) = d {
+                        let q = door_inside_target(door_points, door_states, d);
                         let me = p.mover.position_units();
-                        (q, (q[0] - me[0]).hypot(q[2] - me[2]) < DOOR_REACH)
+                        (q, (q[0] - me[0]).hypot(q[2] - me[2]) < DOOR_AT_REACH)
+                    } else {
+                        unreachable!()
                     };
                     if done {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                     } else if !p.started {
                         p.pathing.go_to(p.id, &p.mover, goal, false, manager);
                         p.started = true;
+                    } else if !p.pathing.pending && p.pathing.follow.is_none() {
+                        p.ai.queue.clear();
+                        p.started = false;
+                    }
+                }
+                // Task_GetUp (52 / 65): held while `getting_up` runs (F031044 / F030813), ended
+                // with it (`end_get_up`)
+                WAKING_UP | GETTING_UP => {}
+                // Task_LeaveBuilding (200, case 0x4b). Its start (F030854): the target (else the
+                // home building, F044526 +0x38), its door (vtable 0x3e0: a building's first, a
+                // door itself); with one, it goes to the point past the door's outside (+0x3bc)
+                // by 1.1 of the way from its inside (+0x3c8, 0x14169bb44), and keeps on only
+                // while I am in the target (its handle against my building, Character vtable
+                // 0x1d8: a door's handle is never that, so a door target ends at once); no door,
+                // it ends. Its update (F030855) moves on; done once out of the target building
+                // (107 false, F039869).
+                LEAVING_BUILDING => {
+                    let target = match step.target {
+                        Target::None => p.home.map(Target::Placed),
+                        t => Some(t),
+                    };
+                    let door = target.and_then(|t| match t {
+                        Target::Placed(b) => door_facts.doors_of.get(&crate::door_chains::Bld::Placed(b)).and_then(|v| v.first().copied()),
+                        Target::Door(d) => Some(d),
+                        _ => None,
+                    });
+                    let in_target = matches!(target, Some(Target::Placed(b)) if p.inside == Some(b));
+                    if !p.started {
+                        let Some(d) = door.filter(|_| in_target) else {
+                            p.ai.pop_front_task();
+                            continue;
+                        };
+                        let (i, o) = door_points.get(d).copied().flatten().unwrap_or((door_states[d].inside, door_states[d].door.position));
+                        let goal = std::array::from_fn(|k| o[k] + (o[k] - i[k]) * 1.1);
+                        p.pathing.go_to(p.id, &p.mover, goal, false, manager);
+                        p.started = true;
+                    } else if !in_target {
+                        p.ai.pop_front_task();
+                        p.started = false;
                     } else if !p.pathing.pending && p.pathing.follow.is_none() {
                         p.ai.queue.clear();
                         p.started = false;
@@ -6262,14 +7666,22 @@ impl Sim {
                 t if crate::law::LAW_RUNNABLE.contains(&t) => {}
                 // the raid goals' runnable tasks: crate::raid_ai's `raid_ai_tick`
                 t if crate::raid_ai::RAID_RUNNABLE.contains(&t) => {}
+                // the slaver camps' runnable tasks: crate::camp_ai's `camp_ai_tick`
+                t if crate::camp_ai::CAMP_RUNNABLE.contains(&t) => {}
+                // Collecting item (3), the equipping tasks (6 / 264) and Sheathing weapon (7):
+                // crate::weapons' `weapons_tick`
+                t if crate::weapons::WEAPON_RUNNABLE.contains(&t) => {}
                 // Closing door (73), Locking door from inside (162): crate::intruders'
                 // `door_tasks_tick` (Task_CloseDoor F030907, Task_LockDoor F030911)
                 t if crate::intruders::DOOR_RUNNABLE.contains(&t) => {}
                 // Talking (159 / 161, Task_TalktoPlayer): crate::talk's `talk_tasks_tick`
                 t if crate::talk::TALK_RUNNABLE.contains(&t) => {}
+                // Playing 'Limbs' (278), Limb Jealousy (279), Following (40): crate::mouth's
+                // `mouth_tick`
+                t if crate::mouth::MOUTH_RUNNABLE.contains(&t) => {}
                 SLEEPING => {
                     let Target::Furniture(b) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     if !p.started {
@@ -6282,13 +7694,26 @@ impl Sim {
                         p.bed = Some(b);
                         stop(&mut p.mover, &mut p.pathing);
                         p.started = true;
+                        p.bed_pose = Some(bed_pose(data, &furn[b], &use_nodes[b], &node_reserved[b], p.mover.position_units()));
+                        if std::env::var("KENSHI_BED_DEBUG").is_ok() {
+                            eprintln!("bed: h {now:.3} {} lies in {b} (centre {:?}) at {:?}, from {:?}", p.id, furn[b].position, p.bed_pose, p.mover.position_units());
+                        }
                     }
-                    // lying in the bed
-                    p.mover.position = furn[b].position.map(|v| v * METRES);
+                    // Task_UseBed's update (F031221): placed in the bed each step (F039131)
+                    if let Some((at, facing)) = p.bed_pose {
+                        p.mover.position = at.map(|v| v * METRES);
+                        p.facing = facing;
+                    }
                     p.mover.velocity = [0.0; 3];
                     p.pathing.follow = None;
                     p.straight = None;
                 }
+                // Task_GetOutOfBed (F031192 start, F031191 end): out of the bed's user list and
+                // the lying state, left where the bed placed it (F031191 moves no one). (not
+                // ported) For a bed whose animation is "gotobed" F031192 plays Bed/Get_Out and
+                // ends only when it is over (its root motion, F037373's movement scale, carries
+                // the body): the sim keeps no animation clock, so it ends at once, as F031192 does
+                // for any other bed.
                 GETTING_OUT_OF_BED => {
                     if let Some(b) = p.bed.take() {
                         if operators[b] == Some(p.id) {
@@ -6297,10 +7722,13 @@ impl Sim {
                         if bed_taken[b] == Some(p.id) {
                             bed_taken[b] = None;
                         }
-                        p.mover.position = furniture_approach[b].map(|v| v * METRES);
+                        if std::env::var("KENSHI_BED_DEBUG").is_ok() {
+                            eprintln!("bed: h {now:.3} {} gets out of {b} at {:?}", p.id, p.mover.position_units());
+                        }
+                        p.bed_pose = None;
                         p.woke_at = now;
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 // Grabbing food (Getting food's step) takes one food from the container; Looting
@@ -6308,7 +7736,7 @@ impl Sim {
                 // at once; the next step otherwise ends it.
                 GRABBING_FOOD | LOOTING => {
                     let Target::Store(o) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     let at = stores.iter().find(|s| s.0 == o).map(|s| s.1);
@@ -6342,14 +7770,14 @@ impl Sim {
                             }
                         }
                     }
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                 }
                 // Task_OperateMachine, and Task_UseTurret (F031217) for a turret: whoever
                 // operates a turret mans it (crate::turrets)
                 OPERATING_MACHINE | TURRET_GUNNER | OPERATING_PRETEND => {
                     let Target::Furniture(f) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     if std::env::var("TOWN_FIGHT_DEBUG").is_ok_and(|w| w == p.id.to_string()) {
@@ -6368,15 +7796,29 @@ impl Sim {
                         p.started = true;
                     }
                     // update (F031350): on a chair (function 17) or throne (24) the character
-                    // sits, placed on the seat (CharMovement F0208f1)
-                    p.mover.position = furn[f].position.map(|v| v * METRES);
+                    // sits, placed on the seat (CharMovement F0208f1); at any other machine it
+                    // stays where it came to (its use node, F037744) and faces the machine's
+                    // point (vtable 0x478: (assumption) the machine's position, Task_OperateMachine's
+                    // start F031349 keeping it at +0x78). (stand-in) A turret's gunner
+                    // (Task_UseTurret F031217, its vtable 0x4b0 seat) is placed on the turret.
+                    let seat = step.task == TURRET_GUNNER || matches!(furn[f].function, kenshi_world::furniture::BF_CHAIR | kenshi_world::furniture::BF_THRONE);
+                    if seat {
+                        p.mover.position = furn[f].position.map(|v| v * METRES);
+                    } else {
+                        let (me, c) = (p.mover.position_units(), furn[f].position);
+                        let (dx, dz) = (c[0] - me[0], c[2] - me[2]);
+                        let l = dx.hypot(dz);
+                        if l > 1e-3 {
+                            p.facing = [dx / l, 0.0, dz / l];
+                        }
+                    }
                     p.mover.velocity = [0.0; 3];
                     p.pathing.follow = None;
                     p.straight = None;
                 }
                 FOLLOWING_LEADER => {
                     let Target::Person(l) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     let me = bodies[p.id];
@@ -6407,17 +7849,22 @@ impl Sim {
                     // the target has moved off the ordered point; done at the location
                     // (conditions 46, 40, 41)
                     let Target::Person(e) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     let goal = positions[e];
                     let me = p.mover.position_units();
-                    // (stand-in) a run at someone down ends at once, unless it is to lift them
-                    let to_lift = p.ai.queue.get(1).is_some_and(|s| s.task == LIFTING);
+                    // (stand-in) a run at someone down ends at once, unless the run is there to
+                    // reach them: the next step needs me at its target (its preconditions hold
+                    // isAtLocation, 46: Lifting 68, Lifting and healing 170, Restraining 166,
+                    // Stripping weapons 181, ...), as the planner put the run before it. Kenshi's
+                    // lifting tasks do not walk (Task_LiftSomething F031290 / F031324: it stops
+                    // and lifts), so the run brings them there.
+                    let to_lift = p.ai.queue.get(1).is_some_and(|s| s.target == step.target && kenshi_ai::task_def::def(s.task).is_some_and(|d| d.preconditions.iter().any(|c| c.0 == 46 && c.1)));
                     if (goal[0] - me[0]).powi(2) + (goal[2] - me[2]).powi(2) < AT_LOCATION_SQ
                         || (downs[e] && !to_lift)
                     {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                         p.mover.set_max_speed(walk);
                         continue;
@@ -6444,11 +7891,11 @@ impl Sim {
                     // the fight: my fighter and the one I attack join the arena; done when the
                     // target is down or I am out of the fight
                     let Target::Person(e) = step.target else {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         continue;
                     };
                     if downs[e] {
-                        p.ai.queue.remove(0);
+                        p.ai.pop_front_task();
                         p.started = false;
                         continue;
                     }
@@ -6559,12 +8006,13 @@ impl Sim {
                     {
                         let done = !p.pathing.pending && p.pathing.follow.is_none();
                         let failed = done && p.pathing.failed;
-                        // (stand-in for the paging: Kenshi unloads one walking off the loaded
-                        // world into an UnloadedPlatoon) a way whose next marker lies off the
-                        // loaded navmesh waits there
-                        let next = p.roads.path.as_ref().map(|r| r.target(net));
-                        let loaded = next.is_some_and(|m| nav.tiles.contains(&zone_at(m[0], m[2])));
-                        if loaded && let Some(q) = p.roads.tick(net, me, done && !failed, failed) {
+                        // a marker beyond the loaded zones: goTo sent the leader to their edge
+                        // (+0x370); idle there, F040650 calls goTo for the marker again
+                        // (`Pathing::edge_retry`, the movement's step) and leaves the road way
+                        // be; once the leader stands 4 s out of the loaded zones' squares the
+                        // platoon leaves (F036670 / F041607, world.rs `own_platoons_tick`)
+                        let at_edge = p.pathing.off_area && done;
+                        if !at_edge && let Some(q) = p.roads.tick(net, me, done && !failed, failed) {
                             p.pathing.go_to(p.id, &p.mover, q, false, manager);
                         }
                     }
@@ -6582,24 +8030,9 @@ impl Sim {
                             || rng.next(),
                             |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND),
                         );
+                        // off the loaded zones goTo takes the leader to their edge on the way
+                        // (F040653 -> F032180)
                         let point = point.map(|q| roads.map_or(q, |net| p.roads.go_to(net, me, q)));
-                        // (stand-in for Havok's paths into unloaded navmesh) off the roads, far
-                        // off: a leg of most of a zone toward the town, ordered again when idle
-                        let leg = kenshi_world::ZONE_SIZE * 0.3;
-                        let point = point.and_then(|q| {
-                            let (dx, dz) = (q[0] - me[0], q[2] - me[2]);
-                            let d = dx.hypot(dz);
-                            if p.roads.active() || d <= town.radius() + leg {
-                                return Some(q);
-                            }
-                            area_point(
-                                [me[0] + dx / d * leg, me[1], me[2] + dz / d * leg],
-                                leg * 0.1,
-                                true,
-                                || rng.next(),
-                                |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND),
-                            )
-                        });
                         let ok = point.is_some_and(|q| p.pathing.go_to(p.id, &p.mover, q, false, manager));
                         if std::env::var("KENSHI_CARAVAN_DEBUG").is_ok() {
                             eprintln!("caravan {} leg to {point:?} (roads {}): {ok}", p.id, p.roads.active());
@@ -6610,37 +8043,103 @@ impl Sim {
                 }
                 PATROLLING => {
                     // Task_Patrol (F030864 start, F030865 update): an area order (mode 3,
-                    // CharMovement::order -> F048160: a zone of the same biome round the one it is
-                    // in; (assumption) the zones weigh the same, F048108 not ported) to a random
-                    // point there, ordered again whenever the mover is idle
+                    // CharMovement::order -> F048160 over its platoon's patrol area, Platoon
+                    // +0x1e8) to a point of the zone it picks, ordered again whenever the mover
+                    // is idle
                     let idle = !p.pathing.pending && p.pathing.follow.is_none();
                     if !p.started || idle {
                         let me = p.mover.position_units();
                         let here = zone_at(me[0], me[2]);
-                        let mut zones = vec![here];
-                        if let Some(pop) = population.as_ref() {
-                            let mine = biome_of_zone(&pop.map, &pop.biomes, here.0, here.1);
-                            for dx in -1..=1 {
-                                for dy in -1..=1 {
-                                    let z = (here.0 + dx, here.1 + dy);
-                                    if z != here
-                                        && nav.tiles.contains(&z)
-                                        && biome_of_zone(&pop.map, &pop.biomes, z.0, z.1) == mine
-                                    {
-                                        zones.push(z);
-                                    }
-                                }
+                        let home = p.home.and_then(|h| placed_town.get(h).copied().flatten()).or(p.destination).filter(|&t| t < towns.len());
+                        let biome_of = |z: (i32, i32)| population.as_ref().and_then(|pop| biome_of_zone(&pop.map, &pop.biomes, z.0, z.1));
+                        // F030864: its platoon's order state (F045432) 1 / 2, then 0 / 1 with a
+                        // home ((stand-in) an area not made yet, the frame its platoon is made,
+                        // made here without its template's values)
+                        let area = p.platoon.map(|pl| {
+                            let a = world.patrol_areas.entry(pl).or_insert_with(|| crate::world::PatrolArea::made(biome_of(here), home.map(|t| towns[t].position), None));
+                            if !p.started {
+                                (a.min, a.max) = if home.is_some() { (0, 1) } else { (1, 2) };
+                            }
+                            a.clone()
+                        });
+                        // F048160: of the 4 zones on its zone's diagonals, or (a coin flip) the 4
+                        // beside it, those of the area's biome (none marked, cell +0x32) with a
+                        // weight (F048108) over 0, one picked by weight (F050502)
+                        let flip = rng.next() > 0.5;
+                        let near: [(i32, i32); 4] = if flip { [(1, 0), (0, 1), (-1, 0), (0, -1)] } else { [(1, 1), (-1, 1), (1, -1), (-1, -1)] };
+                        let mut picks: Vec<((i32, i32), f32)> = Vec::new();
+                        let mut total = 0.0;
+                        for (dx, dy) in near {
+                            let z = (here.0 + dx, here.1 + dy);
+                            if !(0..64).contains(&z.0) || !(0..64).contains(&z.1) {
+                                continue;
+                            }
+                            let Some(a) = area.as_ref() else { continue };
+                            if biome_of(z) != a.biome {
+                                continue;
+                            }
+                            let w = a.weight(z, live_zones.contains_key(&z), cells.squads(z));
+                            if w > 0.0 {
+                                total += w;
+                                picks.push((z, total));
                             }
                         }
-                        let k = ((rng.next() * zones.len() as f32) as usize).min(zones.len() - 1);
-                        let (cx, cz) = zone_centre(zones[k].0, zones[k].1);
-                        let point = area_point(
-                            [cx, me[1], cz],
-                            kenshi_world::ZONE_SIZE * 0.8,
-                            true,
-                            || rng.next(),
-                            |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND),
-                        );
+                        let zone = match picks.len() {
+                            0 => None,
+                            1 => Some(picks[0].0),
+                            _ => {
+                                let r = rng.next() * total;
+                                picks.iter().find(|(_, c)| *c > r).or(picks.last()).map(|(z, _)| *z)
+                            }
+                        };
+                        // the zone holding a town (cell +0x30, Town::setup) and the area
+                        // approaching towns: of its towns (F048810) another's at a chance of
+                        // 0.25 (weight 0.2), the player's at a coin flip (weight 1); one picked by
+                        // weight, a point in it ((assumption) TownBase vtable 0x38: an area point
+                        // within its order radius)
+                        let mut town_point = None;
+                        if let (Some(z), Some(a)) = (zone, area.as_ref())
+                            && a.towns
+                        {
+                            let mut tw: Vec<(usize, f32)> = Vec::new();
+                            let mut sum = 0.0;
+                            for (t, town) in towns.iter().enumerate() {
+                                if zone_at(town.position[0], town.position[2]) != z {
+                                    continue;
+                                }
+                                let players = town.faction.as_deref() == Some(PLAYER_FACTION);
+                                let w = if !players {
+                                    if rng.next() > 0.75 { 0.2 } else { 0.0 }
+                                } else if rng.next() > 0.5 {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                if w > 0.0 {
+                                    sum += w;
+                                    tw.push((t, sum));
+                                }
+                            }
+                            let t = match tw.len() {
+                                0 => None,
+                                1 => Some(tw[0].0),
+                                _ => {
+                                    let r = rng.next() * sum;
+                                    tw.iter().find(|(_, c)| *c > r).or(tw.last()).map(|(t, _)| *t)
+                                }
+                            };
+                            town_point = t.and_then(|t| {
+                                area_point(towns[t].position, order_radius(Some(towns[t].radius())), true, || rng.next(), |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND))
+                            });
+                        }
+                        // else a point of the zone ((stand-in for F048102, the zone's spawn
+                        // point) a point near its middle); no zone picked: (stand-in for
+                        // F048158, a loaded zone of the biome) its own zone
+                        let point = town_point.or_else(|| {
+                            let z = zone.unwrap_or(here);
+                            let (cx, cz) = zone_centre(z.0, z.1);
+                            area_point([cx, me[1], cz], kenshi_world::ZONE_SIZE * 0.8, true, || rng.next(), |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND))
+                        });
                         if let Some(q) = point {
                             p.pathing.go_to(p.id, &p.mover, q, false, manager);
                         }
@@ -6674,15 +8173,20 @@ impl Sim {
                     }
                 }
                 // a goal at the front of its own plan (F036921 keeps a goal with a target
-                // condition as a step, +0x4): its steps have run, or its target condition held
-                // already (the plan the goal alone), so it is done
+                // condition as a step, +0x4): F036907 drops it when done (F039865: with no
+                // completion conditions, always); one with completion conditions is checked
+                // by the task system on the next tick (`TaskSystem::check_running`)
                 t if kenshi_ai::task_def::def(t).is_some_and(|d| d.f134 == 0) => {
-                    p.ai.queue.remove(0);
+                    if kenshi_ai::task_def::def(t).is_some_and(|d| d.done_when.is_empty()) {
+                        p.ai.pop_front_task();
+                    } else {
+                        p.ai.pending_check = true;
+                    }
                     p.started = false;
                 }
                 _ => {
                     *dropped.entry(step.task).or_default() += 1;
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                 }
             }
         }
@@ -6699,7 +8203,20 @@ impl Sim {
             *self.dropped_steps.entry(k).or_default() += n;
         }
         // one path request answered per tick (F032235)
-        if let Some((who, result)) = manager.update(nav) {
+        if let Some((who, result)) = manager.update_on(nav, &mut |x, z| terrain.height_at(x, z).unwrap_or(NO_GROUND)) {
+            // F040658: with each path answered the character takes the gate code where it
+            // stands (vtable 0x120): its building's (F039242, vtable 0x118), else the navmesh's
+            // there (F030336); none (-1) leaves it. (assumption) Every answer: the answer's kind
+            // F040658 tests (+0x28 4) is not identified.
+            if let Some(p) = folk.get_mut(who) {
+                let c = match p.inside {
+                    Some(b) => self.building_codes.get(b).copied().unwrap_or(-1),
+                    None => nav.code_at(p.mover.position),
+                };
+                if c >= 0 {
+                    p.area = c;
+                }
+            }
             if std::env::var("TOWN_DEBUG").is_ok() {
                 match &result {
                     kenshi_world::navmesh::PathResult::Found(f) => eprintln!(
@@ -6722,11 +8239,60 @@ impl Sim {
                     folk[who].gate_in_way = Some(k);
                 }
             }
+            // (stand-in) a gate whose doorway is shut on the navmesh (a town's flipped by its
+            // door, F032194; a player's painted, crate::player_cut) leaves no way round it to
+            // find: the gate on the way by the gate codes (F030347, as "Open gate"'s finder
+            // F038674 takes it) from my code to the goal's, when its barrier stops me
+            if !matches!(result, kenshi_world::navmesh::PathResult::Found(_))
+                && folk[who].gate_in_way.is_none()
+                && let Some(r) = manager.last.as_ref().filter(|r| !r.pass.ignore)
+            {
+                let (a, b) = (folk[who].area, nav.code_at(r.goal));
+                let at = r.start.map(|v| v / METRES);
+                let codes = &door_facts.door_codes;
+                let g = (a != b && a >= 0 && b >= 0)
+                    .then(|| {
+                        gate_codes.route(at, a, b, &|g| {
+                            let s = door_states.get(g)?;
+                            let &(outside, inside) = codes.get(g)?;
+                            Some((s.door.position, outside, inside, s.broken || s.phase == DOOR_OPEN))
+                        })
+                    })
+                    .flatten();
+                if let Some(g) = g
+                    && let Some(Some(k)) = barrier_of.get(g)
+                    && let Some(bar) = nav.barriers.get(*k)
+                    && bar.shut
+                    && bar.owner != r.pass.faction
+                    && !(r.pass.player && !bar.locked)
+                {
+                    folk[who].gate_in_way = Some(*k);
+                }
+            }
             // F044546 (from Task_Move's update, F030731, and the other moving tasks): a path that
-            // can't be had puts its target in the AI's ignore map for 20 s and ends the task
+            // can't be had puts its target in the AI's ignore map for 20 s and ends the task.
+            // A building target (a furniture, hand type 0) is ignored only once none of its
+            // use nodes is left free (F037753, asked before F037758 reserves the one nearest the
+            // goal). (not ported) F028556's calls to the AI's two listeners (+0x210, +0x48),
+            // whose classes are not identified.
             if !matches!(result, kenshi_world::navmesh::PathResult::Found(_)) && folk[who].gate_in_way.is_none() {
                 let p = &mut folk[who];
                 let target = p.ai.queue.first().map(|s| s.target).or(p.ai.current.as_ref().map(|c| c.target));
+                if let Some(Target::Furniture(f)) = target {
+                    let free = kenshi_world::nodes::has_free_use_node(&use_nodes[f], &node_reserved[f]);
+                    if let Some(dest) = p.pathing.last_goal {
+                        kenshi_world::nodes::reserve_use_node(&use_nodes[f], &mut node_reserved[f], dest, hours_gone);
+                    }
+                    if !free {
+                        let k = crate::loot::BOX_OWNER + f;
+                        match p.ignored.iter_mut().find(|i| i.0 == k) {
+                            Some(i) => i.1 = IGNORE_SECONDS,
+                            None => p.ignored.push((k, IGNORE_SECONDS)),
+                        }
+                    }
+                    p.ai.queue.clear();
+                    p.rethink = true;
+                }
                 if let Some(Target::Person(t)) = target {
                     match p.ignored.iter_mut().find(|i| i.0 == t) {
                         Some(i) => i.1 = IGNORE_SECONDS,
@@ -6759,10 +8325,10 @@ impl Sim {
             }
         }
         // the fighters' movers push against their sensors' lists (F024363 / F046548), less
-        // those that push no one (carried, seated: `crate::crowd::Body::pushes`)
+        // those that push no one (off screen, carried, seated: `crate::crowd::Body::pushes`)
         let pushes: Vec<bool> = folk
             .iter()
-            .map(|p| p.carried_by.is_none() && !p.operating.is_some_and(|k| matches!(furn_functions[k], BF_CHAIR | kenshi_world::furniture::BF_THRONE)))
+            .map(|p| p.on_screen && p.carried_by.is_none() && !p.operating.is_some_and(|k| matches!(furn_functions[k], BF_CHAIR | kenshi_world::furniture::BF_THRONE)))
             .collect();
         for p in folk.iter() {
             arena.f[p.id].near = p.near.iter().copied().filter(|&o| pushes.get(o).copied().unwrap_or(false)).collect();
@@ -6829,6 +8395,8 @@ impl Sim {
         // knocked out come round once it allows (wake_ready)
         let mut woken: Vec<usize> = Vec::new();
         let mut unfed: Vec<(usize, f32)> = Vec::new();
+        // the player's dead, with what killed them (F044601's message log line)
+        let mut died: Vec<(usize, &'static str)> = Vec::new();
         // each bed's healing when slept in: its BUILDING's "output rate" (a camp bed's 4, "a 400%
         // heal rate when sleeping"), 1 where it gives none
         let bed_rate: Vec<f32> = self.furn.iter().map(|b| self.data.get(&b.record).and_then(|r| r.floats.get("output rate").copied()).filter(|&v| v > 0.0).unwrap_or(1.0)).collect();
@@ -6895,7 +8463,9 @@ impl Sim {
                 }
                 let shown = (h.level + h.stomach + h.queued) * 100.0;
                 let hungry = h.queued <= 0.0 && h.level < 2.5 && (p.player || h.level < 2.1);
-                if !p.down && hungry && p.carried_by.is_none() {
+                // (an animal holding something in its mouth eats that instead: CharacterAnimal's
+                // F039277, crate::mouth)
+                if !p.down && hungry && p.carried_by.is_none() && p.mouth.is_none() {
                     if let Some((food, bite)) = p.inventory.eat(h.level) {
                         f.medical.hunger.eat(bite);
                         if p.player || std::env::var("KENSHI_HUNGER_DEBUG").is_ok() {
@@ -6912,6 +8482,9 @@ impl Sim {
                     eprintln!("t {t:.1} person {} died", p.id);
                     if let Some(c) = p.character.clone() {
                         world.pending_deaths.push(c);
+                    }
+                    if p.player {
+                        died.push((p.id, f.medical.death_note()));
                     }
                 }
                 p.dead = true;
@@ -6967,17 +8540,29 @@ impl Sim {
             }
         }
         prof.mark("sim: medical");
-        // (the player's) come round while enemies fight near: playing dead until they leave, an
-        // order to stand up, or a move order ("To get up, right click to move")
-        let fighting: Vec<[f32; 3]> = folk.iter().filter(|q| !q.player && !q.down && !q.dead && arena.f[q.id].active).map(|q| q.mover.position_units()).collect();
+        // @fn F039255
+        // @fn F039205
+        // @fn F039262
+        //
+        // Playing dead: the body state 1 (Character +0xe0). Coming round (F039255: the state 3 or
+        // 4 and F010e06 lets it wake), a human (no animal, vtable 0x248) takes the state 1 if
+        // its stealth flag (+0xd4, order 3) is on, else 0; in a bed or cage (+0x2f8) or getting
+        // up (+0x278) 0. The state 1 holds, lying down, until the update finds the aggression
+        // flag (+0x2b0, F033851: an aggressor of mine within 40 units), an order to move
+        // (F039205 0 / 1 / 2 / 0x10) or to stop sneaking (4) sets 0, or an order to stand
+        // (0x1c / 0x41, F039262, "Stand Up") clears its 0x40. Enemies leaving do not end it
+        // (F047087's text says "waiting for all the enemies to leave").
+        // (assumption) an order to move taken as any order given while it lies (order_picked
+        // sets `stand_up`), kept to run once it is up, as the orders it held; the stand order
+        // taken as getting it up (F039262 clears only the AI's 0x40, the planner's Getting up
+        // then runs).
         let mut woken_now = Vec::new();
         for id in woken {
             let p = &mut folk[id];
-            if p.player && p.carried_by.is_none() {
-                let at = p.mover.position_units();
-                let near = fighting.iter().any(|q| (q[0] - at[0]).hypot(q[2] - at[2]) < 800.0);
-                let up = std::mem::take(&mut p.stand_up) || !p.ai.orders.is_empty();
-                if near && !up {
+            let stand = std::mem::take(&mut p.stand_up);
+            if !arena.f[id].body.animal && p.bed.is_none() && p.prison.is_none() && p.sneaking {
+                let up = stand || p.aggressed;
+                if !up {
                     if !p.playing_dead {
                         eprintln!("t {t:.1} person {id} plays dead");
                     }
@@ -6985,10 +8570,12 @@ impl Sim {
                     continue;
                 }
             }
+            // its orders run once it is up (assumption)
+            let kept = if p.playing_dead { std::mem::take(&mut p.ai.orders) } else { Vec::new() };
             p.playing_dead = false;
-            woken_now.push(id);
+            woken_now.push((id, kept));
         }
-        for id in woken_now {
+        for (id, kept) in woken_now {
             arena.f[id].medical.knocked_out = false;
             arena.f[id].medical.coma = false;
             let len = arena.sh.lengths.get("standing up 3").copied().unwrap_or(0.0);
@@ -7000,6 +8587,8 @@ impl Sim {
                 stand_on_ground(&mut p.mover.position, terrain, nav);
                 arena.f[id].mover.position = p.mover.position;
                 p.getting_up = get_up_time(len, arena.f[id].prone());
+                order_get_up(p, arena.f[id].body.animal, arena.f[id].prone());
+                p.ai.orders.extend(kept);
                 p.rethink = true;
                 eprintln!("t {t:.1} person {id} comes round");
             }
@@ -7029,16 +8618,16 @@ impl Sim {
             }
         }
         prof.mark("sim: wake, leave fights");
-        // (stand-in for F041469, the camera's view: the simulation has none) every point is
-        // out of view
-        let out_of_view = |_: [f32; 3]| false;
+        // F041469, the camera's view of a point (crate::world::ScreenView)
+        let visible = |q: [f32; 3]| screen.point_in_view(q.map(|v| v / METRES));
         // the crowd as each mover meets it when it steps (crate::crowd, F024363): where each
-        // one stands, and who pushes (not one carried, nor one sitting on a chair or throne)
+        // one stands, and who pushes (one on screen, Character +0x1a9; not one carried, nor one
+        // sitting on a chair or throne)
         let mut crowd = crate::crowd::Crowd::new(folk.iter().filter(|p| !p.away).map(|p| crate::crowd::Body {
             id: p.id,
             position: p.mover.position,
             radius: p.mover.radius,
-            pushes: p.carried_by.is_none() && !p.operating.is_some_and(|k| matches!(furn_functions[k], BF_CHAIR | kenshi_world::furniture::BF_THRONE)),
+            pushes: p.on_screen && p.carried_by.is_none() && !p.operating.is_some_and(|k| matches!(furn_functions[k], BF_CHAIR | kenshi_world::furniture::BF_THRONE)),
         }));
         for p in folk.iter_mut() {
             if p.away {
@@ -7055,9 +8644,7 @@ impl Sim {
                     // (the arena's step, from where it last stood)
                     kenshi_char::movement::walk_step(&mut p.mover, nav, &mut p.pathing.face, &mut p.pathing.walls, [to[0] - from[0], to[1] - from[1], to[2] - from[2]], dt);
                     p.pathing.stepped(&p.mover);
-                    if p.inside.is_none() {
-                        stand_on_ground(&mut p.mover.position, terrain, nav);
-                    }
+                    stand_body(&mut p.mover.position, p.inside.is_some(), p.on_screen, terrain, nav, &arena.obstacles);
                     arena.f[p.id].mover.position = p.mover.position;
                 }
                 p.mover.velocity = [0.0; 3];
@@ -7075,28 +8662,64 @@ impl Sim {
             let held = p.operating.is_some() || p.bed.is_some() || p.prison.is_some() || p.carried_by.is_some() || p.dead;
             // AICharacter::step (F024365) with the push it meets (F024363)
             let goal = p.pathing.follow.as_ref().map(|f| f.path.goal);
-            let (push, taken) = if held { (None, false) } else { crowd.push(p.mover.position, p.mover.radius, goal, &p.near, || rng.next()) };
+            // (the off-screen step F024366 meets no crowd)
+            let (push, taken) = if held || (p.straight.is_none() && !(p.on_screen && dt < OFFSCREEN_STEP)) { (None, false) } else { crowd.push(p.mover.position, p.mover.radius, goal, &p.near, || rng.next()) };
             p.mover.avoid = push;
             if held {
                 // no step
             } else if let Some((dir, dist)) = p.straight {
                 // CharMovement mode 2 (F040650): the mover held (state 3); steered, then its
                 // step meets the crowd again and moves against the walls
-                p.pathing.prelude(p.id, &mut p.mover, nav, manager, &out_of_view);
+                p.pathing.prelude(p.id, &mut p.mover, nav, manager, &visible);
                 let cut = direct(&mut p.mover, nav, p.pathing.face, &mut p.pathing.walls, dir, dist, dt);
                 let (again, _) = crowd.push(p.mover.position, p.mover.radius, None, &p.near, || rng.next());
                 kenshi_char::movement::paused_step(&mut p.mover, nav, &mut p.pathing.face, &mut p.pathing.walls, again, cut);
                 p.pathing.stepped(&p.mover);
             } else {
-                p.pathing.tick(p.id, &mut p.mover, nav, manager, &out_of_view, dt);
-                // someone stands on the goal: the path ends where the mover is (+0x88 = 1)
-                if taken {
-                    p.pathing.follow = None;
+                // CharMovement::update (F040650): a mover goTo sent to the loaded zones' edge
+                // stops at it, or, with no path on, calls goTo again for the road way's marker
+                // (the way on), else its destination
+                let marker = world.grid.as_deref().and_then(|g| p.roads.path.as_ref().filter(|r| r.is_active()).map(|r| r.target(&g.roads)));
+                p.pathing.edge_retry(p.id, &p.mover, marker, manager);
+                // F040653's 17th try there with no path: on the road way, nothing more; else the
+                // roads to the destination (F040644) at a road factor of 0.2 (+0x100 for the
+                // call), the tries over once they are taken
+                if let Some(d) = p.pathing.edge_gave_up.take()
+                    && !p.roads.active()
+                    && let Some(g) = world.grid.as_deref()
+                {
+                    let f = std::mem::replace(&mut p.roads.road_factor, 0.2);
+                    let me = p.mover.position_units();
+                    p.roads.route(&g.roads, me, d);
+                    p.roads.road_factor = f;
+                    if p.roads.active() {
+                        p.pathing.edge_tries = 0;
+                    }
+                }
+                // F040650: on screen (+0x1a9) and a step under 0.5 s, AICharacter::step
+                // (F024365); else the off-screen step (F024366), which puts one walking into
+                // the camera's view on screen (F024362: +0x1a9 = 1; (not ported) its +0xe4 =
+                // 0x101). The step's time is Character +0xc4, which F039112 passes to
+                // CharMovement vtable 11 (0x1405c7c85): the frame time plus what F039194 piled
+                // up in +0xc0 while off screen (F039249 sums and clears it). (assumption) The sim
+                // steps everyone every tick, so +0xc0 stays empty and the time is the tick's.
+                if p.on_screen && dt < OFFSCREEN_STEP {
+                    p.pathing.tick(p.id, &mut p.mover, nav, manager, &visible, dt);
+                    // someone stands on the goal: the path ends where the mover is (+0x88 = 1)
+                    if taken {
+                        p.pathing.follow = None;
+                    }
+                } else if p.pathing.offscreen_tick(p.id, &mut p.mover, nav, manager, &visible, &|a, b| screen.segment_enters(a, b), dt) {
+                    p.on_screen = true;
                 }
             }
             p.mover.avoid = None;
-            // outdoors the body stands on the terrain, not the navmesh
-            if p.inside.is_none() {
+            // the body stands where F040642's ray meets (outdoors the terrain or a building's
+            // solid, not the navmesh); (stand-in) one held in place (a bed, a seat, a cage,
+            // carried) as before: outdoors on the ground
+            if !held {
+                stand_body(&mut p.mover.position, p.inside.is_some(), p.on_screen, terrain, nav, &arena.obstacles);
+            } else if p.inside.is_none() {
                 stand_on_ground(&mut p.mover.position, terrain, nav);
             }
             crowd.moved(p.id, p.mover.position);
@@ -7104,7 +8727,8 @@ impl Sim {
             // direction (+0xd0)
             let (v, speed) = measured_velocity(before, p.mover.position_units(), dt);
             p.speed = speed;
-            if speed > 0.1 {
+            // (one teleported into a cage keeps the cage's turn, F039131: not the jump's way)
+            if speed > 0.1 && p.prison.as_ref().is_none_or(|q| q.out) {
                 p.facing = v.map(|c| c / speed);
             }
             // moving trains the player's people (F047463, for a squad of the player's): in deep
@@ -7133,6 +8757,10 @@ impl Sim {
             }
         }
         prof.mark("sim: moving");
+        for (id, note) in died {
+            let name = self.display_name(id);
+            self.messages.push(note.replace("{1}", &name));
+        }
         self.t += dt;
         self.tick += 1;
         if self.tick.is_multiple_of(60) {
@@ -7144,7 +8772,6 @@ impl Sim {
         }
         if self.tick.is_multiple_of(60) {
             self.meet_tick();
-            self.capture_tick();
             self.intruders_tick();
             self.speech_tick();
             self.loot_tick();
@@ -7183,6 +8810,9 @@ impl Sim {
         prof.mark("sim: hazards");
         self.escort_tick();
         self.pickup_tick();
+        self.weapons_tick();
+        self.mouth_tick();
+        self.eating_crops_tick(dt);
         self.weapon_tick(dt);
         prof.mark("sim: escorts, pickups");
         self.build_tick(dt);
@@ -7192,11 +8822,18 @@ impl Sim {
         self.training_tick(dt);
         self.research_tick(dt);
         self.farm_tick(dt);
-        self.power_tick(dt);
+        self.town_production_tick(dt);
         self.limb_tick();
         prof.mark("sim: base");
+        // CharMovement's ground probe putting the on-screen back on the navmesh (F040642)
+        self.ground_snap();
         self.law_tick(dt);
+        self.weapons_view_tick();
+        self.town_work_view_tick();
+        self.light_tick();
+        self.corpse_tick();
         self.raid_ai_tick(dt);
+        self.camp_ai_tick(dt);
         self.jobs_tick(dt);
         self.put_down_tick(dt);
         self.refresh_equipment();
@@ -7238,7 +8875,17 @@ impl Sim {
         k
     }
 
+    /// @fn F024360
+    ///
     /// A character of the zone's race at `at` (units), with its goals, arena fighter and side.
+    /// Put on the navmesh as AICharacter's constructor puts it when its vertical ray finds no
+    /// face: the closest point kept its radius off the mesh's boundary (F032179 with the
+    /// character's radius, `NavWorld::closest_point_clear`), so it never stands on the
+    /// boundary's edge, where the crowd's first push (F024364 moves by all of it) carries it off the
+    /// mesh for good.
+    /// A squad's member comes at its place in the squad's grid (`squad_slot`, F038271), given
+    /// by the caller in `at`. (stand-in) The point is searched within 50 m, where F024360
+    /// takes the vertical ray, else 3 m.
     pub(crate) fn add_person(
         &mut self,
         at: [f32; 3],
@@ -7250,15 +8897,8 @@ impl Sim {
     ) -> usize {
         let id = self.folk.len();
         let p = at.map(|v| v * METRES);
-        let jitter = [
-            self.rng.next() * 6.0 - 3.0,
-            0.0,
-            self.rng.next() * 6.0 - 3.0,
-        ];
-        let start = self
-            .nav
-            .closest_point([p[0] + jitter[0], p[1], p[2] + jitter[2]], 50.0)
-            .map_or(p, |(_, q)| q);
+        let radius = (self.race.footprint_radius as f64 * 0.1) as f32;
+        let start = self.nav.closest_point_clear(p, 50.0, radius).map_or(p, |(_, q)| q);
         let mut mover =
             Mover::for_character(&self.race, start.map(|v| v / METRES), 1.0, 1.0, false);
         mover.position = start;
@@ -7320,6 +8960,7 @@ impl Sim {
                 weapon_idle: 0.0,
                 caravan: None,
                 first_aid: None,
+                first_aid_robot: None,
                 loot: None,
                 escort: None,
                 build: None,
@@ -7357,7 +8998,9 @@ impl Sim {
             operating: None,
             inside: None,
             bed: None,
+            bed_pose: None,
             woke_at: -100.0,
+            floor_sleep: 0,
             reserved_bed: None,
             faction: faction.clone(),
             down: false,
@@ -7365,10 +9008,15 @@ impl Sim {
             player: false,
             rethink: false,
             gate_in_way: None,
+            dest_building: None,
+            dest_code: 0,
             ignored: Vec::new(),
             sensed: Vec::new(),
+            aggressors: Vec::new(),
             near: Vec::new(),
             sensor_enemies: 0,
+            notice: Vec::new(),
+            sensor_at: 0.0,
             area: -1,
             fight_path: Vec::new(),
             bash_order: None,
@@ -7378,6 +9026,12 @@ impl Sim {
             stalk: None,
             roads: Default::default(),
             aggressed: false,
+            drawn: None,
+            decay: 0.0,
+            flies: false,
+            mouth: None,
+            mouth_at: 0.0,
+            on_screen: false,
         });
         self.folk[id].attacks_neutrals = attacks_neutrals;
         // CharMovement::init (F040657): the road factor of the faction's "road preference"
@@ -7439,6 +9093,17 @@ impl Sim {
         kenshi_world::foliage::zone_buildings(&fd, &self.data, &self.install, zone, |x, z| terrain.height_at(x, z).unwrap_or(0.0))
     }
 
+    /// A piece of furniture added to the sim, with its approach point (`furniture_approach`),
+    /// its use nodes (`kenshi_world::nodes::furniture_use_nodes`) and none of them reserved.
+    pub(crate) fn push_furniture(&mut self, f: Furniture, approach: [f32; 3]) {
+        self.furniture_approach.push(approach);
+        self.use_nodes.push(kenshi_world::nodes::furniture_use_nodes(&self.data, &f.record, f.position, f.rotation));
+        self.node_reserved.push(Vec::new());
+        self.operators.push(None);
+        self.bed_taken.push(None);
+        self.furn.push(f);
+    }
+
     pub fn add_zone(&mut self, zx: i32, zy: i32, res: &kenshi_io::resources::Resources) -> usize {
         if !self.zones.insert((zx, zy)) {
             if !self.quiet_zones {
@@ -7450,6 +9115,7 @@ impl Sim {
         let mut placed = kenshi_world::read_zone(&self.install, zx, zy).map(|z| placements(&z)).unwrap_or_default();
         // and the buildings its foliage makes (F041802: the resource rocks)
         placed.extend(self.foliage_buildings((zx, zy)));
+        self.apply_bought(&mut placed);
         if placed.is_empty() {
             return 0;
         }
@@ -7483,10 +9149,8 @@ impl Sim {
         let furn_off = self.furn.len();
         for mut f in furniture(&data, layouts, &placed) {
             f.placement += off;
-            self.furniture_approach.push(near(&self.nav, f.position, 50.0));
-            self.operators.push(None);
-            self.bed_taken.push(None);
-            self.furn.push(f);
+            let approach = near(&self.nav, f.position, 50.0);
+            self.push_furniture(f, approach);
         }
         // containers (`loot`)
         self.add_containers(&placed, off);
@@ -7525,6 +9189,8 @@ impl Sim {
         let town = current_town(&self.towns, mid, None);
         self.placed.extend(placed.iter().cloned());
         self.update_placed_towns();
+        // the bought buildings' interiors destroyed again as their zone loads (F037770)
+        self.destroy_bought_interiors();
         for (i, pl) in placed.iter().enumerate() {
             let bar = pl.residents.as_deref().and_then(|r| data.get(r)).and_then(|r| r.ints.get("building designation")) == Some(&BD_BAR);
             if bar && town.is_none_or(|t| self.placed_town[off + i] == Some(t)) {
@@ -7632,6 +9298,9 @@ impl Sim {
     pub(crate) fn spawn_resident_squad(&mut self, t: &kenshi_data::GameData, at: [f32; 3], home: Option<usize>) -> Vec<usize> {
         let data = self.data.clone();
         let Some(package) = running_package(&data, t) else {
+            // (stand-in) no people are made without an AI package; its building is still
+            // stocked (F038271's first site: a template of no people)
+            self.squad_made_stock(t, home, None);
             return Vec::new();
         };
         // who it is made of (F038271), the first leading
@@ -7647,10 +9316,12 @@ impl Sim {
         self.note_squad_hunger(pid, t);
         let mut members = vec![];
         for _ in 0..leaders {
+            let at = squad_slot(at, members.len() as u32, 3.0);
             members.push(self.add_person(at, package_goals(&data, package, Role::Leader), None, Some(pid), faction.clone(), 5));
         }
         let leader = members.first().copied();
         for _ in 0..squad {
+            let at = squad_slot(at, members.len() as u32, 3.0);
             members.push(self.add_person(at, package_goals(&data, package, Role::Squad), leader, Some(pid), faction.clone(), 6));
         }
         let sig = *package.ints.get("signal func").unwrap_or(&0);
@@ -7677,9 +9348,8 @@ impl Sim {
                 self.folk[m].duties |= duties;
             }
         }
-        if let Some(&leader) = members.first() {
-            self.open_shop(leader, &t.string_id);
-        }
+        // F038271: the squad's building stocked (`loot::squad_made_stock`)
+        self.squad_made_stock(t, home, members.first().copied());
         let kind = formation_of(&data, t);
         let ms: Vec<Member> = members
             .iter()
@@ -7693,6 +9363,7 @@ impl Sim {
                 self.folk[i].offset = offs[k];
             }
         }
+        self.queue_slaves_and_prisoners(&members, t);
         members
     }
 
@@ -7737,7 +9408,9 @@ impl Sim {
             for k in 0..missing {
                 let Some(c) = roster.get(1 + k % roster.len().saturating_sub(1).max(1)).or(roster.first()).and_then(|c| data.get(c)) else { continue };
                 let faction = faction_of(t).or_else(|| self.folk[leader].faction.clone());
-                let m = self.add_person(at, package_goals(&data, package, Role::Squad), Some(leader), Some(pid), faction, 6);
+                // (assumption) a new member at the next place of the squad's grid from its leader
+                let n = self.folk.iter().filter(|q| q.platoon == Some(pid) && !q.dead).count() as u32;
+                let m = self.add_person(squad_slot(at, n, 3.0), package_goals(&data, package, Role::Squad), Some(leader), Some(pid), faction, 6);
                 self.folk[m].home = self.folk[leader].home;
                 let rng = &mut self.rng;
                 self.folk[m].inventory = kenshi_char::inventory::Inventory::from_template(&data, c, &mut || rng.next() * 100.0);
@@ -7774,16 +9447,19 @@ impl Sim {
         // or, when the second is above 0 and not 100, randInt(first, second), times the squad
         // size multiplier (1 for "dont multiply"), at least one when any; each one's age
         // rand01 x "animal age random" - 0.1 + the third value x 0.01, not below 0)
-        let mut beasts: Vec<(String, f32)> = Vec::new();
+        let mut beasts: Vec<(String, f32, f32)> = Vec::new();
         let age_random = t.floats.get("animal age random").copied().unwrap_or(0.0);
         let mult = if t.bools.get("dont multiply").copied().unwrap_or(false) { 1.0 } else { self.squad_size_mult };
-        for (sid, v) in t.refs("animals").iter().chain(t.refs("animals2").iter()) {
+        // (the "animals2" ones laid out 5 units apart, F038271)
+        let firsts = t.refs("animals").len();
+        for (i, (sid, v)) in t.refs("animals").iter().chain(t.refs("animals2").iter()).enumerate() {
+            let step = if i < firsts { 3.0 } else { 5.0 };
             let first = v[0];
             let n = if 0 < v[1] && v[1] != 100 { self.rand_int(first, v[1]) } else { first };
             let n = if n < 1 { 0 } else { ((n as f32 * mult) as i32).max(1) };
             for _ in 0..n {
                 let age = (self.rng.uniform() * age_random - 0.1 + v[2] as f32 * 0.01).max(0.0);
-                beasts.push((sid.clone(), age));
+                beasts.push((sid.clone(), age, step));
             }
         }
         if leaders + squad == 0 && beasts.is_empty() {
@@ -7795,7 +9471,7 @@ impl Sim {
         let mut members = vec![];
         for _ in 0..leaders {
             let id = self.add_person(
-                at,
+                squad_slot(at, members.len() as u32, 3.0),
                 goals_of(Role::Leader),
                 None,
                 Some(pid),
@@ -7807,7 +9483,7 @@ impl Sim {
         let leader = members.first().copied();
         for _ in 0..squad {
             let id = self.add_person(
-                at,
+                squad_slot(at, members.len() as u32, 3.0),
                 goals_of(Role::Squad),
                 leader,
                 Some(pid),
@@ -7818,10 +9494,10 @@ impl Sim {
         }
         let package_id = package.map(|p| p.string_id.clone());
         // the animals: an all-animal squad's first leads
-        for (sid, age) in &beasts {
+        for (sid, age, step) in &beasts {
             let leader = members.first().copied();
             let role = if leader.is_none() { Role::Leader } else { Role::Squad };
-            let id = self.add_person(at, goals_of(role), leader, Some(pid), faction.clone(), 6);
+            let id = self.add_person(squad_slot(at, members.len() as u32, *step), goals_of(role), leader, Some(pid), faction.clone(), 6);
             self.folk[id].age = *age;
             self.make_animal(id, sid);
             members.push(id);
@@ -7888,7 +9564,26 @@ impl Sim {
         for (k, &i) in members.iter().enumerate() {
             self.folk[i].offset = off[k];
         }
+        self.queue_slaves_and_prisoners(&members, t);
         Some(members)
+    }
+
+    /// @fn F038271
+    ///
+    /// createRandomSquad makes a squad's "slaves" (each template a squad of its own at the
+    /// squad's place, enslaved to it) and, for a squad with a building, its "prisoners" (each
+    /// put in a random free cage of the building, one with no cage left destroyed) as it makes
+    /// the squad, wherever the squad is made: a new game's world, a zone streamed in, a town's
+    /// residents handed out, a squad of the world. The squad `members` of template `t` queued
+    /// for them (made at the next tick: `spawn_owned_slaves`, `spawn_prisoners`).
+    pub(crate) fn queue_slaves_and_prisoners(&mut self, members: &[usize], t: &kenshi_data::GameData) {
+        let Some(&first) = members.first() else { return };
+        if !t.refs("slaves").is_empty() {
+            self.slave_squads.push((first, t.string_id.clone()));
+        }
+        if !t.refs("prisoners").is_empty() {
+            self.prisoner_squads.push((first, t.string_id.clone()));
+        }
     }
 
     /// @fn F038271
@@ -8259,11 +9954,22 @@ impl Sim {
     /// it goes back (the goal "Sheathing weapon", task 7, done once no weapon is in hand).
     /// (assumption) The sheathe task's turn comes a second after the last fight or attack task
     /// (the AI's thinking once a second); knocked out, the weapon is put away with the body.
+    /// A task wanting a weapon in hand (its preconditions 5 or 156, as Get ready or Ransacking
+    /// town) keeps the weapon Task_EquipBestWeapon drew (crate::weapons) out the same way.
+    /// (stand-in) An attack task counts when it is the plan's next step but for moves on the way.
     fn weapon_tick(&mut self, dt: f32) {
+        let wants_hand = |t: u16| kenshi_ai::task_def::def(t).is_some_and(|d| d.preconditions.iter().any(|c| matches!(c, (5 | 156, true, _))));
         for id in 0..self.folk.len() {
             let p = &self.folk[id];
             let f = &self.arena.f[id];
-            let attacking = p.ai.current.iter().chain(p.ai.queue.iter()).chain(p.ai.orders.iter()).any(|t| matches!(t.task, ATTACKING | ATTACKING_ENEMIES | ATTACKING_NEUTRALS));
+            // the plan's next step after its moves (F036911's moving steps), else the goal of an
+            // empty plan, or with no goal the orders (one not planned yet): a plan that puts the
+            // weapon away first (Sheathing weapon, 7, for a step wanting no weapon in hand,
+            // condition 157) is not drawn for, nor one ended (F036907) under another goal
+            let ahead = p.ai.queue.iter().find(|t| !kenshi_ai::task_system::MOVING_TYPES.contains(&t.task));
+            let arms = |t: u16| matches!(t, ATTACKING | ATTACKING_ENEMIES | ATTACKING_NEUTRALS) || wants_hand(t);
+            let attacking = ahead.is_some_and(|t| arms(t.task))
+                || (p.ai.queue.is_empty() && match p.ai.current.as_ref() { Some(t) => arms(t.task), None => p.ai.orders.iter().any(|t| arms(t.task)) });
             let fighting = (f.active || attacking) && !p.down && !p.dead;
             let p = &mut self.folk[id];
             if fighting {
@@ -8276,6 +9982,9 @@ impl Sim {
                 if p.weapon_idle >= WEAPON_SHEATHE_AFTER {
                     p.weapon_out = false;
                 }
+            }
+            if !self.folk[id].weapon_out && self.folk[id].drawn.take().is_some() {
+                self.equip(id);
             }
         }
     }

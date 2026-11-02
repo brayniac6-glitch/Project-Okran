@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "kenshi-game"
-version = "0.4.0-alpha"
+version = "0.5.0-alpha"
 dependencies = [
  "bevy",
  "kenshi-ai",
@@ -3358,6 +3358,7 @@ dependencies = [
  "kenshi-physics",
  "kenshi-render",
  "kenshi-world",
+ "rodio",
  "ron",
  "serde",
 ]
@@ -3404,6 +3405,7 @@ dependencies = [
  "image",
  "kenshi-data",
  "kenshi-io",
+ "smallvec",
 ]
 
 [[package]]

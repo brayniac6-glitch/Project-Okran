@@ -81,7 +81,8 @@ impl Gun {
     ///
     /// A personal crossbow from its CROSSBOW record at `quality` (0 .. 100), `damage_mult` the
     /// global damage factor (0x142133580).
-    /// (assumption) The lerp's factor, lost in the decompilation, is the item's quality / 100.
+    /// The lerp's factor is the item's +0x220 (its quality / 100, `char::quality`): F047098 hands
+    /// it over (`movss xmm2, [rsi + 0x220]` at 0x140898e39) and F033879 passes it to each lerp.
     pub fn personal(data: &GameDataContainer, r: &GameData, quality: f32, damage_mult: f32) -> Gun {
         let t = (quality * 0.01).clamp(0.0, 1.0);
         let f = |k: &str| r.floats.get(k).copied().or_else(|| r.ints.get(k).map(|v| *v as f32));
@@ -286,7 +287,7 @@ pub enum BoltState {
     Flying,
     /// Stuck in a character: (who, its offset from their position).
     InCharacter(usize, [f32; 3]),
-    /// Stuck in the ground.
+    /// Stuck in the ground (the terrain or a building).
     InGround,
 }
 
@@ -321,8 +322,25 @@ pub struct Bolt {
 pub enum BoltHit {
     /// A character, to be dealt the bolt's damage.
     Character(usize),
-    /// The ground at this point (the "Impact" sound, Impacts "Stone").
+    /// The terrain at this point (its ray hit type 2, the heightfield): the "Impact" sound with
+    /// Impacts the terrain's ground type there (F051636).
     Ground([f32; 3]),
+    /// A building or a map feature at this point: "Impact", Impacts "Stone".
+    Solid([f32; 3]),
+}
+
+/// A bolt meeting the terrain at less than this |cos| between its flight and the ground's
+/// normal (under ~5.7 degrees to the slope) glances off and is gone (F033856, 0.1).
+pub const GLANCE: f32 = 0.1;
+
+/// The terrain's normal at (x, z) from `ground(x, z)`: (stand-in for the PhysX heightfield
+/// triangle's normal the ray result carries, F033856's +0x14) the height's slope across one
+/// heightmap sample spacing (18 units).
+pub fn terrain_normal(ground: &mut dyn FnMut(f32, f32) -> f32, x: f32, z: f32) -> [f32; 3] {
+    const H: f32 = 9.0;
+    let dx = ground(x + H, z) - ground(x - H, z);
+    let dz = ground(x, z + H) - ground(x, z - H);
+    normalise([-dx, 2.0 * H, -dz])
 }
 
 /// @fn F033867
@@ -404,12 +422,18 @@ impl Bolt {
     ///
     /// A tick of flight: the bolt looks ahead twice its step; a character in the way is hit -
     /// unless they aren't the target nor the shooter's enemy and a roll under the pass chance
-    /// lets the bolt by; the ground stops it. Otherwise it moves on, and once past its flight
-    /// distance its nose drops 8 degrees a second, gone 5000 units later.
+    /// lets the bolt by; the ground stops it, except the terrain met at a glance (|cos| to its
+    /// normal under [`GLANCE`]): then the bolt is gone, unheard. Otherwise it moves on, and once
+    /// past its flight distance its nose drops 8 degrees a second, gone 5000 units later.
     /// (as Kenshi) The drop is a pitch about the world x axis (Node::pitch in world space), so a
     /// bolt flying along x rolls instead of dropping and one flying toward -z climbs.
     /// Characters are their hulls ([`Body`]); the shooter is never hit; the ground is
-    /// `ground(x, z)`; (not ported) water is not traced.
+    /// `ground(x, z)`.
+    /// (as Kenshi) Water does not stop a bolt: the bolt's ray (its query's groups 0x87fde47,
+    /// `arena::BOLT_GROUPS`) is a PhysX one, and the water is only drawn (F050961 makes Ogre
+    /// planes at the water height, no physics), so a bolt flies on under the surface and sticks
+    /// in the lake bed, its Impacts the terrain's ground type there (F051636 -> F051635: the
+    /// biome's, not "Water").
     pub fn update(&mut self, dt: f32, bodies: &[Body], ground: &mut dyn FnMut(f32, f32) -> f32, roll: impl FnMut() -> f32) -> Option<BoltHit> {
         self.update_among(dt, bodies, ground, &mut |_, _, _| None, roll)
     }
@@ -446,12 +470,15 @@ impl Bolt {
                 p[1] <= ground(p[0], p[2])
             })
         };
-        let ground_t = match (ground_t, walls(self.pos, self.dir, ahead)) {
-            (Some(g), Some(w)) => Some(g.min(w)),
-            (g, w) => g.or(w),
+        // the nearest solid: (distance, whether the terrain)
+        let solid = match (ground_t, walls(self.pos, self.dir, ahead)) {
+            (Some(g), Some(w)) if w < g => Some((w, false)),
+            (Some(g), _) => Some((g, true)),
+            (None, Some(w)) => Some((w, false)),
+            (None, None) => None,
         };
         if let Some((t, who, enemy)) = best
-            && ground_t.is_none_or(|g| t <= g)
+            && solid.is_none_or(|(g, _)| t <= g)
         {
             let passes = Some(who) != self.target && !enemy && roll() < self.pass;
             if !passes {
@@ -462,11 +489,16 @@ impl Bolt {
                 return Some(BoltHit::Character(who));
             }
         }
-        if let Some(g) = ground_t {
+        if let Some((g, terrain)) = solid {
             let at = add(self.pos, scale(self.dir, g));
             self.pos = at;
+            // F033856: a terrain hit (type 2) at a glance: the harpoon's state 0, gone
+            if terrain && dot(terrain_normal(ground, at[0], at[2]), self.dir).abs() < GLANCE {
+                self.age = f32::INFINITY;
+                return None;
+            }
             self.state = BoltState::InGround;
-            return Some(BoltHit::Ground(at));
+            return Some(if terrain { BoltHit::Ground(at) } else { BoltHit::Solid(at) });
         }
         self.pos = add(self.pos, scale(self.dir, step));
         if self.left <= 0.0 {
@@ -527,7 +559,10 @@ pub struct Turret {
     pub yaw: f32,
     pub pitch: f32,
     /// How fast it turns (rad/s): power factor x "aim speed" x (1 + output rate x 0.01) (F033785).
-    /// (assumption) F03c5ce turns the head by this many radians a second.
+    /// F033784 hands it to F036039 (thunk 0x14003c5ce) each update with the aim point; F036039
+    /// passes it to each of the turret's turning parts (+0x228 list, their vtable 0x10) and keeps
+    /// the largest answer. (assumption) Those parts turn by it in radians a second: their class
+    /// is not found (PhysicsCollection::RotatingEnt's slot 0x10 is not it).
     pub turn: f32,
     /// The turning speed at full power, and the power factor.
     pub full_turn: f32,
@@ -738,5 +773,66 @@ mod tests {
         b.pass = 0.0;
         b.pos = [0.0, 10.0, 90.0];
         assert_eq!(b.update(1.0 / 60.0, &[friend], &mut |_, _| -100.0, || 0.5), Some(BoltHit::Character(2)));
+    }
+
+    fn falling(dir: [f32; 3]) -> Bolt {
+        Bolt {
+            pos: [0.0, 110.0, 0.0],
+            dir: normalise(dir),
+            speed: 600.0,
+            left: 1000.0,
+            damage: 10.0,
+            pass: 0.0,
+            shooter: 0,
+            target: None,
+            age: 0.0,
+            state: BoltState::Flying,
+            mesh: None,
+            mounted: false,
+        }
+    }
+
+    #[test]
+    fn a_steep_bolt_sticks_in_the_ground_under_water() {
+        // the lake bed at 50: the water's surface (100) is not in the bolt's trace
+        let mut b = falling([0.0, -1.0, 1.0]);
+        let mut hit = None;
+        for _ in 0..60 {
+            if let Some(h) = b.update(1.0 / 60.0, &[], &mut |_, _| 50.0, || 0.5) {
+                hit = Some(h);
+                break;
+            }
+        }
+        assert!(matches!(hit, Some(BoltHit::Ground(at)) if at[1] <= 50.0 + 1e-3 && at[1] > 40.0), "{hit:?}");
+        assert_eq!(b.state, BoltState::InGround);
+    }
+
+    #[test]
+    fn a_glancing_bolt_is_gone() {
+        // 3 degrees down onto flat ground: |cos| to the normal ~0.05, under 0.1
+        let a = 3f32.to_radians();
+        let mut b = falling([0.0, -a.sin(), a.cos()]);
+        b.pos = [0.0, 51.0, 0.0];
+        for _ in 0..60 {
+            assert_eq!(b.update(1.0 / 60.0, &[], &mut |_, _| 50.0, || 0.5), None);
+            if b.gone() {
+                break;
+            }
+        }
+        assert!(b.gone());
+        assert_eq!(b.state, BoltState::Flying);
+    }
+
+    #[test]
+    fn a_wall_is_stone() {
+        let mut b = falling([0.0, 0.0, 1.0]);
+        let h = b.update_among(1.0 / 60.0, &[], &mut |_, _| 0.0, &mut |_, _, _| Some(5.0), || 0.5);
+        assert_eq!(h, Some(BoltHit::Solid([0.0, 110.0, 5.0])));
+    }
+
+    #[test]
+    fn terrain_normal_follows_the_slope() {
+        let n = terrain_normal(&mut |x, _| x, 0.0, 0.0);
+        assert!((n[0] + 0.5f32.sqrt()).abs() < 1e-5 && (n[1] - 0.5f32.sqrt()).abs() < 1e-5 && n[2].abs() < 1e-6, "{n:?}");
     }
 }

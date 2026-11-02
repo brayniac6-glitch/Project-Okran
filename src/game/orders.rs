@@ -147,6 +147,7 @@ impl Sim {
     }
 
     pub(crate) fn get_out_of_bed(&mut self, id: usize) {
+        self.folk[id].bed_pose = None;
         if let Some(b) = self.folk[id].bed.take()
             && let Some(t) = self.bed_taken.get_mut(b)
             && *t == Some(id)
@@ -177,9 +178,15 @@ impl Sim {
                     self.get_out_of_bed(id);
                     continue;
                 }
-                let at = pos.map(|v| v * kenshi_world::navmesh::METRES);
+                // Task_UseBed's update (F031221 -> F039131): placed each step where its start
+                // put it (one laid in by another, Put in bed, on the bed's centre)
+                let pose = self.folk[id].bed_pose;
+                let at = pose.map_or(pos, |q| q.0).map(|v| v * kenshi_world::navmesh::METRES);
                 let p = &mut self.folk[id];
                 p.mover.position = at;
+                if let Some((_, f)) = pose {
+                    p.facing = f;
+                }
                 p.mover.velocity = [0.0; 3];
                 self.arena.f[id].mover.position = at;
                 keep.push(e);
@@ -197,14 +204,28 @@ impl Sim {
                 continue;
             }
             if e.put {
-                let Some(w) = self.folk[id].carrying.take() else { continue };
+                // F031341: the bed paid for (crate::bed_rental); not, the errand ends
+                let Some(w) = self.folk[id].carrying else { continue };
+                if !self.put_in_bed_check(id, w, e.bed) {
+                    continue;
+                }
+                self.folk[id].carrying = None;
                 self.lay_in_bed(w, e.bed);
                 let name = self.display_name(w);
                 self.messages.push(format!("{name} has been put in bed."));
                 keep.push(BedErrand { id: w, bed: e.bed, put: false, lying: true, age: 0.0 });
             } else {
+                // Task_UseBed's start (F031339): its check (F031338: power, the bed paid for,
+                // crate::bed_rental); failed, the errand ends
+                if !self.use_bed_check(id, e.bed) {
+                    continue;
+                }
                 self.folk[id].ai.orders.clear();
+                // F031339: the use point from where it stands and the node's turn (`bed_pose`)
+                let me = self.folk[id].mover.position_units();
+                let pose = crate::sim::bed_pose(&self.data, &self.furn[e.bed], &self.use_nodes[e.bed], &self.node_reserved[e.bed], me);
                 self.lay_in_bed(id, e.bed);
+                self.folk[id].bed_pose = Some(pose);
                 e.lying = true;
                 keep.push(e);
             }
@@ -255,10 +276,9 @@ impl Sim {
     /// goes to `patient` and splints their broken limbs; none with a kit says so ("I don't have
     /// a splint kit.").
     pub fn order_splint(&mut self, ids: &[usize], patient: usize) {
-        let Some(&medic) = ids.iter().find(|&&i| !self.folk[i].down && self.splint_kit(i).is_some()) else {
-            if let Some(&i) = ids.first() {
-                self.said.push((i, "I don't have a splint kit.".to_string()));
-            }
+        // (F039262) Splinting (0xf9) refused by those with no splint kit, aloud
+        let ok = self.refuse_orders(ids, crate::order_refusal::SPLINTING, crate::sim::Target::Person(patient));
+        let Some(&medic) = ok.iter().find(|&&i| !self.folk[i].down && self.splint_kit(i).is_some()) else {
             return;
         };
         if medic != patient {
@@ -827,6 +847,12 @@ impl Sim {
     pub fn toggle_jobs(&mut self, ids: &[usize]) {
         let Some(&first) = ids.iter().find(|&&i| self.folk.get(i).is_some_and(|p| p.player)) else { return };
         let on = !self.folk[first].jobs_on;
+        self.set_jobs(ids, on);
+    }
+
+    /// Order 0xf to the player's people of `ids` (F039205 -> F036819): their job lists' free
+    /// will on or off.
+    pub fn set_jobs(&mut self, ids: &[usize], on: bool) {
         for &id in ids {
             if let Some(p) = self.folk.get_mut(id)
                 && p.player
@@ -871,14 +897,28 @@ impl Sim {
     pub fn toggle_stance(&mut self, ids: &[usize], which: StanceOrder) {
         let Some(&first) = ids.iter().find(|&&i| self.folk.get(i).is_some_and(|p| p.player)) else { return };
         let on = !self.has_stance(first, which);
+        self.set_stance(ids, which, on);
+    }
+
+    /// @fn F039205
+    ///
+    /// A stance order (0xb block, 0xc hold, 0xd passive, 0xe taunt, 0x11 ranged) on or off for
+    /// each of the player's people of `ids`. Block is taken on only by a human (the Character's
+    /// vtable +0x250 answers null for an animal), off by anyone; hold keeps the spot.
+    pub fn set_stance(&mut self, ids: &[usize], which: StanceOrder, on: bool) {
         for &id in ids {
             if !self.folk.get(id).is_some_and(|p| p.player) {
                 continue;
             }
+            let animal = self.arena.f.get(id).is_some_and(|f| f.body.animal);
             let at = self.folk[id].mover.position_units();
             let p = &mut self.folk[id];
             match which {
-                StanceOrder::Block => p.stance.block = on,
+                StanceOrder::Block => {
+                    if !animal || !on {
+                        p.stance.block = on;
+                    }
+                }
                 StanceOrder::Hold => {
                     p.stance.hold = on;
                     p.hold_at = on.then_some(at);

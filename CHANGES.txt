@@ -1,0 +1,694 @@
+Checks baseline changes on agent/world (ai13), for review at merge time.
+
+abf81b8 (goTo to the loaded zones' edge, F040653 / F032180 / F051571): save_trip.txt, 4 lines
+
+  t 14.1 homeless squad slave hunters------ (8 people) spawned in zone 20.31 at [-52134.0, 946.0, -96.0]
+  -> (9 people) ... at [-51003.0, 1236.0, -32.0]
+  saved 64 people, 1 zones, 368433 bytes  ->  saved 65 people, 1 zones, 372975 bytes
+  people 64 -> 64, differing 0; ...       ->  people 65 -> 65, differing 0; ...
+  after a minute more: 64 people (was 64) ->  after a minute more: 65 people (was 65)
+
+  Why: the commit removes the caravans' stand-in "legs" (sim.rs: a leg of 0.3 of a zone toward
+  the town, picked with area_point, which draws two random numbers a try from the sim's rng).
+  Kenshi has no such legs: CharMovement::order picks one area point in the town and goTo
+  (F040653) takes the character to the loaded zones' edge on the way (F032180). With fewer
+  draws from the shared rng, the next homeless squad (F048143, spawn_homeless) rolls its size
+  (template "num random chars" .. "max", F038271) and its spot differently: 9 slave hunters
+  instead of 8, at another point of zone 20.31. Both are draws Kenshi's own code allows; the
+  line after it and the people counts (64 -> 65) follow from the one extra hunter. What the
+  check tests is unchanged: the save round trip still differs in 0 people and the furniture
+  matches.
+
+ai14: Moving (Task_Move) to a character walks to it (F031315 / F030732): law_test.txt, fights_fog_raid.txt
+
+  Why: Task_Move's start (F031315) sends the character to its target object whatever it is
+  (F04b2db), and runs (setMoveSpeed 2) after a character target moving faster than 20; its end
+  (F030732) sets an NPC back to walking. The rewrite passed a Moving step to a character over
+  at once unless a talk task followed (a stand-in), so plans such as [Moving to X, Attacking]
+  or [Moving to X, Release from prison] started their second step wherever the character
+  stood. Now the step walks there (done at isAtLocation, or ended at the think once the next
+  step's preconditions hold, F036911).
+
+  law_test [B] (the escaped prisoner): the guards' [Moving to 72, Attacking] plans now take
+  them to him (running: he flees faster than 20). He is knocked out at t 15.5 (was 62.7) and
+  re-caught after 15 s (was 76 s); the many "law: N saw 72 commit CrimeEscapePrison" /
+  "look: N spots escaped prisoner" lines of the long chase go (6090 -> 1812 lines), and so
+  does person 2's repeated "picks up 72" (t 63.7 .. 79.6). The guards' shouts differ from t 6
+  on (the dialogue lines' random picks follow the changed timing). Every section's outcome is
+  the same: state 2, blown 250, bounty 2500; re-caught true; released true.
+  law_test [E]: "released from prison" at t 4, after 2 s (was t 6, after 3 s).
+
+  fights_fog_raid: the Fog raid's attackers walk to their targets before Attacking (4), from
+  t 10 on the fights go differently: 19 knocked out (was 17), one Fogman dies (person 22 at
+  t 70.1), 61 "picks up" lines (was 108); at the end fighting by goal {16: 3, 32: 14} (was
+  {16: 2, 32: 16}). The check still runs to its end (exit 0).
+
+Checks baseline changes on agent/render (sa5), for review at merge time.
+
+4024542 (robotic limbs end to end): farm_trip, feed_trip, fights_fog_raid, haul_trip, jobs_trip,
+law_test, save_trip, sim_bench_hub, task_census_hub
+
+  The changed lines have three causes. I separated them by re-running the checks with each
+  cause switched off in turn: scratchpad sa5_checks_norand, sa5_expA, sa5_expB, sa5_expC.
+
+  1. The shops' grade rolls take random numbers. Restocking (F049397) now gives each crossbow
+     and robotic limb a grade from the shop template's "crossbow levels" / "robotics levels"
+     (F049395 / F049396, grade to level F049345). With more than one possible grade, that is
+     one rand() from the sim's shared rng per item, which Kenshi draws too. Before, every such
+     item came at a fixed quality and drew nothing. Every draw after the first restock
+     therefore moves on.
+     - save_trip: different homeless squads (F048143) spawn: 107 people saved instead of 65.
+       The round trip still differs in 0 people and the furniture matches.
+     - farm_trip, jobs_trip: a different world campaign is triggered (an added Hounds base
+       visit; Swamp Red Sabre Assault in place of Merchant Hive visit).
+     - feed_trip, haul_trip: the operator stands 1 unit off at some samples (the job's random
+       spots). The trips' outcomes are unchanged.
+     - task_census_hub: a different crowd, so 61 paths found / 6 failed (was 52 / 2) and one
+       stall on a path.
+     With the roll fixed at 0.5 (sa5_checks_norand), none of these files changes, and
+     save_trip differs only in its byte count (+2: the stock's qualities).
+  2. First aid ends one tick later. Task_FirstAid's robot mode (F031333): when the flesh pass
+     is done (F031038 returns the mode it was in), the task switches to the robot pass instead
+     of ending. For someone with no robotic part, that pass finds nothing and ends on the next
+     tick.
+     - fights_fog_raid: one position 1 unit off at t 64, a pick-up at t 111.9 instead of 112.0.
+     - law_test: guards 13 / 15 take up task 25 on person 20 fewer times (5 repeated lines
+       gone), and 13 takes up task 64 before 15 (was 15 first).
+     With the robot pass switched off as well (sa5_expA), both files equal the old baseline.
+  3. sim_bench_hub: only the hashes differ. Item gained a `robot` field (a limb's damage, wear
+     and stun), and the bench hashes the inventories' Debug text, so every hash changes. With
+     1 and 2 switched off and shops given no template (sa5_expC), every other line equals the
+     old baseline.
+
+  Crossbow values: Kenshi's item value (F047094) has one branch for CROSSBOW and
+  LIMB_REPLACEMENT, int(lerp(q^2, "value", "value 1")). Grade rolls likewise: F049395
+  (crossbows) and F049396 (limbs) are the two halves of the same restock step. They were
+  ported together so the limbs' prices match Kenshi's. The crossbow value changes no line in
+  the checks (sa5_expB: reverting it alone leaves the outputs as they are).
+
+  Also: the "<name> has lost their <limb>!" notice is gone. It was ours (e7fc547): Kenshi has
+  no such text, in kenshi_x64.exe (ASCII or UTF-16) or in its data. A lost limb raises only the
+  character's own bark (EV_LOST_ARM / EV_LOST_LEG). The screenshot's "Character 17" came from
+  the KENSHI_SEVER hook firing at frame 40: the naming pass (name_people, F040051, run every 60
+  ticks) had not yet named the character. Checks after the removal: no difference.
+
+sa6 stand-in pass batch 1 (a gate's door reach 45, F029512; a character's order code 0 at start, F040021): law_test.txt, task_census_clownsteady.txt, task_census_stack.txt
+
+  [B] t 19 -> t 14 imprisoned again; re-caught after 15 s -> after 10 s (and the guards' lines,
+  distances and who raises the alarm shift with it); census wall sweeps 167442 / 42 stuck ->
+  167440 / 41, 255508 / 139 -> 255510 / 138.
+
+  Why: isAtLocation of a door (F038630, AT_LOCATION_BUILDING_DOOR_INSIDE F038526, the door
+  bashing walk) uses the door's reach, DoorStuff vtable 0x350 = F029512: 45 units (0x1416a1b84)
+  when the door's building (+0x368) is of type 7, else 25. Type 7 is set by GatewayBuilding's
+  constructor (F037864), so a wall gate's door has 45; the rewrite took 25 for all. The
+  escaped prisoner in law_test runs out through the town gate, and the guards after him pass
+  the gate's door sooner: caught again 5 s earlier. The order code (+0x440) a character starts
+  with is 0 (F040021 clears it), not -1, read by F044464 for one with no target and no
+  destination building. The scenario's outcomes (re-caught, bounty 2500, the [I] state) are
+  unchanged.
+
+ai16 (the task system's think / replan / rethink queue, F036927 ...; isAtLocation of a character,
+F038630): every file but idle_trip and old_save changes. Proof runs and check outputs are in the
+scratchpad's ai16 folder (chk1 = this commit, chk_ai15 = the same without the F038630 part).
+
+  Two parts, measured apart (chk_ai15 against chk1):
+  1. isAtLocation of a character (F038630's itemType-1 branch, `person_in_reach`) changes one
+     file alone, law_test [E]: "Stinks has been released from prison" at t 4, was t 5 (after
+     2 s, was 3 s). The freer is at the caged person once within 21 + its radius (42 standing),
+     not the old stand-in's 12 units.
+  2. The think as F036927 / F036909 / F036902 / F036914 / F036923 / F036895 (ai15's port)
+     changes the rest:
+     - Idleness (the default goal) with its preconditions met plans nothing that runs, so
+       F036921 scores it 0 and no goal is set. setTask's rand() is no longer drawn for it, so
+       the sim's shared rng moves on differently: law_test (names, barks, the lock roll; every
+       check line still true), save_trip (other homeless squads: 78 people saved, was 107; the
+       round trip still differs in 0 people, furniture same), world_check (other spawns,
+       wall sweeps), sim_bench_hub (hashes), jobs_trip (the world campaign line gone),
+       task_census_hub (61 -> 53 paths, one more stall).
+     - The same rejection shows as goal None where it was Some(14): crawl_trip t 58..60,
+       jobs_trip t 60 / 920 / 965 (person 42, 44).
+     - startBest keeps the held goal while its step runs (F036923), so a plan is no longer
+       planned afresh at each think: farm_trip and feed_trip keep [87, 1] (the plan's trailing
+       Moving) where they showed [87]; haul_trip keeps [1, 93, 113, 87] without the last 1.
+       Harvests, feeds and hauls are the same.
+     - rankList's floor (0.4) and cap (0.05) only for a goal whose definition holds for its
+       time (+0x20): guards holding both Static guard and Static town guard now go between them
+       (task_census_clownsteady: Static town guard 635 s, Static guard 2700 -> 2065, Shopping
+       729 -> 403, paths 91 -> 238; task_census_stack likewise, and turret 273 is no longer
+       manned by 38 / 39 but 274 / 480 by 45 / 46).
+     - A plan let go asks for a think at once (F036902 -> the manager's list, F044299): jobs_trip
+       person 42 tries Medic's step 97 on Building(3) three more times while 44 still holds the
+       slot, and starts 2 on Building(1) once more.
+     - fights_fog_raid: the same outcome (all 18 Fogmen down by t 42); the defenders keep goal
+       16 to the end ({16: 18}, was {16: 3, 32: 14}), one Fogman no longer comes round by t 120.
+     - carry_trip: wall sweeps 5287 -> 5294.
+  The far-cage raid (scratchpad ai16/far.sh, RAID_SQUADS=1 NEAR=1500,0): captive 42 freed at
+  t 292.5 by raider 92 (ai16/r4.out). With part 2 alone (ai16/r1.out, as ai15/new7.out) the
+  raiders reach the cage, stop 12 to 20 units off it (the cage is in the way) and, not "at" the
+  captive by the old 12-unit stand-in, let the plan go; with part 1 alone (ai16/r5.out) they
+  never take Liberating prisoners up in 600 s. ai14's near-cage proof (players at the
+  cage): freed at t 171.2 (ai16/near2.out, was 187.8).
+
+ai16 merge of main 38f61dd (sa6's gate door reach 45, F029512, and order code 0, F040021) into
+agent/world: law_test.txt, task_census_clownsteady.txt, task_census_stack.txt re-recorded from
+the merged run (scratchpad ai16/chk2; every other file equals both sides' baselines).
+  law_test outcomes on the merged build: [B] re-caught after 10 s (sa6's), [E] released after
+  2 s (ai16's F038630), [G] imprisoned at t 117 (was 115), [I] caught escaping at t 10 (was 9);
+  every check line true, bounties as before. The census lines are the two sides' causes together
+  (ai16's held-goal cap: Static guard / Static town guard rotation; sa6's sweeps).
+  Far cage (RAID_SQUADS=1 NEAR=1500,0): captive 42 freed at t 261.5 by raider 91 (ai16/m_far.out).
+  Near cage (RAID_PLAYERS_AT_CAGE=1): NOT freed in 400 s on the merged build (ai16/m_near.out,
+  m_near2.out; it was freed at t 171.2 before the merge). There the squad leader 111 spawns
+  where the navmesh has no start (path NoStart at [-62371, 483, 16452]) and never moves; its
+  members reach the cage area but keep the campaign's move order (1, None), which ranks above
+  the 276 job. Not yet investigated.
+
+ai17 (new characters kept off the navmesh's boundary: F032167's closest point with clearance,
+as AICharacter's constructor F024360 and Zone::spawnPoint F048102 ask it): farm_trip, feed_trip,
+fights_fog_raid, haul_trip, save_trip, sim_bench_hub, task_census_clownsteady, task_census_hub,
+world_check re-recorded (scratchpad ai17/chk2); law_test, jobs_trip, idle_trip, carry_trip,
+crawl_trip, old_save, task_census_stack unchanged.
+  The near-cage failure on the merged build: nothing in the spawn changed with the merge. The
+  campaign's squads come in at the same place on both builds ([-62390.8, 484.0, 16467.6], a
+  raised navmesh 110 units above the ground beside Squin), but main's changes move the shared
+  rng from t 4 (other homeless squads), so each person's random 3 m spawn offset differs. The
+  leader's offset fell off that raised mesh and the closest-point snap put it exactly on the
+  mesh's boundary edge (0.00 from the wall). The crowd's first push (F024364 moves by all of its
+  push; F024351 lets a circle already over a wall through) carried it 0.19 m off at t 16.28.
+  There no face lies under it (a building's cut), so every path asks NoStart. F024358 does not
+  move it (0.69 m from the wall is more than its radius; F032186 not stuck). The leader then
+  never reaches the player to make the campaign's announcement, so the phase stays at approach
+  and the squads keep "Military Assemble" (Follow leader; no 'liberate captives', which only
+  "Military Assault Town" has). It was not the job ranking.
+  Kenshi's closest point here keeps a clearance: F024360 calls F032179 (30 units, the
+  character's radius); F048102 calls it with 600 units and 5. NavWorld::closest_point_clear
+  pushes the point off the boundary edges within the clearance (as edge_snap does). It falls
+  back to the plain point when the push leaves the mesh ((assumption): world_check's slave
+  hunter leader was pushed off the mesh without that). The spawn's 3 m jitter stays a stand-in.
+  F038271 makes a squad's people 0.3 m apart (grid), but bunched like that the crowd pushes them
+  through navmesh walls, which Kenshi's PhysX body prevents (not ported); tried, it left 1 to 3
+  people per run stuck off the mesh (scratchpad ai17/grid_version.patch). make_real's harness
+  snap keeps 5 units too.
+  Outcomes:
+  - near cage (RAID_PLAYERS_AT_CAGE=1): captive 42 freed at t 171.9 (ai17/n5.out; the merged
+    build never in 400 s, ai17/tip.out);
+  - far cage (RAID_SQUADS=1 NEAR=1500,0): freed at t 284.6 (ai17/f5.out, was 261.5);
+  - every check line true. farm_trip harvested 37 of 40 by the end (was 40, output 20, was 16).
+    feed / haul first at 34.9 / 50.9 (was 31.9 / 48.9). fights_fog_raid: all 18 Fogmen down by
+    t 40 as before, other positions. save_trip: 82 people (was 78), round trip differing 0.
+    world_check: 51 alive of 54 (was 70 of 78; other homeless rolls), 0 never moved, wall
+    sweeps stuck 453 (was 3150). task_census_clownsteady: Static guard 1991 (was 2065), Static
+    town guard 709 (was 635), paths 226 failed 6 (was 238 / 8). task_census_hub: stalled 0
+    (was 2).
+  Not fixed (known before): people the crowd pushes off the mesh while walking stay off it with
+  NoStart (TOWN_DEBUG counts: the merged build's near run had 3 such people, this one 3,
+  e.g. Merchant Nomads 82 / 83 at t 83). Kenshi's physics body keeps them on; not ported.
+
+ai18 / ai19: buying a building destroys its interior's contents (F037770 _destroyAllInternalBuildings)
+
+  No check changes (no check buys a building; the furniture, containers and spots of buildings
+  not bought are untouched). buy_test proves it (scratchpad ai19/buy_*.out): in Squin 18 35 /
+  Clownsteady 18 51 / Stack 19 29 the bought building's 40 / 43 / 10 pieces of furniture, 11 / 12
+  / 1 containers and 20 / 29 / 10 item spots go (its lamps and machines with them); after 300
+  steps nobody uses, plans for or goes to a destroyed piece (the step running when its plan was
+  let go stops at the AI's next update, F036917); the same after a save's world is put back and
+  after the zone is loaded into a game started elsewhere. BUY_TEST_MOUNTED=1 (45 9's Y-House with
+  four Mounted Crossbows, 50 49's Watchtower with ten Harpoon Turrets) keeps the mounted turrets
+  and their furniture (every zone building inside another in the data is mounted, so kept).
+  Raid proofs unchanged: near cage freed at t 171.9, far cage at t 284.6.
+
+sa8 merge of main f7ff2b8 (ai16 / ai17) into agent/render: sim_bench_hub.txt (26 lines),
+save_trip.txt (1 line) re-recorded from the merged run (scratchpad sa8/chk_merge); every other
+file equals main's baseline. The two files' change is sa7's F029252 commit (bda3665) alone:
+
+  final hash 2d4069349aca4d4d -> 00c2df544fe76d80
+  saved 82 people, 1 zones, 447713 bytes -> 447696 bytes
+
+  sa7's four commits: bda3665 (F029252 power manager), b4527d9 (building sound emitters),
+  8cca18f (buildings' rendering distance), d109ea9 (terrain morph / shadows). The last three
+  are sound and rendering only; no check runs them. On the merged build with
+  Sim::power_manager forced back to furniture_town (the rewrite's old rule) the hash is
+  2d4069349aca4d4d and the save 447713 bytes, main's own: the whole change is F029252's.
+  (sa7's run before this merge measured the same change: a541125a4a63dc10 -> 49f3aff5ed652713,
+  557690 -> 557673 bytes.)
+
+  Why it is Kenshi's: F029252 walks to a building's root; with no town handle (+0x1d0) its
+  manager is the town nearest the root's place (F048796: any kind but 8, by xz distance),
+  none only at the origin. The rewrite put every building in no town on one shared manager
+  (NO_TOWN). In the Hub the no-town buildings now join Rebel Base's manager (town 196), so
+  town power's share and the machines' efficiency change, and with them the sim's hash. The
+  save's town power key goes from 18446744073709551615 (NO_TOWN) to 196: 20 digits less 3,
+  the 17 bytes.
+
+sa7 / sa8: each town battery's own charge (F029295 / F029298 / F029342 / F029344 / F029288,
+"batterycharge" F029401): sim_bench_hub.txt (26 lines), save_trip.txt (1 line)
+
+  final hash 00c2df544fe76d80 -> 1091dcea3edc6d7c
+  saved 82 people, 1 zones, 447696 bytes -> 447663 bytes
+
+  Why: the save's per-town battery store ("town_battery", one entry per town: The Hub 0 and
+  Rebel Base 196, both 0.0) became a per-battery map ("battery_charge"), empty here (the Hub's
+  zone has no batteries) and so not written: `town_battery:[(0,0.0),(196,0.0)],` is the 33
+  bytes. sim_bench's hash takes in the save's text, so it changes from the first step. No one
+  acts differently: BENCH_DUMP=7200 (every person's place, facing, speed, flags, task, queue,
+  inside, town, inventory and medical hash at the last step) is identical with and without
+  the change (scratchpad sa8/task1/dump_old.txt, dump_new.txt). The Hub's town power is the
+  same (supply 0, no batteries).
+
+ai21: people reach furniture by its use nodes (F037744 / F038629 / F038630 / F037758 / F037743)
+
+  What changed: a furniture's place to go (F038629: the building's vtable 0x470, F037744) is now
+  the nearest unreserved of its UsageNodes (fewer than 2 nodes: node 0 or its position), not
+  the `furniture_approach` stand-in; arrival is F038630's building test (`at_furniture`: across
+  less than the functionality's use range, doubled while standing; height under 45 outside a
+  building or for a ceiling placement, else 15; at once for the furniture I use). A move that
+  ends at the point short of it is "Task impossible" (F044546: the node nearest the
+  destination reserved for 0.5 game hours, F037758 / F037743; the furniture ignored for 20 s
+  only when no node was free) and the plan ends. Machines that are not chairs / thrones are
+  no longer stood on: the operator stays where it came to and faces the machine (F031350).
+
+  Why the baseline lines changed (scratchpad ai21/chk_nodes2.diff):
+  - every check's verdict line is unchanged (feed / haul / farm / jobs / idle / law / save /
+    carry / crawl). The shared rng is drawn in another order once people stop at other
+    points, so timings and rolls move:
+  - feed_trip: first fed at 32.9 (was 34.9); operator positions differ (it stops at the
+    machine's node, not on it). Two campaign lines appear at t 1301 (campaign timers roll).
+  - haul_trip: the operator's trips run ~10 s earlier per cycle (shorter walk to the node);
+    the first trip still at 48.9, 4 trips, machine 10 -> 8, storage 8 -> 10.
+  - jobs_trip: one campaign line added (rng).
+  - law_test: every section's outcome is the same ([B] out true, [E] released after 2 s, [I]
+    state 2, blown 250, bounty 2500). [B] re-caught at t 27 (was 14), so the chase's
+    "spots" / "saw" lines grow (1545 -> 2582 lines); shouts differ (random lines).
+  - save_trip: other homeless rolls (74 people, was 82); round trip differing 0, furniture same.
+  - fights_fog_raid: all Fogmen down as before; bystanders' positions differ by a few units.
+  - sim_bench_hub: hash differs from t 60 (behaviour change, expected).
+  - carry / crawl / census wall-sweep counts differ (other walking).
+  - task_census_clownsteady: paths found 601 (was 226). Person 7 / 8 go for Training Dummy
+    178, whose use nodes (y 229) lie on the upper floor over a navmesh hole; the path search
+    lands on the ground floor and they re-plan. Kenshi-faithful per the port (the dummy's
+    nodes are Kenshi's data); a loop to watch.
+  - task_census_stack: turret 480 manned by 39 (was 46); stalled on a path 0 (was 1).
+  Proofs (scratchpad ai21): buy_test 18 35 / 18 51 / 19 29 identical to ai20 (PASS); near cage
+  freed at t 171.9 (same), far cage at t 283.7 (was 284.6). CENSUS_USERS traces (took_*.out):
+  beds are taken up ~14.6 from the nearest node (use range 15), stools / pillows within 10 of
+  the seat, benches ~9.6 from a node, turret gunners ~9.8 from the node. Screenshots:
+  ai21/shots/bed1 (lying in a bunk), seat1 (seated at a table, Stack).
+  Known before (not this change): Clownsteady has overlapping duplicate furniture (stools
+  209 / 301, benches 217 / 309 at the same spot); two sitters swap them every 1-3 s. The
+  baseline build does the same (ai21/t15_base.out).
+
+ai21 merge of main 809734d into agent/world: sim_bench_hub.txt (26 lines), save_trip.txt (2 lines)
+re-recorded from the merged run (scratchpad ai21/chk_merge); every other check equals the branch
+baseline. The change is main's power commits alone (F029252's nearest-town manager and the
+per-battery charge, see sa7 / sa8 above): saved 416056 -> 416006 bytes (17 + 33, as sa8
+measured), hash from t 0. Round trip differing 0. Raid proofs (near 171.9, far 283.7) and
+buy_test unchanged.
+
+ai21: F038606's first exception, my squad's home town (AI +0x10 = Platoon; vtable 0x98 = F045468
+-> Platoon +0x148 Ownerships; +0x30 the home's town): no check changes (scratchpad
+ai21/chk_ht.diff empty; raid proofs 171.9 / 283.7 and buy_test unchanged). The checks' fights
+happen inside the fighters' areas, so the exception never decides there; enemy.rs's
+home_town_passes_the_area test shows it. The old squad_target flag stays as a labelled
+stand-in (squad fights / attackers-of lists); F044506's target-squad finder is not ported.
+
+ai22: Staying home / Reigning search as Kenshi's BuildingFinder_SpecialFunction_Indoors
+(F047556 / F047557 -> F047555 / F047580 / F051388), fixing ai21's Clownsteady loop
+
+  What Kenshi does: F047580 lists the furniture of the squad home's interior whose function is
+  in the mask, of the home town, usable by me (F040005) or I a slave, NOT in my AI's ignore map
+  (F038789) and with a user's place free (vtable 0x500, F023204); F051388 picks one at random.
+  The rewrite took the nearest free one and never asked the ignore map, so ai21's "Task
+  impossible" (F044546: node reserved for 0.5 h; with no free node, ignored 20 s) never kept
+  anyone off a piece: person 7 re-picked Training Dummy 178 every second (601 paths).
+  The dummy itself is Kenshi's: it stands on the Police station's upper floor (y 230), its two
+  use nodes (y 229) lie in the hole the shipped tile was baked with round it (Kenshi bakes path
+  mode 1/2 furniture as obstacles; no cutter of ours there), so F032207's straight-line shortcut
+  sets the goal on the ground floor under the node (the bidirectional ray, 0x1416c8ff0 = (0,500,0),
+  meets only the ground there) and F038630's height test (15 inside) fails. As Kenshi: tries
+  node A (reserved, free node left), node B (reserved), node A again (no free node: ignored
+  20 s), then another piece. Shown with the dummy forced first (scratchpad ai22/cs_prefer.err:
+  every person gives up after the third try and takes other furniture; 115 paths in 180 s).
+
+  Baseline lines (scratchpad ai22/chk_finder.diff); every verdict line is unchanged. The finder
+  now draws the shared rng (the random pick), so every later roll moves (even the player's
+  name in law_test, Stinks -> Logan):
+  - task_census_clownsteady: paths found 601 -> 99 (pre-ai21 226), no Task impossible loop.
+  - law_test: [B] re-caught after 11 s (ai21 23 s, pre-ai21 10 s). The re-catch is a fight:
+    the guards beat the runner down (F-hits are combat rolls) and carry him back; ai21's 23 s
+    was the same chase with other rolls (first hit at t 16 instead of t 5 though guards stood
+    8-30 apart, fighting) - rng order, not a rule. Every section's outcome is the same.
+  - farm_trip: output 20 reached with 28 harvested (was 37): luckier yield rolls fill the
+    output sooner; watered / ripened / harvested true.
+  - feed_trip, haul_trip, jobs_trip, carry_trip, crawl_trip: positions / rolls only.
+  - task_census_stack: paths failed 22 -> 1900. Person 36 (Defensive Gate IV guard) now spawns
+    (rng-shifted jitter) on a navmesh piece that cannot reach his guard node: Unreachable, then
+    F024358's unstick moves him 0.46 m off the mesh and every request is NoStart. Not this
+    change's logic: the load-time spawn takes a plain closest point (50 units) where Kenshi's
+    AICharacter constructor / Zone::spawnPoint take closest_point_clear (F024360 / F048102), and
+    a node target (not a hand) is not covered by F044546. Left for a follow-up (reported).
+  Proofs: near cage freed t 173.0 (was 171.9), far cage t 280.2 (283.7); buy_test 18 35 /
+  18 51 / 19 29 PASS (resident homes differ by rng); game lib tests pass.
+
+ai22: a building's interior and exterior layouts are two records (F037748 / F037749 with
+F038146 / F038147): task_census_clownsteady.txt (18 lines)
+
+  Kenshi looks a layout up by string id: "<building>-<name>" for the interior (LayoutInterior),
+  "EXT-<building>-<name>" for the exterior (LayoutExterior); F048877's exterior fit (F037829)
+  asks the EXT- one. interiors.level has both for the Clownsteady police station
+  (1111-gamedata.base-Police, "is exterior" false, 132 instances; EXT-1111-gamedata.base-Police,
+  true, 5 instances). The rewrite keyed layouts by (associated building, name), so both of the
+  station's layouts ("Police" / "Police") gave the interior one: its furniture and nodes were
+  placed twice (ai21's stools 209 / 301, benches 217 / 309; the swapping sitters) and the
+  exterior layout never. Now keyed by string id (`nodes::layout_id`), `Placement::layouts()`
+  gives each layout's kind; the world crate and F048877's fit use it.
+  Census (CENSUS_DUPES=1, scratchpad ai22/dupes_before.txt / dupes_after.txt): Clownsteady
+  pieces at one spot twice 92 -> 0, furniture 575 -> 483, town nodes 137 -> 130; Hub and Stack
+  had none and are unchanged (every other check identical, scratchpad ai22/chk_lay.diff).
+  Proofs: raid near 173.0 / far 280.2 and buy_test 18 35 / 18 51 / 19 29 PASS, unchanged.
+  Render (not touched, agent/render's area): src/render/zone.rs still calls `for_building`
+  (now the interior layout) for the exterior name too, so it draws no EXT- layout yet; it
+  should take `Placement::layouts()` with `for_building_as` / `outside_as`.
+
+Checks baseline changes on agent/world (ai23 / ai25 / ai26), for review at merge time.
+
+Squads laid out as F038271 lays them out, the on-screen flag (Character +0x1a9, F039194) and the
+off-screen step (F024366 / F024362): all 16 checks change (exit 0 in each).
+
+  How the causes were told apart: the checks were run with each cause switched off in turn by
+  temporary switches, not committed (scratchpad ai26: e1 = the grid with the two old rng draws
+  per member kept and the screen work off; e2 = the grid alone; e3 = all but the law noise's
+  on-screen mark; e5 / chk_final = all). Lines differing from the old baseline:
+                         e1 (grid places)  e2 (+ no jitter draws)  final
+    carry_trip                 4                  4                  4
+    crawl_trip                78                126                126
+    farm_trip                  0                312                312
+    feed_trip                139                193                193
+    fights_fog_raid          394                415                415
+    haul_trip                170                234                234
+    idle_trip                  2                 29                 29
+    jobs_trip                 38                150                150
+    law_test                1060               2763               2763
+    old_save                   0                 24                 24
+    save_trip                 21                 47                 47 (2 lines differ from e2)
+    sim_bench_hub             26                 40                 40
+    task_census_clownsteady   14                 26                 26
+    task_census_hub            6                 22                 22
+    task_census_stack         22                 32                 32
+    world_check               18                 29                 28 (17 differ from e2)
+  So nearly every changed line comes from the grid; the on-screen work changes only world_check
+  and save_trip headless, and the law noise's on-screen mark (law.rs) changes nothing (e3 = e5).
+
+  1. The grid (F038271, sim.rs `squad_slot`). createRandomSquad puts a squad's n-th one at the
+     squad's position plus ((n mod 8) x 3, 0, (n / 8) x 3 + (n and 1)) units (5 for "animals2"),
+     with no clearance, then F024360 puts each on the navmesh. The rewrite scattered each one up
+     to 3 m at random (a stand-in). Now every squad member starts somewhere else: 0.3 m apart in
+     rows of 8 instead of up to 3 m off. Everything that walks then walks from another spot.
+  2. No rng drawn for the jitter. The stand-in drew two numbers from the sim's one rng for each
+     person it made; F038271 draws none for the layout. Every later draw moves on, which Kenshi's
+     own draws allow: the squad sizes rolled at load ("num random chars", F038271), the names (the
+     player is "Pees", was "Logan"), the homeless squads' kinds, sizes and places (F048143), the
+     dialogue lines picked, the shops' stock, the farm's growth.
+  3. Off screen (F039194 / F024366). Headless, "on screen" is within the npc range (300 m) of
+     the camera's start (the zone's placements' centre); one beyond it takes F024366's step: its
+     path walked dt x top speed (0x140148c89, `mulss xmm8, [rdi+0x7c]`) with no crowd, no walls;
+     it pushes no one (F024363 lists only those with +0x1a9). Only world_check has people that far.
+
+  Per check:
+  - carry_trip: the carrier stands 0.3 m from the body (was up to 3 m), so the lift starts on the
+    first tick (0.017 s, was 0.117 s); the lift and its times are the same (cause 1).
+  - crawl_trip: the crawler starts on the grid; same crawl (prone, 5 speed, moved 298 by t 60, was
+    299); the leg damage reads -56.1 (was -58.5): the attack before it rolls other numbers (1, 2).
+  - farm_trip: only the rng (e1 = 0 lines): the crop's growth takes other numbers, so it ripens
+    and is harvested earlier: harvested 40 (was 28), output 19 (was 20), and by t 900 the new crop
+    is at stage 0.03. The check still passes (watered, ripened, harvested) (2).
+  - feed_trip: the operator starts elsewhere (at [107, -15] by t 30, was [70, -17]): first fed at
+    t 32.0 (was 34.9), storage 36 left; all three checks pass. Late on (t 1214) people of a squad
+    that the changed rng brings fight: 66 and 45 are knocked out and 15 picks 66 up again every
+    3 s to the end (t 1247 .. 1307). That repeated pick-up was the rewrite's own (law_test showed
+    it before ai14); this change only brought the fight here. Fixed by ai27 (law tasks wait for
+    the lift, see "ai27: Lifting" below); after main's G37 the fight no longer happens here.
+  - fights_fog_raid: the Fog raid's attackers start in rows: at the end fighting by goal
+    {16: 16, 32: 2} (was {16: 18}), Drifters 2 people (was 1), Tech Hunters 13 (was 15): squad
+    sizes rolled again (2), fights from other spots (1). The check runs to its end.
+  - haul_trip: the hauler works from another spot ([32, -5], was [5, 18]) and hauls more: storage
+    8 -> 12 (was 10). Check passes (1, 2).
+  - idle_trip: the residents' sizes are rolled again (Swamp Shack 5 others, was 4; hound hq 9, was
+    8): 45 people (was 44), so the ids shift by one (42 -> 43 ...); the jobs are the same. The
+    Band of Bones raid triggers within the run with the changed rng (2).
+  - jobs_trip: the workers start on the grid; the same jobs (Engineer, Training) are taken; the
+    site's progress 7.45 (was 7.18) at t 965; ids shift with the rolled sizes (1, 2).
+  - law_test: every section still tests its title and ends the same: [A] stealing, bounty 2500,
+    blown 250 (was 249); [B] re-caught after 12 s (was 11); [D] assault, bounty 500; [E] released
+    after 4 s (was 2); [F] stealing; [G] bounty 3000; [H] kidnapping 5000; [I] escape: state 2,
+    blown 250, bounty 2500. The town has other people (69, was 73 in [I]), the player is "Pees",
+    the shouts pick other lines; the times of a second or two follow from where the guards stand.
+  - old_save: only the rng (e1 = 0): the Hub's squatters and bar are rolled at other sizes (18
+    people, was 20); the save loads back with no difference in the round trip.
+  - save_trip: the sizes and homeless squads rolled again (72 saved); the round trip still differs
+    in 0 people. One byte fewer in the save than e2 (397471, was 397472): a position's float
+    written shorter, from where an off-screen walker stopped (cause 3).
+  - sim_bench_hub: other sizes (23 people loaded, was 20), so other hashes; it runs its 120 s.
+  - task_census_clownsteady: sizes rolled again (42 people, was 39); goals held move by a few
+    hundred person-seconds; stalled 2, paths failed 16, stuck 80 (was 0 / 6 / 40).
+  - task_census_hub: 15 people (was 17): Relaxing 1440, Static guard 360 (one guard squad fewer).
+  - task_census_stack: 73 people (was 72); paths failed 1083 (was 1900), stuck 390 (was 1977). One
+    guard (34) is off the navmesh from t 1.5 and asks for its path every tick, as several did
+    before; dropped steps stay empty.
+  - world_check: the homeless squads come in another order and size (2); 55 alive at the end (was
+    51), 0 never moved. Wall-slide stuck count 1397 (was 453): the stuck count is pieces of steps
+    meeting a corner (movement.rs `step_piece`), not people. Per person (WORLD_CHECK_WEDGE=1), the
+    longest stretch anyone held a path and stayed within 1 m is 1.3 s (old build: 2.0 s); no one
+    has a stretch of 5 s. Measured as "not nearer the goal" (WORLD_CHECK_WEDGE=near), stretches of
+    up to 152 s exist, as before (old build: 175 s): person 49 walks a path that first leads
+    100 m away from its goal and then back at a steady 1.4 m/s (WORLD_CHECK_TRACE=49), a detour,
+    not a wedge.
+
+  A bug found and fixed on the way: with F041469 (a point in view) answered by the npc range's
+  sphere headless, F024358 freed a failed mover in view by 0.5 m instead of 3 m. Three of
+  Clownsteady's people that the first tick's push carried off the navmesh then never got back and
+  asked for a path every tick (paths failed 21390, stuck 10234). Headless, no point is in view now
+  (as before ai23); in the game the camera's frustum answers it.
+
+ft4: inventory window pin (F042719 -> F042107 / F042110 / F042113 / F042098): no checks change
+
+  tools/checks.sh vs tools/checks_baseline: no difference. The change is in the game binary
+  (inventory_ui.rs, menu.rs test hook) only; the check examples do not use it.
+
+ft5 G37: special items and building stock (F049419 / F049408 / F049405), shops' fill count
+(F049418): crawl_trip, farm_trip, feed_trip, fights_fog_raid, haul_trip, law_test, save_trip,
+sim_bench_hub, task_census_clownsteady / hub / stack.
+
+  Why: all from the shared rng stream. Every shop's stocking now draws its fill count from
+  [0.8, 1.2) as F049418 does (the stand-in drew [0.5, 1], so a different count of vendor rolls
+  follows), and squads made with a building that has vendors or special items, but no trader,
+  now have that building's containers stocked (vendor rolls, container shuffles and score
+  jitter). Later draws (homeless squads' sizes and spots, farm harvest rolls, fights) shift.
+  What the checks test is unchanged: the save round trip still differs in 0 people and its
+  furniture matches; no run fails.
+
+ai27: Lifting holds the carrier's next law step until the lift is over (F031324 / F036886), and
+merge of main 5fd2ef7 (G37): baseline re-recorded from the merged run with this change.
+
+  Why: Task_LiftSomething's update (F031324) holds the carrier still each update (movement
+  vtable 0x98) and ends the task (F036886) only once "shoulder lift left" is at 0.95; the body is
+  taken at 0.4. The rewrite clears the plan at 0.4 (crate::sim's lift), so the next goal's step
+  (Intruder out 224, Task_TakeIntruderOutside) started while the lift still ran; the lift's stop
+  then cancelled its path, F030843 found the carrier not moving with no path (F040636) and put
+  the body down (F039243) and ended (F039098); Remove Home Intruder (223) lifted it again: a
+  pick-up every 3 s. Now no law step runs (law_tasks_tick) while the carrier is still lifting.
+  - feed_trip (before the merge, where the fight happened): 21 pick-ups of 66 by 15 at 3 s
+    intervals (t 1247.7 .. 1307.5) -> 2 (t 1247.7, 1290.7). The 2 that remain are Kenshi's own:
+    15's destination building (Character +0x420) was set to its home by an earlier attack order
+    on 66 inside it (dialogue -> F039263 -> F044462: the target's building, never cleared for
+    NPCs), so "I can't get out of here" (60, F038670 via F044495 with no target) holds and no
+    "Open current door" is planned; the home's one door (door 4) is shut and locked, its doorway
+    shut on the navmesh (F032197), the path out is unreachable, and F030843 puts the body down
+    where it is (no ignore: that is only F031060's, on arrival). Remove Home Intruder then
+    lifts it again at its next choice.
+  - fights_fog_raid: the same loop for the Fogmen carrying knocked-out bodies (persons 5 and 9:
+    117 pick-ups -> 13); at the end fighting by goal {16: 16, 32: 2} (was {16: 18}).
+  - law_test: [B] Pees is imprisoned at t 30 (was 29; re-caught after 26 s, was 25): guard 10
+    takes "Put in prison" (108) once its lift is done; the first-aid / stand-still lines of the
+    guards round 19 run one second longer before it. Check passes.
+  - Merge with main's G37 (its own rng shifts, see "ft5 G37" above): the other differences
+    against main's baseline are agent/world's, explained in the entries above.
+
+ai27: task_census_stack, guard 34 (Holy Sentinel, Static guard at Defensive Gate IV): no change,
+what he does and what Kenshi's code does.
+
+  Headless (no camera, F041469 answers false): at t 1.0 the first think plans [Move (1) to
+  Node(194), 51, 38]; the push that starts the move leaves him off the navmesh (face lost, y
+  1070 -> 1071); the request answers NoStart; F024358 (+0x180 = 2) finds him stuck (F032186) and
+  moves him 3 m toward the goal (0.5 m only in view), to [-56211, 1072, -12907], still off the
+  mesh, and asks again (+0x90 = 6): NoStart again. From then on F024358 does not move him (not
+  stuck there, no wall within reach), so it sets no +0x90 = 6 and asks nothing; the only
+  requests are each think's (once a second, not each tick): goTo (F040653) -> setGoal (F024356)
+  -> NoStart, the Move step fails (F036911) and the plan is let go. The census's "failed 1085"
+  is about 6 a second over the whole town, at the 1 s thinks. He stands still: position and
+  facing are the same from t 1.62 to t 180 (CENSUS_TRACE=34 CENSUS_TRACE_TICKS=1).
+  Kenshi: F024358 (0x140146250) sets +0x90 = 6 only after the wall escape (F024354) or the
+  stuck step; +0x180 is cleared either way; F040650 / F024365 re-send only on +0x90 = 6. So the
+  rewrite asks exactly when Kenshi does; no fix.
+  In the game, with the camera on him (KENSHI_WATCH=-56232,-12928, frames 10 .. 240 at 60 fps):
+  in view, F024358's step is 0.5 m; at t 1.80 the new face found by state 6's vertical search
+  over 500 m (F032166) is 9 m above him (y 1074 -> 1163, a face of the gate building), his
+  facing vector printed [0.05, 0.999, -0.01] for two samples, then a path is found and he walks
+  on at y 1163. That vertical pop is visible and is left open: whether Kenshi's F032166 takes
+  the face above or below (and whether the facing may tilt) is not yet checked.
+
+ai28: guard 34's 9 m pop at Stack: Kenshi does the same (documented), and F032166's hint ported.
+  F032166 (0x1403a20b0) casts a coherent bidirectional ray (F064709) from `range` below the mover
+  to `range` above it. The face it stood on is kept only when the ray meets it within 0.1 m of
+  the start (0.1 loaded at 0x1403a2208 into the input's +0x40, which F064708 compares the hit
+  against); the rewrite kept it anywhere within the range (4 m, or 500 m in state 6). Ported
+  (navmesh HINT_REACH). Otherwise the mediator's castBidirectionalRay (vtable +0x40, F066534)
+  runs with NavMeshMediatorBidirectionalRayCastCollector (F066556). That collector keeps the hit
+  with the least |t - 0.5|, so the face nearest in height wins, above or below, as
+  `vertical_face` already did. F024365 calls F032166 with 500 m at 0x14014808c (state 6).
+  The dynamic mediator's ray (F066633 -> F066656) wraps the same per-section cast. (assumption)
+  Its closest-hit compare at 0x140d8977b was read from the disassembly only.
+  Guard 34 stands on a sliver face (7443:905) at the gate wall's foot. In view he is pushed 0.09 m
+  off it, onto ground that has no navmesh face (the wall's footprint), and F024358 steps him
+  0.5 m. Under that point the only face within 500 m is the gate's wall-walk, 8.9 m above
+  (7443:834, y 116.3 m). Kenshi's ray therefore takes it too. The wall-walk is real navmesh with
+  stairs down, which he then walks. So the pop is Kenshi's, given where he stands.
+  Facing: the body turns by the facing's x and z only (F038821 builds the quaternion from
+  (x, 0, z)), as the renderer already does, so the vector's 0.999 y does not tilt him.
+  Kenshi's +0xd0 is the AICharacter's velocity (+0x50, F024344) normalised when that is not zero
+  (F040650 at 0x140660b87), not the measured move. So a jump with no velocity, like this one,
+  leaves it alone; the rewrite turns him by the jump's x and z. Porting that changes 11 checks
+  (fights_fog_raid, law_test, ...), so it is left open (stand-in kept).
+  Proof: checks identical to the baseline with the hint port. Game run (KENSHI_WATCH=-56232,-12928,
+  KENSHI_FIXED_DT=1/60, camera 320,1.15,2.4 above the gate): f100 t 1.63 at y 1074.2, face
+  false; f110 t 1.80 at y 1163.0 on the wall-walk; walking on from t 2.13 (scratchpad
+  ai28\g34\run3.out, s_004.png / s_005.png).
+
+ai28: the near cage raid (scratchpad ai17\near.sh, NEAR=-900,0) no longer freeing the captive
+  within 400 s. Cause: the scenario, not a raid bug. The test hook's trigger point (the player's
+  place 900 units west, at the player's height) lies over no navmesh. make_real's harness
+  placement (closest_point_clear) puts both campaign squads, 16 people, on one spot of a small
+  rock-top patch (section 4851923, y 40 m, terrain 47.6 m). The crowd push (F024363) draws from
+  the rng. Since G37's rng shift it shoves the leading squad's leader (83) past the patch's
+  corner (t 16.3), off the mesh, where no face lies within 500 m. His path asks then end NoStart.
+  F032235 writes +0x90 = 1 at 0x1403af058, and F024352 makes +0x180 = 2 from that. F024358 does
+  not move him: no wall lies within radius + 0.01, and F032186 finds him not stuck. So the
+  leading squad never arrives, the campaign stays in its approach phase (no announcement, no
+  assault), RAID_KO_AFTER never knocks the player out, and no one runs Liberating prisoners. The
+  Dust Boss's 16 h sentence (45 h before) is the captive's own and plays no part. Kenshi's code
+  leaves an off-mesh character like this stuck too. Whether its step lets a crowd push carry
+  someone past a navmesh corner is not checked (candidate, not fixed).
+  Probe: near.sh now defaults to NEAR=-900,300. The trigger point then lies over the open ground
+  mesh (section 8978) and the squads arrive there (y 38.7 m). Freed at t 270.3 (player's people
+  knocked out at t 165). NEAR=-600,0 also frees the captive (t 270.5); -900,-300 and -1200,0 do
+  not (no mesh there either). Far raid (NEAR=1500,0): freed at t 280.5, as before.
+
+ai29: the turret finder (F047713) and Sitting around's finder (F047548 / F051407), ported by ai26
+  (task2 patch) onto main 2d09f69. Checks: haul_trip, idle_trip and law_test change; the rest
+  are identical.
+  F047713: a finder of a faction not the player's takes the nearest turret by squared 3D
+  distance from the finder (strict less, first of equals); the player's with no enemies a random
+  one (F0336b8); (stand-in) the player's with enemies the nearest too (the gun's score needs the
+  turret guns' ranges). Was: the nearest by the approach point's 2D distance.
+  F047548: only in a town; one not of the player's faction only in its home town or a town of
+  its home's faction, the player's only in a town of the player's. A target given is kept, after
+  those tests. Else F051407's list (furniture of the town, mask 0x1020080, 0x1020000 for the
+  player's), in its order, the first owned by my faction or my home's with no one else's plan
+  on it (F028562). Was: the nearest free seat of the building I am in, else any chair.
+  idle_trip: the player's sitter stands in an NPC town (it only buys a house there), so Kenshi
+  returns 0 for Sitting around: "one sits" false at t 60, and the healed one does not sit at
+  t 1047. Same reason in haul_trip from t 680: the idle hauler no longer walks to a seat (queue
+  [] instead of [221, 275]). haul_trip's earlier shifts (1-4 units from t 610, and a campaign
+  trigger at t 650 gone) and law_test's: the NPCs' seats and turrets are now picked in F051407's
+  order and with others' plans excluded, which moves the town's people and the crowd push's rng
+  draws. law_test's outcomes are unchanged except [B]: re-caught after 6 s (was 26 s; imprisoned
+  at t 9, was t 30), the guards standing elsewhere.
+  Proof: scratchpad ai29\chk_t2b.diff; buy_test x3 PASS; near raid freed t 169.6 (with
+  RAID_PLAYERS_AT_CAGE=1), far raid t 280.5; lib tests ok. Baseline re-recorded from chk_t2b.
+
+ai29: getting out of bed moves no one (Task_GetOutOfBed F031192 / F031191). The sim teleported the
+  sleeper to the bed's approach point (the navmesh point nearest the bed's centre) on getting
+  out, in both sim.rs (116) and jobs.rs (the injured one). Kenshi's F031191 clears the lying
+  state and the bed's user list and moves no one. Where the body lies is set by Task_UseBed:
+  its start (F031339) keeps the bed's vtable 0x470 point (F037744, the use point from where the
+  sleeper stands) and vtable 0x480 turn (F037708, the nearest use node's turn times
+  (w -0.707, y 0.707), its local -x); its update (F031221) places the body there each step
+  (F039131). The sim placed it on the bed's centre: now at that point and turned so
+  (`bed_pose`). (not ported) For a "gotobed" bed F031192 waits for the Bed/Get_Out
+  animation, whose root motion carries the body: the sim has no animation clock.
+  Checks: feed_trip (person 45 not knocked out at t 1245.9; a campaign trigger at t ~1305) and
+  idle_trip (a campaign trigger after t 1047). The sleepers lie 12 units from where they did
+  and get up there, which moves the crowd push's rng draws. Every check result unchanged.
+  Proof: KENSHI_BED_DEBUG=1 idle_trip 21 42: "bed: 44 lies in 4 (centre [-46614, 159, 48261])
+  at [-46606, 159, 48269], facing [-0.70, 0, 0.71]" (scratchpad ai29\idle_bed.err);
+  ai29\chk_bed.diff; buy_test x3 PASS; raids near t 169.6, far t 280.5; lib tests ok.
+  Baseline re-recorded from chk_bed.
+ft6: the aggressors list kept (CharSensor +0x50 = AI +0x78): law_test.txt, fights_fog_raid.txt,
+feed_trip.txt (baseline re-recorded from this build's run)
+
+  Why: the rewrite rebuilt each one's +0x78 list every tick from the fights (an assumption:
+  its writer was not found). Its writers are F039340 (the crime's witness, F046520) and
+  F039209 (a victim's notice: Task_StealthKO F031279, Task_Kidnapping::start F031292,
+  Task_InvestigateAlarms F031313, DA_MASSIVE_ALARM F040912 0x38, the witness who is the
+  victim), the only callers of its push F036320; CharSensor::update (F046548) empties it
+  (count +0x58 = 0) at each sensor update. Now `Person::aggressors` is that list, emptied at
+  each think's sensor update and filled by those calls; the witness calls run on the
+  witness's sensor update (`sensor_witness_pass`, before the think pass) instead of on the
+  criminal's second, and the player's people witness too (F046520 has cases for them).
+  - fights_fog_raid: the Fogmen's aggression flag (F033851) and Self preservation (F038603)
+    no longer come from the fight itself; knockouts come at slightly other times; the end
+    is the same (all 18 Fogmen down, "fighting by goal: {16: 18}").
+  - feed_trip: person 45 knocked out at t 1243.4 instead of 1245.9 (the same fight).
+  - law_test: the guards see an escape on their own sensor updates, so more of them see it
+    at once (B re-caught after 10 s instead of 26 s); D's crime clock 19.98 for 19.90; the
+    new section J proves the list (F039340: a thief of a crime against the player on the
+    list of the player's character that saw it; empty a second after the crime is over;
+    F039209: the victim's list and its temporary enemy tag; the list emptied once the thief
+    is far off; the friend's crime costing 20 relation: 100 -> 80).
+
+ai30: the player's Sleep order lies where Task_UseBed puts the sleeper (bed_pose, F031339 /
+  F031221), as 7964bfa does for the AI's beds; Put in bed keeps the bed's centre. Testing hooks
+  KENSHI_SLEEP (Sleep order for the nearest free bed, an owned one first, with c.1000 for the
+  rent), KENSHI_WAKE_AT, KENSHI_WATCH_USE keeps the picked person after it gets up and shows
+  its floor. Checks: no difference (scratchpad ai30\chk_bed.diff); buy_test x3 PASS; raids
+  near t 169.6, far t 280.5.
+  Proof (screenshots, scratchpad ai30\g1\r6\bed_zoom.jpg; log r6.err), Squin 18.35, Flashbox
+  in a bar's bed upstairs: frame 900 lying at [-62544, 397, 16235] (12.1 from the bed's centre,
+  0.0 from its use node), woken at frame 1000, the reversed "gotobed" playing at 1050, standing
+  at 1100 at the same point beside the bed. Kenshi moves no one on getting out (F031192 plays
+  Bed/Get_Out and, for a "gotobed" bed, waits on the reversed clip below 0.1, F031237; neither
+  moves the body), so the root staying at the use point is Kenshi's.
+ft6 batch 2: the ground ray's on-screen rule, the crime alarm's run, Task_SleepOnFloor:
+law_test.txt (baseline re-recorded from this build's run)
+
+  Why: only law_test's new probe lines differ:
+  - F: crime_alarm (F040912 0x21) orders a caller whose body has no running task
+    (CharBody +0x70, F039101) to run at the thief (giveOrder F039263, task 67): "caller 1 idle
+    false: orders []" (a busy guard, no order), "caller 2 idle true: orders [(67, Person(68))]"
+    (one whose running step was cleared for the test). The second call adds one witness line
+    ("law: 2 saw 68 ...") and its words.
+  - K: Sleeping on ground (175) sets the state's +0xb4 to 1 and back to 0 off the task
+    (F031231 / F031230). The facing printed is the crowd push's measured one: a neighbour
+    pushed the sleeper 1.6 units.
+  The ground ray's rule (a solid under the terrain gives way to the ground only on screen,
+  F040642) changes no check: those runs have nobody under the terrain off screen. Animals'
+  Sleeping on ground is now runnable; no check zone's census changed.
+ft8: the sensor told of someone (F046543), its notice clock and the squad's GroupSense:
+fights_fog_raid.txt, law_test.txt (baseline re-recorded from this build's run, on main a08ef06)
+
+  Why: law.rs `hear` doubled the hearing chance when the pair's previous 2 s roll had heard
+  (an assumption for "noticed"). Kenshi doubles it while the knowledge entry's +0x3c is above
+  0 (F046538), the 5 s F046543 sets with its flag and each perceive runs down (F046546). So
+  hearing rolls come out differently wherever someone sneaks or fights near another:
+  - fights_fog_raid: from t 72 the downed Fogmen and the Vagrants are carried along slightly
+    different paths and picked up at other times (e.g. person 10 picks up 26 at t 78.5, not
+    79.1). Counts (fighting, drawn, down, tasks) are the same at every line. A run with the
+    GroupSense turned off gave the same new lines, so the hearing change is the cause.
+  - law_test J: guard 69 rather than 68 is first to see the thief's stealing (t 3.30, not
+    5.08) and is the victim put on the aggressors list (F039209), with more event-8 witness
+    lines; the crime is still seen, reported and cleared as before.
+  - law_test L (new): guard 1's notice of the player reads 5.0 when DA_CRIME_ALARM tells its
+    sensor, runs down 1 s a second and drops below 0 at t+5 (noticed false); the player's
+    squad's GroupSense holds 63 seen and 1 heard, a member 1600 units off one of them sees it
+    (can_see true) and not once it is taken off; F046543 told of someone puts it in the
+    squad listener's seen map with count 2.

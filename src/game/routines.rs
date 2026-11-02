@@ -30,7 +30,9 @@ impl Sim {
     /// with JOBS off too), its JOBS turned on: planned (crate::law's Medic finder, F050304 ->
     /// First aid, 25) as the NPC medics' goal is.
     pub fn order_medic(&mut self, ids: &[usize]) {
-        for &id in ids {
+        // (F039262) refused by those with no medkit
+        let ids: Vec<usize> = ids.iter().copied().filter(|&id| self.folk.get(id).is_some_and(|p| p.player && !p.down)).collect();
+        for id in self.refuse_orders(&ids, crate::order_refusal::MEDIC, crate::sim::Target::None) {
             if self.folk.get(id).is_some_and(|p| p.player && !p.down) && !self.folk[id].jobs.iter().any(|j| j.task == crate::law::MEDIC) {
                 let label = self.job_label(crate::law::MEDIC, id);
                 self.folk[id].jobs.push(crate::orders::Job { task: crate::law::MEDIC, target: id, label });
@@ -41,7 +43,9 @@ impl Sim {
 
     /// The Rescue order: each of `ids` carries the unconscious about it to beds.
     pub fn order_rescue(&mut self, ids: &[usize]) {
-        for &id in ids {
+        // (F039262) Find and rescue (0x69) refused without the carrying arm
+        let ids: Vec<usize> = ids.iter().copied().filter(|&id| self.folk.get(id).is_some_and(|p| p.player && !p.down)).collect();
+        for id in self.refuse_orders(&ids, crate::order_refusal::FIND_AND_RESCUE, crate::sim::Target::None) {
             if self.folk.get(id).is_some_and(|p| p.player && !p.down) {
                 self.folk[id].job = Some(Job::Rescue);
             }

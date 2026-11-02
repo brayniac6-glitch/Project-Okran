@@ -12,7 +12,8 @@
 //!   1 / (1 + e^-((2q - 1) x 5 x 0.8)); armour with "part coverage" at a quality above 0:
 //!   lerp(q^2, class lo price x material lo factor, class hi price x material hi factor)
 //!   (armourTables F047256), else its "value"; then x "relative price mult" and by slot (head
-//!   0.3, legs 0.5, shirt 1.5, boots 0.2).
+//!   0.3, legs 0.5, shirt 1.5, boots 0.2); a crossbow or robotic limb: lerp(q^2, "value",
+//!   "value 1").
 
 use crate::inventory::Item;
 use kenshi_data::{GameData, GameDataContainer, ItemType};
@@ -184,6 +185,8 @@ pub fn item_value(data: &GameDataContainer, item: &Item) -> i32 {
             };
             v as i32
         }
+        // crossbows and robotic limbs: int(lerp(q^2, "value", "value 1"))
+        Some(ItemType::Crossbow | ItemType::LimbReplacement) => lerp(q * q, int(r, "value") as f32, int(r, "value 1") as f32) as i32,
         _ => item.value,
     }
 }

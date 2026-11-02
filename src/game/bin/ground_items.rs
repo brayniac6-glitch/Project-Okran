@@ -1,11 +1,16 @@
-//! Items on the ground (`kenshi_game::loot`) drawn by their "ground mesh" (else their "mesh"),
+//! Items on the ground (`kenshi_game::loot`) drawn by their "ground mesh" (else their "mesh",
+//! else steel1.mesh: F043900),
 //! its appearance material's texture and normal map, where they lie; right-clicked, the
 //! selection goes and picks one up.
 //! (stand-in) The item's own material settings (shininess, colour tints) are not read.
+//! A severed limb (one with a `LimbLook`) is drawn as Kenshi's SeveredLimbItem draws it
+//! (F022548): its own "SeveredLimb" character material, its blood mapping in its mesh's vertex
+//! colours, its node scaled by its look's scale.
 
 use super::Game;
 use bevy::prelude::*;
 use kenshi_io::ogre_mesh;
+use kenshi_render::character_material::KenshiCharacterMaterial;
 use kenshi_render::object_material::KenshiObjectMaterial;
 use kenshi_render::terrain_material::TerrainLook;
 use kenshi_render::{appearance_material, to_bevy};
@@ -17,56 +22,86 @@ pub struct GroundItems {
     shown: HashMap<u64, Entity>,
     /// Item record -> its meshes and material (None: no mesh found).
     looks: HashMap<String, Option<(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)>>,
+    /// Severed limb item record -> its meshes with the blood mapping (F022548), and its
+    /// material record's "texture map", "normal map" and "color map".
+    limbs: HashMap<String, Option<(Vec<Handle<Mesh>>, [Option<String>; 3])>>,
 }
 
-/// An item lying on the ground (its `GroundItem` number).
-#[derive(Component)]
-#[allow(dead_code)]
-pub struct GroundMark(pub u64);
-
-#[allow(clippy::too_many_arguments)]
-pub fn update(
-    mut commands: Commands,
-    mut items: ResMut<GroundItems>,
-    game: Res<Game>,
-    assets: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut look: ResMut<TerrainLook>,
-    mut objects: ResMut<Assets<KenshiObjectMaterial>>,
-) {
-    let origin = game.zone.origin;
-    // gone from the ground: gone from the world
-    let present: std::collections::HashSet<u64> = game.sim.ground.iter().map(|g| g.id).collect();
-    items.shown.retain(|id, e| {
-        let keep = present.contains(id);
-        if !keep {
-            commands.entity(*e).despawn();
-        }
-        keep
-    });
-    for g in &game.sim.ground {
-        if items.shown.contains_key(&g.id) {
-            continue;
-        }
-        let record = g.item.record.clone();
-        let look = items
-            .looks
-            .entry(record.clone())
+impl GroundItems {
+    /// @fn F022548
+    ///
+    /// A severed limb's meshes (its "ground mesh", else its "mesh") as SeveredLimbItem draws
+    /// them: its blood mapping in the vertex colours, its own "SeveredLimb" material from its
+    /// look. Unparented entities at the origin; the caller scales their node by the look's
+    /// scale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn limb_parts(
+        &mut self,
+        game: &Game,
+        record: &str,
+        limb: &kenshi_char::inventory::LimbLook,
+        commands: &mut Commands,
+        assets: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        look: &mut TerrainLook,
+        characters: &mut Assets<KenshiCharacterMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Vec<Entity> {
+        let made = self
+            .limbs
+            .entry(record.to_string())
             .or_insert_with(|| {
                 let data = &game.sim.data;
-                let r = data.get(&record)?;
-                let path = ["ground mesh", "mesh"]
-                    .iter()
-                    .filter_map(|k| r.files.get(*k))
-                    .find(|p| !p.is_empty())
-                    .and_then(|p| game.res.path(p))?;
+                let r = data.get(record)?;
+                let path = ["ground mesh", "mesh"].iter().filter_map(|k| r.files.get(*k)).find(|p| !p.is_empty()).and_then(|p| game.res.path(p))?;
+                let mesh = ogre_mesh::read(&path).ok()?;
+                let mat = appearance_material(data, r);
+                let maps = ["texture map", "normal map", "color map"].map(|k| mat.and_then(|m| m.files.get(k)).filter(|f| !f.is_empty()).and_then(|f| game.res.find(f)));
+                let mut hs: Vec<Mesh> = to_bevy(&mesh).into_iter().map(|(_, m)| m).collect();
+                for m in &mut hs {
+                    if m.attribute(Mesh::ATTRIBUTE_TANGENT).is_none() {
+                        let _ = m.generate_tangents();
+                    }
+                    let pos = m.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()).map(|a| a.to_vec()).unwrap_or_default();
+                    let nor = m.attribute(Mesh::ATTRIBUTE_NORMAL).and_then(|a| a.as_float3()).map(|a| a.to_vec()).unwrap_or_default();
+                    if pos.len() == nor.len() {
+                        let uv: Vec<[f32; 4]> = pos.iter().zip(&nor).map(|(p, n)| kenshi_render::character_material::severed_limb_blood_uv(*p, *n)).collect();
+                        m.insert_attribute(Mesh::ATTRIBUTE_COLOR, uv);
+                    }
+                }
+                Some((hs.into_iter().map(|m| meshes.add(m)).collect(), maps))
+            })
+            .clone();
+        let Some((hs, maps)) = made else { return vec![] };
+        let m = look.severed_limb(assets, images, [maps[0].as_deref(), maps[1].as_deref(), maps[2].as_deref()], limb.skin, limb.blood, game.zone.origin);
+        let mat = characters.add(m);
+        hs.into_iter().map(|h| commands.spawn((Mesh3d(h), MeshMaterial3d(mat.clone()), Transform::default())).id()).collect()
+    }
+
+    /// An item's meshes and material from mesh file `name` (cached by record and file).
+    #[allow(clippy::too_many_arguments)]
+    pub fn item_look(
+        &mut self,
+        game: &Game,
+        record: &str,
+        name: &str,
+        assets: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        look: &mut TerrainLook,
+        objects: &mut Assets<KenshiObjectMaterial>,
+    ) -> Option<(Vec<Handle<Mesh>>, Handle<KenshiObjectMaterial>)> {
+        self.looks
+            .entry(format!("{record}|{name}"))
+            .or_insert_with(|| {
+                let data = &game.sim.data;
+                let r = data.get(record)?;
+                let path = game.res.path(name)?;
                 let mesh = ogre_mesh::read(&path).ok()?;
                 let mat = appearance_material(data, r);
                 // (assumption) Kenshi's object material, as the scene's other objects (the
                 // item shader is not ported)
                 let o = kenshi_render::object_material::ObjectLook::from_record(mat, |f| game.res.find(f));
-                let material = objects.add(look.object(&assets, &o, game.zone.origin, false, [0.0; 3]));
+                let material = objects.add(look.object(assets, &o, game.zone.origin, false, [0.0; 3]));
                 let mut hs: Vec<Mesh> = to_bevy(&mesh).into_iter().map(|(_, m)| m).collect();
                 for m in &mut hs {
                     if m.attribute(Mesh::ATTRIBUTE_TANGENT).is_none() {
@@ -80,24 +115,193 @@ pub fn update(
                 }
                 Some((hs.into_iter().map(|m| meshes.add(m)).collect(), material))
             })
-            .clone();
+            .clone()
+    }
+}
+
+/// An item lying on the ground (its `GroundItem` number).
+#[derive(Component)]
+#[allow(dead_code)]
+pub struct GroundMark(pub u64);
+
+#[allow(clippy::too_many_arguments)]
+pub fn update(
+    mut commands: Commands,
+    mut items: ResMut<GroundItems>,
+    mut game: ResMut<Game>,
+    assets: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut look: ResMut<TerrainLook>,
+    mut objects: ResMut<Assets<KenshiObjectMaterial>>,
+    mut characters: ResMut<Assets<KenshiCharacterMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let origin = game.zone.origin;
+    // gone from the ground: gone from the world
+    let present: std::collections::HashSet<u64> = game.sim.ground.iter().map(|g| g.id).collect();
+    items.shown.retain(|id, e| {
+        let keep = present.contains(id);
+        if !keep {
+            commands.entity(*e).despawn();
+        }
+        keep
+    });
+    // the severed limbs whose entity is made now, their timeout not yet set (F022548)
+    let mut stamp: Vec<u64> = Vec::new();
+    {
+    let game: &Game = &game;
+    for g in &game.sim.ground {
+        if items.shown.contains_key(&g.id) {
+            continue;
+        }
+        let record = g.item.record.clone();
+        if let Some(limb) = g.item.limb {
+            if limb.timeout == 0.0 {
+                stamp.push(g.id);
+            }
+            let at = Vec3::from(g.at) - origin;
+            let turn = game.limb_turns.get(&g.id).copied().unwrap_or(Quat::from_rotation_y(g.yaw));
+            let root = commands.spawn((GroundMark(g.id), Transform::from_translation(at).with_rotation(turn).with_scale(Vec3::from(limb.scale)), Visibility::default())).id();
+            for e in items.limb_parts(game, &record, &limb, &mut commands, &assets, &mut meshes, &mut look, &mut characters, &mut images) {
+                commands.entity(root).add_child(e);
+            }
+            items.shown.insert(g.id, root);
+            continue;
+        }
+        let name = game.sim.data.get(&record).map_or_else(|| "steel1.mesh".to_string(), |r| ground_mesh(r, g.item.bare, id_rand(g.id)));
+        let parts = items.item_look(game, &record, &name, &assets, &mut meshes, &mut look, &mut objects);
         let at = Vec3::from(g.at) - origin;
         let turn = game.limb_turns.get(&g.id).copied().unwrap_or(Quat::from_rotation_y(g.yaw));
         let root = commands.spawn((GroundMark(g.id), Transform::from_translation(at).with_rotation(turn), Visibility::default())).id();
-        match look {
+        match parts {
             Some((hs, mat)) => {
                 for h in hs {
                     let e = commands.spawn((Mesh3d(h), MeshMaterial3d(mat.clone()), Transform::default())).id();
                     commands.entity(root).add_child(e);
                 }
             }
-            None => {
-                // (stand-in) an item with no mesh: a small box where it lies
-                let e = commands.spawn((Mesh3d(meshes.add(Cuboid::new(2.0, 1.0, 2.0))), MeshMaterial3d(materials.add(Color::srgb(0.5, 0.45, 0.35))), Transform::from_xyz(0.0, 0.5, 0.0))).id();
-                commands.entity(root).add_child(e);
-            }
+            // a mesh file missing from the install: nothing drawn (Ogre's load fails)
+            None => {}
         }
         items.shown.insert(g.id, root);
+    }
+    }
+    // F022548: its timeout the game's hour (F040783) + 24
+    let now = game.sim.hours_gone();
+    for id in stamp {
+        if let Some(l) = game.sim.ground.iter_mut().find(|g| g.id == id).and_then(|g| g.item.limb.as_mut()) {
+            l.timeout = now + LIMB_HOURS;
+        }
+    }
+}
+
+/// @fn F043900
+///
+/// Item::getGroundMesh (Item vtable slot 96): its "ground mesh", else its "mesh", that else, for
+/// a weapon (WEAPON) put down bare (+0x191), its "bare sword"; none: "steel1.mesh"
+/// (data/items/misc). NestItem's (F043902) is its "ground mesh", else "mesh", else "steel1.mesh";
+/// with a "number of meshes" of 2 or more, that name less its extension (F050564) and its last
+/// letter, randInt(1, n) (F050548) after it, and ".mesh".
+pub fn ground_mesh(r: &kenshi_data::GameData, bare: bool, rand01: f32) -> String {
+    let file = |k: &str| r.files.get(k).filter(|p| !p.is_empty()).cloned();
+    let Some(mut name) = file("ground mesh").or_else(|| {
+        let mesh = file("mesh");
+        if r.item_type() == Some(kenshi_data::ItemType::Weapon) && bare { file("bare sword") } else { mesh }
+    }) else {
+        return "steel1.mesh".to_string();
+    };
+    if r.item_type() == Some(kenshi_data::ItemType::NestItem) {
+        let n = r.ints.get("number of meshes").copied().unwrap_or(0);
+        if n >= 2 {
+            if let Some(dot) = name.rfind('.') {
+                name.truncate(dot);
+            }
+            name.pop();
+            name = format!("{name}{}.mesh", kenshi_ai::bar::rand_int(1, n, rand01));
+        }
+    }
+    name
+}
+
+/// (stand-in) rand() for an item's mesh (Kenshi draws it as the entity is made): from its id, so
+/// it keeps its look each time it is drawn.
+fn id_rand(id: u64) -> f32 {
+    let h = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+    h as f32 / (1u64 << 24) as f32
+}
+
+/// F022548: the hours a severed limb lies before it times out.
+const LIMB_HOURS: f64 = 24.0;
+
+/// @fn F024560
+///
+/// The ground items' timeouts (the ground item manager's tick; F024558 keeps the items with a
+/// timeout, SeveredLimbItem's slot 100 F022631, in order of it): once the game's hour has passed
+/// the soonest, they are taken in order: one not yet due is the next to wait for; one due whose
+/// place is inside the camera's view (F041469: in front of all six planes of its frustum) stops
+/// the round, to be tried again the next frame; others are destroyed ("Timeout", F044557).
+/// (assumption) F024558 runs after F022548 has set the timeout, as the item is shown.
+pub fn timeouts(mut game: ResMut<Game>, cams: Query<(&Camera, &GlobalTransform), super::MainCam>) {
+    let now = game.sim.hours_gone();
+    let origin = game.zone.origin;
+    let mut due: Vec<(f64, u64, [f32; 3])> = game.sim.ground.iter().filter_map(|g| g.item.limb.filter(|l| l.timeout != 0.0).map(|l| (l.timeout, g.id, g.at))).collect();
+    due.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let seen = |at: [f32; 3]| {
+        cams.iter().any(|(cam, gt)| cam.world_to_ndc(gt, Vec3::from(at) - origin).is_some_and(|n| n.x.abs() <= 1.0 && n.y.abs() <= 1.0 && (0.0..=1.0).contains(&n.z)))
+    };
+    let gone = timed_out(due, now, seen);
+    if !gone.is_empty() {
+        if std::env::var("KENSHI_RAGDOLL_DEBUG").is_ok() {
+            eprintln!("limbs timed out at hour {now:.2}: {gone:?}");
+        }
+        game.sim.ground.retain(|g| !gone.contains(&g.id));
+    }
+}
+
+/// F024560's round over the items with a timeout (in its order: timeout, then id): those
+/// destroyed, up to the first not yet due or in view (`seen`).
+fn timed_out(due: Vec<(f64, u64, [f32; 3])>, now: f64, seen: impl Fn([f32; 3]) -> bool) -> Vec<u64> {
+    let mut gone = Vec::new();
+    for (timeout, id, at) in due {
+        if now < timeout || seen(at) {
+            break;
+        }
+        gone.push(id);
+    }
+    gone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limbs_time_out_in_order_unless_seen() {
+        let due = vec![(10.0, 1, [0.0; 3]), (12.0, 2, [5.0, 0.0, 0.0]), (30.0, 3, [0.0; 3])];
+        // all due but the last: the first two go
+        assert_eq!(timed_out(due.clone(), 20.0, |_| false), vec![1, 2]);
+        // not yet: none
+        assert!(timed_out(due.clone(), 9.0, |_| false).is_empty());
+        // the second in view stops the round there (tried again the next frame)
+        assert_eq!(timed_out(due, 40.0, |at| at[0] == 5.0), vec![1]);
+    }
+
+    #[test]
+    fn ground_mesh_as_getgroundmesh() {
+        let mut w = kenshi_data::GameData { kind: kenshi_data::ItemType::Weapon as i32, ..Default::default() };
+        w.files.insert("mesh".into(), "sword.mesh".into());
+        w.files.insert("bare sword".into(), "sword_bare.mesh".into());
+        assert_eq!(ground_mesh(&w, false, 0.5), "sword.mesh");
+        assert_eq!(ground_mesh(&w, true, 0.5), "sword_bare.mesh");
+        w.files.insert("ground mesh".into(), "sword_ground.mesh".into());
+        assert_eq!(ground_mesh(&w, true, 0.5), "sword_ground.mesh");
+        let mut n = kenshi_data::GameData { kind: kenshi_data::ItemType::NestItem as i32, ..Default::default() };
+        assert_eq!(ground_mesh(&n, false, 0.5), "steel1.mesh");
+        n.files.insert("mesh".into(), "bones1.mesh".into());
+        assert_eq!(ground_mesh(&n, false, 0.5), "bones1.mesh");
+        n.ints.insert("number of meshes".into(), 3);
+        assert_eq!(ground_mesh(&n, false, 0.0), "bones1.mesh");
+        assert_eq!(ground_mesh(&n, false, 0.99), "bones3.mesh");
     }
 }
 
@@ -180,6 +384,7 @@ pub fn highlight(
     cams: Query<(&Camera, &GlobalTransform), super::MainCam>,
     mut labels: Local<HashMap<u64, Entity>>,
     mut glowing: Local<bool>,
+    mut traced: Local<f32>,
     gui: Res<kenshi_gui::GuiRes>,
     assets: Res<AssetServer>,
     windows: Query<&Window>,
@@ -224,10 +429,23 @@ pub fn highlight(
         && let Some(id) = pressed.iter().find(|(i, _)| **i == Interaction::Pressed).map(|(_, l)| l.0)
     {
         let selected = game.selected.clone();
+        if std::env::var("KENSHI_INPUT").is_ok() {
+            let g = game.sim.ground.iter().find(|g| g.id == id);
+            eprintln!("ground: label of {id} clicked ({:?} at {:?}), {selected:?} pick it up", g.map(|g| &g.item.name), g.map(|g| g.at.map(|v| v as i32)));
+        }
         game.sim.order_pick_item(&selected, id);
     }
+    // (testing) KENSHI_INPUT: each second, where the people fetching an item are, and their path
+    if std::env::var("KENSHI_INPUT").is_ok() && game.sim.t >= *traced + 1.0 {
+        *traced = game.sim.t;
+        for p in game.sim.folk.iter().filter(|p| p.fetch.is_some()) {
+            let to = game.sim.ground.iter().find(|g| Some(g.id) == p.fetch).map(|g| g.at.map(|v| v as i32));
+            let edge = p.pathing.follow.as_ref().map(|f| (f.path.next, f.path.edges.len()));
+            eprintln!("ground: t {:.1} {} at {:?} fetching {:?} at {to:?}; goal {:?} edge {edge:?} face {:?}", game.sim.t, p.id, p.mover.position_units().map(|v| v as i32), p.fetch, p.pathing.goal.map(|g| g.map(|v| (v * 10.0) as i32)), p.pathing.face.map(|f| (f.section, f.face)));
+        }
+    }
     let Ok((cam, at)) = cams.single() else { return };
-    let size = windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()]);
+    let size = windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w));
     let origin = game.zone.origin;
     let mut seen = std::collections::HashSet::new();
     if on {

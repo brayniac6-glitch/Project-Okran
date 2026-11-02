@@ -992,7 +992,11 @@ pub fn zone_buildings<H: FnMut(f32, f32) -> f32>(
             door_saved: Vec::new(),
             destroyed: false,
             power_on: None,
+            gets_battery: None,
+            battery_charge: None,
             handle: None,
+            mounted: None,
+            parent: None,
         });
     }
     out

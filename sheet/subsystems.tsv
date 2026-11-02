@@ -1,5 +1,6 @@
 sub	title	desc	prio
 unk	Unsorted	Not yet triaged	5
+game	Game (unsorted)	Kenshi's own code whose subsystem tools/classify.py could not tell	5
 core	Core/Engine	Main loop, GameWorld update, memory, threads, hashing, logging	3
 io	Files & Mods	FCS .mod/.base data files, resource loading, mod load order	2
 data	Game Data	GameData records: items, races, factions, buildings, weapons, research	1

@@ -34,6 +34,8 @@ pub struct KenshiLight {
     pub fog_colour: Vec4,
     /// x exposure, y wetness, z rain amount, w gameTime (the game's hours, the water's clock).
     pub misc: Vec4,
+    /// xyz the weather's dust; w 1 while the character editor's lighting is on (kenshi_lighting
+    /// rtt_light).
     pub dust: Vec4,
 }
 
@@ -59,7 +61,10 @@ impl KenshiLight {
 #[derive(Resource, Default)]
 pub struct SharedLight {
     pub game_hours: f32,
-    written: Option<(MainLight, f32)>,
+    /// The character editor open: its own lighting (charedit.compositor CharacterEditorLighting)
+    /// on the characters and objects instead of the world's.
+    pub editor: bool,
+    written: Option<(MainLight, f32, bool)>,
 }
 
 pub struct LightBufferPlugin;
@@ -80,12 +85,14 @@ impl Plugin for LightBufferPlugin {
 /// moved.
 fn write_light(look: Option<Res<crate::terrain_material::TerrainLook>>, mut shared: ResMut<SharedLight>, mut buffers: ResMut<Assets<ShaderBuffer>>) {
     let Some(look) = look else { return };
-    let now = (look.light, shared.game_hours);
+    let now = (look.light, shared.game_hours, shared.editor);
     if shared.written == Some(now) {
         return;
     }
     if let Some(mut b) = buffers.get_mut(&LIGHT) {
-        b.set_data(KenshiLight::from_light(&now.0, now.1));
+        let mut k = KenshiLight::from_light(&now.0, now.1);
+        k.dust.w = f32::from(u8::from(now.2));
+        b.set_data(k);
         shared.written = Some(now);
     }
 }

@@ -51,7 +51,14 @@ pub fn refs<'a>(data: &'a GameDataContainer, r: &GameData, cat: &str) -> Vec<(&'
 
 /// Person `p`'s race and sex, and its rolls after them (None for animals and those without a
 /// CHARACTER record).
-pub fn race_and_sex<'a>(data: &'a GameDataContainer, install: &std::path::Path, p: &Person, fallback_race: &str) -> Option<(&'a GameData, bool, Rolls)> {
+///
+/// @fn F045588
+///
+/// The race as Kenshi picks it for a new character (from F040051 / F038266): for one not an
+/// animal (ANIMAL_CHARACTER, type 0x4c) of a squad, its SQUAD_TEMPLATE's "race override"
+/// list, weighted; with none, the character's "race" list (then its faction's races). `squad`
+/// is the person's squad template.
+pub fn race_and_sex<'a>(data: &'a GameDataContainer, install: &std::path::Path, p: &Person, squad: Option<&GameData>, fallback_race: &str) -> Option<(&'a GameData, bool, Rolls)> {
     if p.race.is_some() {
         return None;
     }
@@ -65,7 +72,12 @@ pub fn race_and_sex<'a>(data: &'a GameDataContainer, install: &std::path::Path, 
     }
     let faction = p.faction.as_deref().and_then(|f| data.get(f));
     let has_mesh = |r: &GameData| r.files.get("male mesh").is_some_and(|m| !m.is_empty()) && r.item_type() == Some(ItemType::Race);
-    let race = refs(data, ch, "race").into_iter().filter(|(r, _)| has_mesh(r)).collect::<Vec<_>>();
+    let over: Vec<_> = if ch.item_type() == Some(ItemType::AnimalCharacter) {
+        vec![]
+    } else {
+        squad.map(|s| refs(data, s, "race override")).unwrap_or_default().into_iter().filter(|(r, _)| has_mesh(r)).collect()
+    };
+    let race = if over.is_empty() { refs(data, ch, "race").into_iter().filter(|(r, _)| has_mesh(r)).collect::<Vec<_>>() } else { over };
     let race = roll
         .pick(&race)
         .copied()

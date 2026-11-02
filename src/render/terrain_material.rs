@@ -36,10 +36,14 @@ pub struct TerrainParams {
     pub horizon: Vec4,
     pub fog: Vec4,
     pub fog_colour: Vec4,
-    /// The blood on the ground (TerrainBlood): x, y its area's corner (world x, z), z one over
-    /// its width; w 1 when there is a blood map.
-    pub blood: Vec4,
+    /// The blood on the ground (TerrainBlood's info, one per decal texture, F047734): x, y the
+    /// corner of the patch the texture shows (world x, z), z one over the patch's size; w 1 when
+    /// it shows one.
+    pub blood: [Vec4; BLOOD_SLOTS],
 }
+
+/// The decal textures (TerrainDecalsManager +0x1c8, F047744: 8).
+pub const BLOOD_SLOTS: usize = 8;
 
 impl TerrainParams {
     /// The parameters of up to four biomes (F051631), each with the blend map channel its
@@ -93,10 +97,24 @@ pub struct KenshiTerrainMaterial {
     /// The CSM shadows' jitter map (kenshi::lighting::sun_shadow).
     #[texture(59)]
     pub shadow_jitter: Handle<Image>,
-    /// The blood on the ground (see `TerrainParams::blood`).
+    /// The blood on the ground: the decal textures (see `TerrainParams::blood`), read texel by
+    /// texel (the shader filters them itself, with TerrainBlood's clear border).
     #[texture(60)]
-    #[sampler(61)]
-    pub blood: Handle<Image>,
+    pub blood0: Handle<Image>,
+    #[texture(61)]
+    pub blood1: Handle<Image>,
+    #[texture(63)]
+    pub blood2: Handle<Image>,
+    #[texture(64)]
+    pub blood3: Handle<Image>,
+    #[texture(65)]
+    pub blood4: Handle<Image>,
+    #[texture(66)]
+    pub blood5: Handle<Image>,
+    #[texture(67)]
+    pub blood6: Handle<Image>,
+    #[texture(68)]
+    pub blood7: Handle<Image>,
     /// The interior mask (CLIP_INTERIOR, kenshi_render::interior_mask).
     #[texture(62)]
     pub interior_mask: Handle<Image>,
@@ -225,6 +243,21 @@ impl Material for KenshiTerrainMaterial {
     fn alpha_mode(&self) -> AlphaMode {
         AlphaMode::Mask(0.5)
     }
+    // back faces culled in every pass: deferred/terrain.material's Terrain and DistantTerrain
+    // passes keep Ogre's default culling (cull_hardware clockwise), as does their shadow caster
+    // TerrainShadow, and mapfeature.material's features theirs (StaticObject). Bevy's prepass
+    // pipeline culls nothing by default, so without this the back faces of a map feature around
+    // the camera (Stone Tower Block01 at the Ashlands start, 53.53) left their depth over the
+    // sky and the land behind, which the main pass then culled: the clear colour showed there.
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = Some(bevy::render::render_resource::Face::Back);
+        Ok(())
+    }
 }
 
 /// Registers the terrain material and its embedded shader.
@@ -242,10 +275,12 @@ impl Plugin for KenshiTerrainPlugin {
         bevy::asset::embedded_asset!(app, "kenshi_character.wgsl");
         bevy::asset::embedded_asset!(app, "kenshi_cutout_prepass.wgsl");
         bevy::asset::embedded_asset!(app, "kenshi_moon.wgsl");
+        bevy::asset::embedded_asset!(app, "kenshi_rtt_icon.wgsl");
         app.add_plugins((crate::mipmaps::MipmapPlugin, crate::texture_quality::TextureQualityPlugin));
         app.add_plugins(crate::hdr::KenshiHdrPlugin);
         app.add_plugins(crate::particles::render::KenshiParticlesPlugin);
         app.add_plugins(MaterialPlugin::<crate::moons::KenshiMoonMaterial>::default());
+        app.add_plugins(MaterialPlugin::<crate::rtt_icon_material::RttIconMaterial>::default());
         app.add_plugins(MaterialPlugin::<KenshiTerrainMaterial>::default());
         app.add_plugins(MaterialPlugin::<KenshiObjectMaterial>::default());
         app.add_plugins(MaterialPlugin::<crate::character_material::KenshiCharacterMaterial>::default());
@@ -372,8 +407,8 @@ pub struct TerrainLook {
     pub blend_map: Option<kenshi_world::terrain_biome::BlendMap>,
     /// The water reflection's target (kenshi_render::reflection), when it is on.
     pub reflection: Option<Handle<Image>>,
-    /// The blood on the ground and its area (`TerrainParams::blood`), when there is any.
-    pub blood: Option<(Handle<Image>, Vec4)>,
+    /// The decal textures and the patches they show (`TerrainParams::blood`), once made.
+    pub blood: Option<([Handle<Image>; BLOOD_SLOTS], [Vec4; BLOOD_SLOTS])>,
     /// The interior mask's target (kenshi_render::interior_mask), once it is made.
     pub interior_mask: Option<Handle<Image>>,
 
@@ -490,8 +525,8 @@ impl TerrainLook {
             chosen.iter().map(|&(b, k)| (&self.biomes[b], k)).collect();
         let mut params = TerrainParams::new(&pairs, origin, kenshi_world::WORLD_SIZE);
         params.set_light(&self.light);
-        if let Some((_, area)) = &self.blood {
-            params.blood = *area;
+        if let Some((_, shown)) = &self.blood {
+            params.blood = *shown;
         }
         // per biome slot: its twelve textures (a missing biome repeats the first)
         let mut tex: Vec<Handle<Image>> = vec![];
@@ -506,6 +541,13 @@ impl TerrainLook {
             }
         }
         let t = |i: usize| tex[i].clone();
+        let blood: [Handle<Image>; BLOOD_SLOTS] = match self.blood.as_ref() {
+            Some((h, _)) => h.clone(),
+            None => {
+                let black = self.image(assets, "data/materials/black.dds");
+                std::array::from_fn(|_| black.clone())
+            }
+        };
         KenshiTerrainMaterial {
             light: crate::light_buffer::LIGHT,
             params,
@@ -526,10 +568,14 @@ impl TerrainLook {
             irradiance: self.image(assets, "data/materials/mp_irradiance.dds"),
             specularity: self.image(assets, "data/materials/mp_specularity.dds"),
             shadow_jitter: self.image(assets, "data/materials/white-noise.png"),
-            blood: match self.blood.as_ref().map(|(h, _)| h.clone()) {
-                Some(h) => h,
-                None => self.image(assets, "data/materials/black.dds"),
-            },
+            blood0: blood[0].clone(),
+            blood1: blood[1].clone(),
+            blood2: blood[2].clone(),
+            blood3: blood[3].clone(),
+            blood4: blood[4].clone(),
+            blood5: blood[5].clone(),
+            blood6: blood[6].clone(),
+            blood7: blood[7].clone(),
             interior_mask: self.interior_mask_image(assets),
             d00: t(0),
             d01: t(1),
@@ -687,13 +733,25 @@ impl TerrainLook {
 
     /// Light every terrain and object material with `light` (the sky's main light changes with
     /// the hour).
-    /// The blood map (`TerrainParams::blood`) given to every terrain material.
-    pub fn set_blood(&mut self, image: Handle<Image>, area: Vec4, materials: &mut Assets<KenshiTerrainMaterial>) {
+    /// The decal textures and the patches they show (`TerrainParams::blood`) given to every
+    /// terrain material.
+    pub fn set_blood(&mut self, images: [Handle<Image>; BLOOD_SLOTS], shown: [Vec4; BLOOD_SLOTS], materials: &mut Assets<KenshiTerrainMaterial>) {
         for (_, m) in materials.iter_mut() {
-            m.params.blood = area;
-            m.blood = image.clone();
+            m.params.blood = shown;
+            [m.blood0, m.blood1, m.blood2, m.blood3, m.blood4, m.blood5, m.blood6, m.blood7] = images.clone();
         }
-        self.blood = Some((image, area));
+        self.blood = Some((images, shown));
+    }
+
+    /// The patches the decal textures show (`TerrainParams::blood`), given to every terrain
+    /// material.
+    pub fn set_blood_patches(&mut self, shown: [Vec4; BLOOD_SLOTS], materials: &mut Assets<KenshiTerrainMaterial>) {
+        for (_, m) in materials.iter_mut() {
+            m.params.blood = shown;
+        }
+        if let Some((_, s)) = self.blood.as_mut() {
+            *s = shown;
+        }
     }
 
     /// The light the terrain, objects, characters and water are drawn under from now on:

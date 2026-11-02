@@ -149,7 +149,12 @@ impl Geometry {
             let at = v * buf.stride as usize + e.offset as usize;
             let mut x = [0.0; N];
             for (c, slot) in x.iter_mut().enumerate().take(comps.min(N)) {
-                let b = &buf.data[at + 4 * c..at + 4 * c + 4];
+                // a buffer shorter than its vertices (a broken mesh file): told, and the element
+                // read as absent rather than a panic
+                let Some(b) = buf.data.get(at + 4 * c..at + 4 * c + 4) else {
+                    eprintln!("mesh: vertex buffer {} too short for {} vertices (element {semantic}/{index})", e.source, self.vertex_count);
+                    return None;
+                };
                 *slot = f32::from_le_bytes(b.try_into().unwrap());
             }
             out.push(x);

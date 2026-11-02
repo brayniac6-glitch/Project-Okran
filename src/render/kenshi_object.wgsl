@@ -8,7 +8,7 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import kenshi::interior::interior_clipped
-#import kenshi::lighting::{KenshiLight, apply_fog, local_lights, main_light, sun_shadow, make_wet, reflection_dir, reflection_mip, to_screen}
+#import kenshi::lighting::{KenshiLight, apply_fog, local_lights, main_light, sun_shadow, make_wet, reflection_dir, reflection_mip, rtt_light, rtt_view_dir, to_screen}
 
 struct ObjectParams {
     // xy: tiling; z: glossMult; w: alpha threshold (0: no TRANSPARENCY)
@@ -236,6 +236,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         diffuse = make_wet(diffuse, kl.misc.y, absorb, 100.0 - world_pos.y, 0.5);
     }
 
+    // DistantTown (distant_town.hlsl main_fs, world.z 1): the albedo the vertex colour x the
+    // diffuse map x 1.5, no metalness, the gloss 1 - the vertex alpha, the mesh's own normal; no
+    // wetness
+    if (p.world.z > 0.5) {
+        diffuse = vec4<f32>(colour.rgb * o_diffuse.rgb * 1.5, 1.0 - colour.a);
+        metalness = 0.0;
+        world_normal = n;
+    }
+
     // EMISSIVE: buf1.a = 0.5 + brightness * (1 - normal.a) * 0.5; the light pass reads
     // max(0, a - 0.5) * 6.4
     var emissive = 0.0;
@@ -266,6 +275,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         // at the tips to 0.25 at the roots (uv.y, 0 at the top), so the grass keeps its colour
         // instead of taking the whole sky as grass_fs's straight-up normal gives it
         irr = vec4<f32>(irr.rgb * mix(0.7, 0.25, clamp(uv.y, 0.0, 1.0)), irr.a);
+    }
+    if (kl.dust.w > 0.5) {
+        // the character editor (rtt_light): its platform
+        let rv = rtt_view_dir(in.world_position.xyz);
+        let rrefl = textureSampleLevel(specularity_cube, cube_sampler,
+            reflection_dir(world_normal, rv, gloss), reflection_mip(gloss));
+        return vec4<f32>(rtt_light(world_normal, rv, diffuse.rgb, gloss, metalness, emissive, translucency, irr, rrefl), 1.0);
     }
     let refl = textureSampleLevel(specularity_cube, cube_sampler,
         reflection_dir(world_normal, view_dir, gloss), reflection_mip(gloss));

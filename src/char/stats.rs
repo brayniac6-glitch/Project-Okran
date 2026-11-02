@@ -40,8 +40,6 @@ pub struct Skills {
     pub race_xp: HashMap<StatsEnumerated, f32>,
     /// The GLOBAL CONSTANTS "exp gain multiplier" as stored (record value * 0.25).
     pub exp_gain: f32,
-    /// Multipliers on stats' levels (robotic limbs'); missing = 1.0.
-    pub mults: HashMap<StatsEnumerated, f32>,
 }
 
 impl Skills {
@@ -53,9 +51,10 @@ impl Skills {
     }
 
     /// @fn F047027
-    /// A stat's level, with its multiplier (robotic limbs).
+    /// A stat's level (statById: the stat's own field; robotic limbs act through the body's
+    /// fitness, F040423).
     pub fn level(&self, s: StatsEnumerated) -> f32 {
-        self.levels.get(&s).copied().unwrap_or(0.0) * self.mults.get(&s).copied().unwrap_or(1.0)
+        self.levels.get(&s).copied().unwrap_or(0.0)
     }
 
     fn gain(&self, s: StatsEnumerated, amount: f32, mult: f32) -> f32 {

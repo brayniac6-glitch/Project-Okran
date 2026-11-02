@@ -12,7 +12,7 @@
 //!   mining" the resource at its place (F051624, `kenshi_world::resources`); a building the
 //!   player doesn't own with none gets 0.5, one inside at least 0.1.
 //! - F031350 (Task_OperateMachine::update) -> F029326 (ProductionBuilding::operate): output +=
-//!   power efficiency (F029260 / F037662: supplied over needed, at most 1) x the resource x the
+//!   power factor (F029260: supplied over needed x the construction share, F037662) x the resource x the
 //!   rate x the research improvement (F029301) x "production speed" x the operator's skill
 //!   multiplier (F047049: 0.5 + 0.9 x level / 100; no stat used: 1) x the frame time.
 //! - F029359 / F029360: ingredients are taken as needed, the output limited by what there is;
@@ -38,16 +38,15 @@
 //! research frame value that divides research time (+0x14 of the frame's time
 //! block) is taken as hours per second, so research "time" is in research-rate hours; the wind
 //! is the weather's wind speed / 100 (the generator reads its head's spin, set from the wind);
-//! a fuel generator burns its "consumes" at its rate while there is draw; batteries ("power
-//! capacity") store spare power and give it back; every built consumer draws its "power
-//! output" all the time (the town power manager, F048864, and the generators' operate are the
-//! next step). (assumption) A farm's plants grow alike (the layout's own places, F022913, are
+//! a fuel generator burns its "consumes" at its rate while there is draw. The player's
+//! buildings are on their outpost's power manager as a town's are (F048864, F029252,
+//! crate::town_production). (assumption) A farm's plants grow alike (the layout's own places, F022913, are
 //! for show): its stage is the least of them; a farm is outdoors unless in a town's building.
 
 use crate::sim::Sim;
 use kenshi_char::StatsEnumerated;
 use kenshi_char::inventory::{Inventory, Item};
-use kenshi_data::{GameData, GameDataContainer};
+use kenshi_data::{GameData, GameDataContainer, ItemType};
 
 /// The game day (seconds, F040787).
 pub const DAY: f32 = 2618.18;
@@ -64,7 +63,6 @@ pub const FUNCTION_TRAINING: i32 = 7;
 /// The right-click menu's targets for town furniture (a town's training dummies): FURN_TARGET +
 /// the furniture's index.
 pub const FURN_TARGET: usize = 1 << 26;
-const FUNCTION_WIND: i32 = 5;
 /// Processing (BUILDING_FUNCTIONALITY "function" 4: the refineries, looms, stone processors).
 pub const FUNCTION_PROCESSING: i32 = 4;
 /// A building's BUILDING_FUNCTIONALITY record id, when it has one.
@@ -126,7 +124,7 @@ pub fn needs_operator(b: &GameData, f: &GameData) -> bool {
     theirs > 0
 }
 
-fn num(r: &GameData, k: &str) -> f32 {
+pub(crate) fn num(r: &GameData, k: &str) -> f32 {
     r.floats.get(k).copied().or_else(|| r.ints.get(k).map(|&v| v as f32)).unwrap_or(0.0)
 }
 
@@ -154,6 +152,161 @@ pub fn building_rate(b: &GameData, f: &GameData) -> f32 {
         rate /= ops as f32;
     }
     rate
+}
+
+/// A machine's ingredients (container section, item, amount a unit of output) and its output's
+/// container section, item and limit (`Sim::machine_parts`).
+pub(crate) type MachineParts = (Vec<(usize, String, f32)>, Option<(usize, String, u32)>);
+
+/// Building `pb`'s ingredients and output (`Sim::machine_parts`), made with containers: shared
+/// by the player's buildings and the towns' (crate::town_production; Kenshi's buildings are one
+/// class whoever owns them).
+pub(crate) fn parts_of(data: &GameDataContainer, pb: &crate::base::PlayerBuilding) -> Option<MachineParts> {
+    if !pb.containers_made {
+        return None;
+    }
+    let inv = pb.storage.as_ref()?;
+    let rec = data.get(&pb.record)?;
+    if !crate::base::BuildingClass::of(data, rec).is_production() {
+        return None;
+    }
+    let (f, _) = function_of(data, rec)?;
+    let inputs = f
+        .refs("consumes")
+        .iter()
+        .zip(INPUTS)
+        .filter_map(|((r, v), name)| inv.section(name).map(|k| (k, r.clone(), v[1] as f32 * 0.01)))
+        .collect();
+    let output = inv.section(OUTPUT).map(|k| (k, inv.sections[k].only.first().cloned().unwrap_or_default(), inv.sections[k].stack));
+    Some((inputs, output))
+}
+
+/// @fn F029326
+///
+/// ProductionBuilding::operate (`Sim::operate_machine`) on building `pb` with `amount` of work,
+/// its power efficiency `eff` the running state it is left in: whether it worked, and when it
+/// had no work to do the ingredient it waits for (`Sim::missing_material`). Shared by the
+/// player's buildings and the towns'.
+pub(crate) fn operate_in(data: &GameDataContainer, pb: &mut crate::base::PlayerBuilding, mut amount: f32, eff: f32, key: usize, debug: bool) -> (bool, Option<Option<String>>) {
+    let Some((inputs, output)) = parts_of(data, pb) else { return (false, None) };
+    if inputs.is_empty() && output.is_none() {
+        return (false, None);
+    }
+    let function = data.get(&pb.record).and_then(|r| function_of(data, r)).map_or(0, |(_, k)| k);
+    let product = output.as_ref().and_then(|(_, r, _)| data.get(r)).map(|r| Item::from_record(r, 1));
+    if pb.taken.len() < inputs.len() {
+        pb.taken.resize(inputs.len(), 0.0);
+    }
+    if pb.made.is_empty() {
+        pb.made.push(0.0);
+    }
+    let inv = pb.storage.as_mut().expect("containers");
+    // F029360: no more than the ingredients there are (banked and in their containers), nor
+    // than the output's room under its limit
+    for (k, (s, _, per)) in inputs.iter().enumerate() {
+        if *per == 0.0 {
+            continue;
+        }
+        let avail = pb.taken[k] + inv.sections[*s].items.first().map_or(0, |p| p.item.quantity) as f32;
+        if avail < per * amount {
+            amount = amount.min(avail / per);
+        }
+    }
+    let accepts = |inv: &Inventory, s: usize| inv.sections[s].items.first().is_none_or(|p| p.item.quantity < inv.sections[s].stack_of(&p.item));
+    match &output {
+        Some((s, _, most)) => {
+            let held = inv.sections[*s].items.first().map_or(0, |p| p.item.quantity);
+            amount = amount.min(*most as f32 - held as f32 - pb.made[0]);
+        }
+        // (a generator's power output instead: not here, `power_tick`)
+        None => amount = 0.0,
+    }
+    if amount <= 0.0 {
+        if let Some((s, ..)) = &output {
+            pb.full = !accepts(inv, *s);
+        }
+        let missing = inputs.iter().find(|(s, _, per)| *per != 0.0 && inv.sections[*s].items.is_empty()).map(|(_, r, _)| r.clone());
+        return (false, Some(missing));
+    }
+    pb.full = false;
+    // F029359: each ingredient's amount taken from its container one by one as needed
+    for (k, (s, _, per)) in inputs.iter().enumerate() {
+        if *per == 0.0 {
+            continue;
+        }
+        let need = per * amount;
+        while pb.taken[k] < need {
+            let sec = &mut inv.sections[*s];
+            let Some(first) = sec.items.first_mut() else { break };
+            if first.item.quantity < 2 {
+                sec.items.remove(0);
+            } else {
+                first.item.quantity -= 1;
+            }
+            pb.taken[k] += 1.0;
+        }
+        pb.taken[k] -= need;
+        if pb.taken[k] <= 0.001 && function != 6 {
+            pb.taken[k] = 0.0;
+        }
+    }
+    // F029325: the output's level; at 0.999 one made (its excess let go), each ingredient's
+    // banked level cut back to none or 1
+    let mut made = false;
+    if let Some((s, ..)) = &output {
+        pb.made[0] += amount;
+        while pb.made[0] >= 0.999 {
+            for (k, (_, _, per)) in inputs.iter().enumerate() {
+                if *per <= 0.0 {
+                    continue;
+                }
+                let extra = if pb.made[0] >= 1.0 { (pb.made[0] as f64 - 1.0) * *per as f64 } else { 0.0 };
+                if extra + pb.taken[k] as f64 <= 0.999 {
+                    if pb.taken[k] < 0.001 {
+                        pb.taken[k] = 0.0;
+                    }
+                } else {
+                    pb.taken[k] = 1.0;
+                }
+            }
+            if !accepts(inv, *s) {
+                break;
+            }
+            let Some(item) = product.clone() else { break };
+            match inv.sections[*s].items.first_mut() {
+                Some(p) => p.item.quantity += 1,
+                None => inv.sections[*s].items.push(kenshi_char::inventory::Placed { item, x: 0, y: 0 }),
+            }
+            pb.made[0] = 0.0;
+            made = true;
+        }
+        if !accepts(inv, *s) {
+            pb.made[0] = 0.0;
+        }
+    }
+    pb.running = eff;
+    if made && debug {
+        eprintln!("machine {key} made one {:?}", output.as_ref().map(|o| &o.1));
+    }
+    (true, None)
+}
+
+/// @fn F029344
+///
+/// The share of its "power output" a consumer draws with `ops` operators at work
+/// (Building::powerDemand, vtable 0x518: |output + research power increase| x operators over
+/// its "max operators", +0x3e0 / +0x3ac, when it has any; in full when it has none). The
+/// operators are those the building took (vtable 0x4f8, F023208: at most +0x3ac of them; a
+/// gunner as Task_UseTurret starts, F031349, let go as it ends, F031216). +0x3ac is the
+/// building's "max operators", else its functionality's (F029391). A FarmBuilding draws in full
+/// (its vtable 0x518 is F022886).
+pub fn power_share(data: &GameDataContainer, b: &GameData, ops: usize) -> f32 {
+    if crate::base::BuildingClass::of(data, b) == crate::base::BuildingClass::Farm {
+        return 1.0;
+    }
+    let own = b.ints.get("max operators").copied().unwrap_or(-1);
+    let max = if own < 0 { function_of(data, b).map_or(0, |(f, _)| f.ints.get("max operators").copied().unwrap_or(1)) } else { own };
+    if max > 0 { ops.min(max as usize) as f32 / max as f32 } else { 1.0 }
 }
 
 /// The building's "max operators", else its functionality's (F029391), at least 1.
@@ -222,7 +375,7 @@ impl Sim {
         let Some(r) = self.data.get(record) else { return false };
         is_farm(r)
             || function_of(&self.data, r).is_some_and(|(f, function)| {
-                matches!(function, 1 | 4 | 10 | 14) && (!f.refs("produces").is_empty() || !f.refs("item crafts").is_empty())
+                matches!(function, 1 | 4 | 10 | 14) && (!f.refs("produces").is_empty() || CRAFT_LISTS.iter().any(|(l, _)| !f.refs(l).is_empty()))
             })
     }
 
@@ -356,16 +509,232 @@ impl Sim {
         self.buildings.get(b).and_then(|pb| self.data.get(&pb.record)).is_some_and(|r| !r.refs("gun turret").is_empty())
     }
 
-    /// The items crafting bench `b` can make (its functionality's "item crafts").
-    pub fn crafts(&self, b: usize) -> Vec<String> {
-        let Some(pb) = self.buildings.get(b) else { return Vec::new() };
-        let Some(rec) = self.data.get(&pb.record) else { return Vec::new() };
-        function_of(&self.data, rec).map_or(Vec::new(), |(f, _)| f.refs("item crafts").iter().map(|(s, _)| s.clone()).collect())
+    /// @fn F046234
+    ///
+    /// The records of `kind` the player has unlocked (the item catalog's lists by type, filled
+    /// by F046241 as a research is done: its "enable armour", "enable buildings", "enable item",
+    /// "enable robotics", "enable backpack", "enable crossbow", "enable weapon model" and "enable
+    /// weapon type" records, each under its own type, F046239), in the order unlocked.
+    /// (assumption) "_Default Start" is done first, then `research_done` in its order.
+    pub fn unlocked_of(&self, kind: ItemType) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let start = self.data.of_type(ItemType::Research).filter(|r| r.name == "_Default Start").map(|r| r.string_id.clone());
+        let done: Vec<String> = start.chain(self.research_done.iter().cloned()).collect();
+        for sid in &done {
+            let Some(r) = self.data.get(sid) else { continue };
+            for list in ENABLES {
+                for (t, _) in r.refs(list) {
+                    if self.data.get(t).is_some_and(|x| x.item_type() == Some(kind)) && !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
-    /// The crafting benches built.
+    /// @fn F029663
+    ///
+    /// What crafting bench `b` can make (CraftingBuilding's craft list, (item, weapon model)):
+    /// with "weapon crafts", the weapon models unlocked that the bench crafts, highest level
+    /// first (F029648: the model's PLAYER_WEAPONS "weapon models" value + its "overall level";
+    /// ties after the earlier), then for each weapon type unlocked its first (highest) model and
+    /// those with "craft list fixed"; then the bench's "item crafts", "armour crafts", "crossbow
+    /// crafts", "backpack crafts" and "robotics crafts" unlocked (F029955: in the bench's order).
+    pub fn craft_list(&self, b: usize) -> Vec<(String, Option<String>)> {
+        let Some(pb) = self.buildings.get(b) else { return Vec::new() };
+        let Some(rec) = self.data.get(&pb.record) else { return Vec::new() };
+        let Some((f, _)) = function_of(&self.data, rec) else { return Vec::new() };
+        let mut out = Vec::new();
+        let crafts = f.refs("weapon crafts");
+        if !crafts.is_empty() {
+            let mut models: Vec<(f32, bool, String)> = Vec::new();
+            for m in self.unlocked_of(ItemType::MaterialSpecsWeapon) {
+                for (c, _) in crafts {
+                    if *c != m {
+                        continue;
+                    }
+                    let Some(mr) = self.data.get(&m) else { continue };
+                    let fixed = mr.bools.get("craft list fixed").copied().unwrap_or(false);
+                    let level = model_level(&self.data, &m);
+                    let at = models.iter().position(|(l, ..)| level > *l).unwrap_or(models.len());
+                    models.insert(at, (level, fixed, m.clone()));
+                }
+            }
+            for w in self.unlocked_of(ItemType::Weapon) {
+                for (k, (_, fixed, m)) in models.iter().enumerate() {
+                    if k == 0 || *fixed {
+                        out.push((w.clone(), Some(m.clone())));
+                    }
+                }
+            }
+        }
+        for (list, kind) in CRAFT_LISTS.iter().skip(1) {
+            let have = self.unlocked_of(*kind);
+            for (c, _) in f.refs(list) {
+                for u in &have {
+                    if u == c {
+                        out.push((u.clone(), None));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The items crafting bench `b` can make (its craft list's items, F029663).
+    pub fn crafts(&self, b: usize) -> Vec<String> {
+        self.craft_list(b).into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// The crafting benches built (a functionality with craft lists).
     pub fn crafting_benches(&self) -> Vec<usize> {
-        (0..self.buildings.len()).filter(|&b| self.buildings[b].done && !self.crafts(b).is_empty()).collect()
+        (0..self.buildings.len())
+            .filter(|&b| {
+                self.buildings[b].done
+                    && self.data.get(&self.buildings[b].record).and_then(|r| function_of(&self.data, r)).is_some_and(|(f, _)| CRAFT_LISTS.iter().any(|(l, _)| !f.refs(l).is_empty()))
+            })
+            .collect()
+    }
+
+    /// @fn F029637
+    ///
+    /// The item a craft order makes, as the queue holds it: a weapon made by PLAYER_WEAPONS in
+    /// the order's model (F038264 with the maker, the weapon and the model: its quality the
+    /// model's level there); armour, a crossbow or a limb at the quality of a skill of 50
+    /// (F046221: 40); anything else as its record has it.
+    pub fn craft_item(&self, order: &crate::base::CraftOrder) -> Option<Item> {
+        let r = self.data.get(&order.item)?;
+        Some(match r.item_type() {
+            Some(ItemType::Weapon) => weapon_in_model(&self.data, r, order.model.as_deref()),
+            Some(ItemType::Armour | ItemType::Crossbow | ItemType::LimbReplacement) => Item::from_record(r, 1).with_quality(&self.data, grade_quality(50.0, false)),
+            _ => Item::from_record(r, 1),
+        })
+    }
+
+    /// @fn F029634
+    ///
+    /// The critical success chance (0 .. 1) of smith `smith` on bench `b`'s first order: the
+    /// smith's level in the bench's skill ("stat used", F047040) less a threshold, over 50; the
+    /// threshold for armour or crossbow smithing (stats 8, 0x26) the highest of 80, 60, 40, 20
+    /// the level reaches (else 5), for the others the item's quality (+0x224).
+    pub fn crit_chance(&self, b: usize, smith: usize) -> f32 {
+        let Some(order) = self.buildings.get(b).and_then(|pb| pb.craft_queue.first()) else { return 0.0 };
+        let Some(item) = self.craft_item(order) else { return 0.0 };
+        let stat = self.bench_stat(b);
+        let level = stat.map_or(0.0, |s| self.smith_level(smith, s));
+        crit_chance(stat.map_or(0, |s| s as i32), level, item.quality as i32)
+    }
+
+    /// @fn F047040
+    ///
+    /// A smith's level in skill `stat` as crafting reads it (CharStats::getStatLevel, buffed:
+    /// times the body's fitness for it).
+    pub fn smith_level(&self, id: usize, stat: StatsEnumerated) -> f32 {
+        self.arena.f[id].ranged_level(stat)
+    }
+
+    /// @fn F047024
+    ///
+    /// What the body takes off a smith's skill `stat`, in points shown: (1 - its fitness for the
+    /// stat, F040433) x 100.
+    pub fn smith_penalty(&self, id: usize, stat: StatsEnumerated) -> i32 {
+        let level = self.arena.f[id].level(stat);
+        if level <= 0.0 {
+            return 0;
+        }
+        ((1.0 - self.smith_level(id, stat) / level) * 100.0) as i32
+    }
+
+    /// The skill crafting bench `b` works with (its functionality's "stat used", +0x3f8).
+    pub fn bench_stat(&self, b: usize) -> Option<StatsEnumerated> {
+        let rec = self.data.get(&self.buildings.get(b)?.record)?;
+        let (f, _) = function_of(&self.data, rec)?;
+        f.ints.get("stat used").copied().filter(|&v| v > 0).and_then(StatsEnumerated::from_i32)
+    }
+
+    /// @fn F029660
+    ///
+    /// The best weapon model smith `smith` can make on bench `b` up to level `most` (none or
+    /// under 1: 999): the unlocked one (F046235) the bench crafts ("weapon crafts", F030131) of
+    /// the highest PLAYER_WEAPONS level at most the smith's level and `most`; else (or with no
+    /// smith) Rusted Junk.
+    pub fn best_model(&self, b: usize, smith: Option<usize>, most: i32) -> String {
+        let most = if most < 1 { 999 } else { most };
+        let Some(smith) = smith else { return RUSTED_JUNK.to_string() };
+        let level = self.bench_stat(b).map_or(0.0, |s| self.smith_level(smith, s));
+        let crafts = self.data.get(&self.buildings[b].record).and_then(|r| function_of(&self.data, r)).map(|(f, _)| f.refs("weapon crafts").to_vec()).unwrap_or_default();
+        let unlocked = self.unlocked_of(ItemType::MaterialSpecsWeapon);
+        let mut best: Option<String> = None;
+        let mut top = 0;
+        for (m, v) in self.data.get(PLAYER_WEAPONS).map(|r| r.refs("weapon models").to_vec()).unwrap_or_default() {
+            let l = v[0];
+            if l as f32 <= level && top < l && crafts.iter().any(|(c, _)| *c == m) && unlocked.contains(&m) && l <= most {
+                top = l;
+                best = Some(m);
+            }
+        }
+        best.unwrap_or_else(|| RUSTED_JUNK.to_string())
+    }
+
+    /// @fn F029664
+    ///
+    /// A finished craft as addFinishedCraftItem has it: the order's critical success (still
+    /// unrolled: rolled now against `smith`'s chance, F029634); a weapon (not a crossbow) that
+    /// smith makes in the model F029660 gives at the weapon's own level, unless that level is
+    /// within the smith's and there was no critical, and with a critical in the next model above
+    /// the lower of the two (F029661); armour, a crossbow or a limb at the smith's grade (F046221,
+    /// one up with a critical); with no smith as queued. A weapon, armour, crossbow or limb takes
+    /// the smith's name (+0x1f8).
+    pub fn finish_craft(&mut self, b: usize, order: &crate::base::CraftOrder, smith: Option<usize>) -> Option<Item> {
+        let mut item = self.craft_item(order)?;
+        let crit = match (order.crit, smith) {
+            (2, Some(s)) => self.rng.uniform() < self.crit_chance(b, s),
+            (2, None) => false,
+            (c, _) => c != 0,
+        };
+        let level = match (smith, self.bench_stat(b)) {
+            (Some(s), Some(st)) => self.smith_level(s, st),
+            _ => 0.0,
+        };
+        match item.kind {
+            Some(ItemType::Weapon) => {
+                if let Some(s) = smith {
+                    let own = item.quality as i32;
+                    if !(own as f32 <= level && !crit) {
+                        let mut model = self.best_model(b, Some(s), own);
+                        if crit {
+                            model = next_model(&self.data, own.min(level as i32));
+                        }
+                        if let Some(r) = self.data.get(&order.item) {
+                            item = weapon_in_model(&self.data, r, Some(&model));
+                        }
+                    }
+                }
+            }
+            Some(ItemType::Armour | ItemType::Crossbow | ItemType::LimbReplacement) => {
+                if smith.is_some() {
+                    item = item.with_quality(&self.data, grade_quality(level, crit));
+                }
+            }
+            _ => {}
+        }
+        if matches!(item.kind, Some(ItemType::Weapon | ItemType::Armour | ItemType::Crossbow | ItemType::LimbReplacement))
+            && let Some(s) = smith
+        {
+            item.crafter = Some(self.folk[s].name.clone());
+        }
+        if std::env::var("KENSHI_CRAFT_DEBUG").is_ok() {
+            eprintln!(
+                "craft finished at {}: {} (crit state {}, critical {crit}, smith level {level:.0}) -> quality {} model {:?}",
+                self.buildings[b].record,
+                item.name,
+                order.crit,
+                item.quality,
+                item.model.as_ref().and_then(|m| self.data.get(m)).map(|m| m.name.clone())
+            );
+        }
+        Some(item)
     }
 
     /// "Operate" (order 87, Operating machine: Task_OperateMachine) on building `b`: an order on
@@ -389,7 +758,7 @@ impl Sim {
 
     /// The operators working at each operated building this tick (the first "max operators" of
     /// them by it), with their stat used.
-    fn operators(&self) -> Vec<(usize, usize, Option<StatsEnumerated>)> {
+    pub(crate) fn operators(&self) -> Vec<(usize, usize, Option<StatsEnumerated>)> {
         let mut count: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         let mut out = Vec::new();
         for id in 0..self.folk.len() {
@@ -461,22 +830,8 @@ impl Sim {
     /// storage, the item, its amount a unit of output, F029392's second value x 0.01) and its
     /// output's container section, item and limit, for one made with containers.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn machine_parts(&self, b: usize) -> Option<(Vec<(usize, String, f32)>, Option<(usize, String, u32)>)> {
-        let pb = self.buildings.get(b).filter(|pb| pb.containers_made)?;
-        let inv = pb.storage.as_ref()?;
-        let rec = self.data.get(&pb.record)?;
-        if !crate::base::BuildingClass::of(&self.data, rec).is_production() {
-            return None;
-        }
-        let (f, _) = function_of(&self.data, rec)?;
-        let inputs = f
-            .refs("consumes")
-            .iter()
-            .zip(INPUTS)
-            .filter_map(|((r, v), name)| inv.section(name).map(|k| (k, r.clone(), v[1] as f32 * 0.01)))
-            .collect();
-        let output = inv.section(OUTPUT).map(|k| (k, inv.sections[k].only.first().cloned().unwrap_or_default(), inv.sections[k].stack));
-        Some((inputs, output))
+    pub(crate) fn machine_parts(&self, b: usize) -> Option<MachineParts> {
+        parts_of(&self.data, self.buildings.get(b)?)
     }
 
     /// @fn F029326
@@ -486,110 +841,14 @@ impl Sim {
     /// (F029360), the ingredients used (F029359) and the output made (F029325); its state
     /// (+0x468): working, else full (1) when its output takes no more, else idle. Whether it
     /// worked.
-    pub fn operate_machine(&mut self, b: usize, mut amount: f32) -> bool {
-        let Some((inputs, output)) = self.machine_parts(b) else { return false };
-        if inputs.is_empty() && output.is_none() {
-            return false;
-        }
-        let function = self.data.get(&self.buildings[b].record).and_then(|r| function_of(&self.data, r)).map_or(0, |(_, k)| k);
-        let product = output.as_ref().and_then(|(_, r, _)| self.data.get(r)).map(|r| Item::from_record(r, 1));
-        let pb = &mut self.buildings[b];
-        if pb.taken.len() < inputs.len() {
-            pb.taken.resize(inputs.len(), 0.0);
-        }
-        if pb.made.is_empty() {
-            pb.made.push(0.0);
-        }
-        let inv = pb.storage.as_mut().expect("containers");
-        // F029360: no more than the ingredients there are (banked and in their containers), nor
-        // than the output's room under its limit
-        for (k, (s, _, per)) in inputs.iter().enumerate() {
-            if *per == 0.0 {
-                continue;
-            }
-            let avail = pb.taken[k] + inv.sections[*s].items.first().map_or(0, |p| p.item.quantity) as f32;
-            if avail < per * amount {
-                amount = amount.min(avail / per);
-            }
-        }
-        let accepts = |inv: &Inventory, s: usize| inv.sections[s].items.first().is_none_or(|p| p.item.quantity < inv.sections[s].stack_of(&p.item));
-        match &output {
-            Some((s, _, most)) => {
-                let held = inv.sections[*s].items.first().map_or(0, |p| p.item.quantity);
-                amount = amount.min(*most as f32 - held as f32 - pb.made[0]);
-            }
-            // (a generator's power output instead: not here, `power_tick`)
-            None => amount = 0.0,
-        }
-        if amount <= 0.0 {
-            if let Some((s, ..)) = &output {
-                pb.full = !accepts(inv, *s);
-            }
-            self.missing_material = inputs.iter().find(|(s, _, per)| *per != 0.0 && inv.sections[*s].items.is_empty()).map(|(_, r, _)| r.clone());
-            return false;
-        }
-        pb.full = false;
-        // F029359: each ingredient's amount taken from its container one by one as needed
-        for (k, (s, _, per)) in inputs.iter().enumerate() {
-            if *per == 0.0 {
-                continue;
-            }
-            let need = per * amount;
-            while pb.taken[k] < need {
-                let sec = &mut inv.sections[*s];
-                let Some(first) = sec.items.first_mut() else { break };
-                if first.item.quantity < 2 {
-                    sec.items.remove(0);
-                } else {
-                    first.item.quantity -= 1;
-                }
-                pb.taken[k] += 1.0;
-            }
-            pb.taken[k] -= need;
-            if pb.taken[k] <= 0.001 && function != 6 {
-                pb.taken[k] = 0.0;
-            }
-        }
-        // F029325: the output's level; at 0.999 one made (its excess let go), each ingredient's
-        // banked level cut back to none or 1
-        let mut made = false;
-        if let Some((s, ..)) = &output {
-            pb.made[0] += amount;
-            while pb.made[0] >= 0.999 {
-                for (k, (_, _, per)) in inputs.iter().enumerate() {
-                    if *per <= 0.0 {
-                        continue;
-                    }
-                    let extra = if pb.made[0] >= 1.0 { (pb.made[0] as f64 - 1.0) * *per as f64 } else { 0.0 };
-                    if extra + pb.taken[k] as f64 <= 0.999 {
-                        if pb.taken[k] < 0.001 {
-                            pb.taken[k] = 0.0;
-                        }
-                    } else {
-                        pb.taken[k] = 1.0;
-                    }
-                }
-                if !accepts(inv, *s) {
-                    break;
-                }
-                let Some(item) = product.clone() else { break };
-                match inv.sections[*s].items.first_mut() {
-                    Some(p) => p.item.quantity += 1,
-                    None => inv.sections[*s].items.push(kenshi_char::inventory::Placed { item, x: 0, y: 0 }),
-                }
-                pb.made[0] = 0.0;
-                made = true;
-            }
-            if !accepts(inv, *s) {
-                pb.made[0] = 0.0;
-            }
-        }
+    pub fn operate_machine(&mut self, b: usize, amount: f32) -> bool {
         let eff = self.power_efficiency(b).clamp(0.0, 1.0);
-        self.buildings[b].running = eff;
-        if made && std::env::var("KENSHI_BUILD_DEBUG").is_ok() {
-            eprintln!("machine {b} made one {:?}", output.as_ref().map(|o| &o.1));
+        let data = self.data.clone();
+        let (worked, missing) = operate_in(&data, &mut self.buildings[b], amount, eff, b, std::env::var("KENSHI_BUILD_DEBUG").is_ok());
+        if let Some(m) = missing {
+            self.missing_material = m;
         }
-        true
+        worked
     }
 
     /// @fn F029366
@@ -669,10 +928,11 @@ impl Sim {
                 continue;
             }
             // a crafting bench makes its queue's first item
-            let crafting = !f.refs("item crafts").is_empty();
+            let crafting = CRAFT_LISTS.iter().any(|(l, _)| !f.refs(l).is_empty());
+            let order = self.buildings[b].craft_queue.first().cloned();
             let products: Vec<(String, f32)> = if crafting {
-                match self.buildings[b].craft_queue.first() {
-                    Some(item) => vec![(item.clone(), 1.0)],
+                match &order {
+                    Some(o) => vec![(o.item.clone(), 1.0)],
                     None => continue,
                 }
             } else {
@@ -682,6 +942,21 @@ impl Sim {
             let mut amount = self.operator_rate(id, b, stat) * dt;
             if amount <= 0.0 {
                 continue;
+            }
+            // F029635: a craft's work is over its time (the queue entry's +8: the item's craft
+            // hours, F029637, in game seconds); its critical success rolled as its smith first
+            // works it (+0x64 2: a random below F029634's chance, 1, else 0); its ingredients
+            // taken x the item's material cost (Item slot 0x330)
+            let mut material = 1.0;
+            if crafting && let Some(o) = &order {
+                let item = self.craft_item(o);
+                let hours = item.as_ref().map_or(0.0, |i| craft_hours(&data, i));
+                material = item.as_ref().map_or(1.0, |i| material_mult(&data, i));
+                amount /= hours * DAY / 24.0;
+                if o.crit == 2 {
+                    let crit = self.rng.uniform() < self.crit_chance(b, id);
+                    self.buildings[b].craft_queue[0].crit = crit as u8;
+                }
             }
             // F029360: no more output than the ingredients there are (those taken and those to
             // take)
@@ -706,7 +981,7 @@ impl Sim {
             }
             // F029359: the ingredients taken as needed
             for (k, (item, per)) in ingredients.iter().enumerate() {
-                let need = amount * per;
+                let need = amount * per * material;
                 if self.buildings[b].taken.len() <= k {
                     self.buildings[b].taken.resize(k + 1, 0.0);
                 }
@@ -729,14 +1004,15 @@ impl Sim {
                 self.buildings[b].made[k] += amount * per;
                 while self.buildings[b].made[k] >= 0.999 {
                     let Some(r) = data.get(item) else { break };
-                    let mut made_item = Item::from_record(r, 1);
-                    // addFinishedCraftItem (F029664): a crafted weapon, armour, crossbow or limb
-                    // (Item vtable slot 88) takes its maker's name (+0x1f8)
-                    if crafting
-                        && matches!(made_item.kind, Some(kenshi_data::ItemType::Weapon | kenshi_data::ItemType::Armour | kenshi_data::ItemType::Crossbow | kenshi_data::ItemType::LimbReplacement))
-                    {
-                        made_item.crafter = Some(self.folk[id].name.clone());
-                    }
+                    // addFinishedCraftItem (F029664): a craft at its smith's grade, maybe a
+                    // critical, with the smith's name
+                    let made_item = match self.buildings[b].craft_queue.first().cloned() {
+                        Some(o) if crafting => match self.finish_craft(b, &o, Some(id)) {
+                            Some(i) => i,
+                            None => break,
+                        },
+                        _ => Item::from_record(r, 1),
+                    };
                     let Some(store) = self.buildings[b].storage.as_mut() else { break };
                     if !store.add(made_item, false) {
                         self.buildings[b].full = true;
@@ -746,9 +1022,11 @@ impl Sim {
                     made.push(r.name.clone());
                     if crafting {
                         let pb = &mut self.buildings[b];
+                        // F029664: on repeat (+0x4cc) the item queued again as a new entry
+                        // (F029637, critical state 2: rolled anew)
                         let done = pb.craft_queue.remove(0);
                         if pb.craft_repeat {
-                            pb.craft_queue.push(done);
+                            pb.craft_queue.push(crate::base::CraftOrder { crit: 2, ..done });
                         }
                         pb.made[k] = 0.0;
                         break;
@@ -829,6 +1107,11 @@ impl Sim {
             self.research_queue.remove(0);
             self.research_progress = 0.0;
             self.research_paid = false;
+            // F046264: "Research complete: {1}" (the research's name) on the message log, and
+            // the "Thing_Complete" sound (sound.rs `research`); (assumption) the player's +0x2f0
+            // that holds both back is the game start's flag (F046699 gives the start's
+            // research through it), so a research finished here always says so
+            self.messages.push(format!("Research complete: {}", r.name));
             if std::env::var("KENSHI_BUILD_DEBUG").is_ok() {
                 eprintln!("researched {}", r.name);
             }
@@ -840,9 +1123,15 @@ impl Sim {
     /// A farm's fertility (+0x554, set by F022914 from its place's resource level): 1 - (1 - the
     /// "farming" resource) x "fertility effect", none at or under "minimum fertility".
     pub fn farm_fertility(&self, b: usize) -> f32 {
-        let pb = &self.buildings[b];
-        let Some(fd) = self.data.get(&pb.record).and_then(|r| r.refs("farm data").first().and_then(|(s, _)| self.data.get(s))) else { return 0.0 };
-        let fert = self.resource_level(6, pb.at);
+        self.fertility_of(&self.buildings[b].record, self.building_resource(b))
+    }
+
+    /// F022900's fertility of a farm of record `record` whose resource level (+0x46c, F029380,
+    /// read through vtable 0x2e0 F029259 by F022914) is `fert`: the player's the farming
+    /// resource at its place (`building_resource`), a town's at least 0.5 where there is none
+    /// (`town_resource`).
+    pub fn fertility_of(&self, record: &str, fert: f32) -> f32 {
+        let Some(fd) = self.data.get(record).and_then(|r| r.refs("farm data").first().and_then(|(s, _)| self.data.get(s))) else { return 0.0 };
         let effect = num(fd, "fertility effect");
         if fert <= num(fd, "minimum fertility") { 0.0 } else { (1.0 - (1.0 - fert) * effect).max(0.0) }
     }
@@ -853,11 +1142,16 @@ impl Sim {
     /// against the crop's; in a building 1.
     pub fn crop_fit(&self, b: usize) -> f32 {
         let pb = &self.buildings[b];
-        if kenshi_world::interior::building_at(&self.inner, pb.at).is_some() {
+        self.crop_fit_at(&pb.record, pb.at)
+    }
+
+    /// F022899's fit of a farm of record `record` standing at `at` (`crop_fit`).
+    pub fn crop_fit_at(&self, record: &str, at: [f32; 3]) -> f32 {
+        if kenshi_world::interior::building_at(&self.inner, at).is_some() {
             return 1.0;
         }
-        let Some(fd) = self.data.get(&pb.record).and_then(|r| r.refs("farm data").first().and_then(|(s, _)| self.data.get(s))) else { return 1.0 };
-        match self.resources_at(pb.at[0], pb.at[2]) {
+        let Some(fd) = self.data.get(record).and_then(|r| r.refs("farm data").first().and_then(|(s, _)| self.data.get(s))) else { return 1.0 };
+        match self.resources_at(at[0], at[2]) {
             Some(res) => num(res, "arid") * num(fd, "arid") + num(res, "green") * num(fd, "green") + num(res, "swamp") * num(fd, "swamp"),
             None => 1.0,
         }
@@ -866,165 +1160,42 @@ impl Sim {
     /// @fn F022891
     ///
     /// A harvested plant's chance of each of its "output per plant": lerp(the operator's
-    /// farming / 100, 0.5, 2) held to 0 .. 1, times the crop's fit and the farm's fertility.
-    fn harvest_chance(&self, b: usize, farming: f32) -> f32 {
-        (0.5 + (2.0 - 0.5) * farming * 0.01).clamp(0.0, 1.0) * self.crop_fit(b) * self.farm_fertility(b)
+    /// farming / 100, 0.5, 2) held to 0 .. 1, times the crop's fit and the farm's fertility
+    /// (`fertility_of` its resource level `level`).
+    pub(crate) fn harvest_chance_at(&self, record: &str, at: [f32; 3], level: f32, farming: f32) -> f32 {
+        (0.5 + (2.0 - 0.5) * farming * 0.01).clamp(0.0, 1.0) * self.crop_fit_at(record, at) * self.fertility_of(record, level)
     }
 
-    /// @fn F022904
-    ///
-    /// A farm replanted: each of its plants (FARM_DATA "amount", the layout F022913's) at a
-    /// growth of rand x -0.2, the crop's stage the least of them, none harvested, its death and
-    /// clearing work none, its harvest none.
-    fn replant(&mut self, b: usize, plants: usize) {
-        let mut least = 0.0f32;
-        let mut v = Vec::with_capacity(plants);
-        for k in 0..plants {
-            let g = rand_unit((b as u32).wrapping_mul(7919) ^ (k as u32).wrapping_mul(104729) ^ self.tick as u32) * -0.2;
-            least = least.min(g);
-            v.push(g);
-        }
-        let pb = &mut self.buildings[b];
-        pb.plants = v;
-        pb.harvested = 0;
-        pb.death = 0.0;
-        pb.work = 0.0;
-        pb.stage = least;
-        if let Some(m) = pb.made.first_mut() {
-            *m = 0.0;
-        }
-    }
-
-    /// @fn F022888
-    ///
-    /// A farm's crop drinks `amount` (each ingredient its amount a unit, 1, times it): an
-    /// ingredient short with its container empty: dry (its level none); else each takes an item
-    /// from its container while its level is short (a unit each), then drinks. Whether it was
-    /// watered.
-    fn farm_drink(&mut self, b: usize, amount: f32) -> bool {
-        let Some((inputs, _)) = self.machine_parts(b) else { return false };
-        let pb = &mut self.buildings[b];
-        if pb.taken.len() < inputs.len() {
-            pb.taken.resize(inputs.len(), 0.0);
-        }
-        let Some(inv) = pb.storage.as_mut() else { return false };
-        for (k, (s, ..)) in inputs.iter().enumerate() {
-            if (pb.taken[k] < amount || pb.taken[k] <= 0.0) && inv.sections[*s].items.is_empty() {
-                pb.taken[k] = 0.0;
-                return false;
-            }
-        }
-        for (k, (s, ..)) in inputs.iter().enumerate() {
-            if pb.taken[k] < amount {
-                let sec = &mut inv.sections[*s];
-                let Some(first) = sec.items.first_mut() else { return false };
-                if first.item.quantity < 2 {
-                    sec.items.remove(0);
-                } else {
-                    first.item.quantity -= 1;
-                }
-                pb.taken[k] += 1.0;
-            }
-            pb.taken[k] -= amount;
-        }
-        true
+    /// What FarmBuilding::update (F022906) reads about the world round a farm of record
+    /// `record` standing at `at` this frame, `power` its power factor (F029260), `level` its
+    /// resource level (F029380); none for a building without "farm data".
+    pub(crate) fn farm_env(&self, record: &str, at: [f32; 3], level: f32, dt: f32, power: f32) -> Option<FarmEnv> {
+        let rec = self.data.get(record)?;
+        rec.refs("farm data").first().and_then(|(s, _)| self.data.get(s))?;
+        Some(FarmEnv {
+            dt,
+            hours: dt / self.hour_secs as f32,
+            rain: self.rain,
+            outdoors: kenshi_world::interior::building_at(&self.inner, at).is_none(),
+            usage: self.biome_at(at[0], at[2]).map_or(1.0, |r| r.floats.get("farm water usage").copied().unwrap_or(1.0)),
+            fertility: self.fertility_of(record, level),
+            power: (num(rec, "power output") + self.improvements(&rec.string_id).1 != 0.0).then_some(power),
+            tick: self.tick,
+            debug: std::env::var("KENSHI_BUILD_DEBUG").is_ok(),
+        })
     }
 
     /// @fn F022906
     ///
-    /// Farms each frame (FarmBuilding::update; F022915 reads its FARM_DATA): rain outdoors
-    /// tops up the water ingredient's level (rain x "consumption rate" a day x the biome's "farm
-    /// water usage" x 3, to 1); the crop drinks (F022888); it grows by the hours x its
-    /// fertility / "growth time" (dry: x "drought multiplier"; a farm with a "power output":
-    /// x its power factor): each plant not harvested, the stage the least of them; ripe at 1
-    /// for "harvest time" hours, then rotting at 2 over "death time"; drought kills over
-    /// "drought death time" (watered again: recovering under 0.6); dead or all harvested:
-    /// replanted (F022904). Its state (+0x468): working, idle (3 watered, 0 dry) or full (kept
-    /// only while its output is full). Its operators harvest (F022907).
+    /// Farms each frame (FarmBuilding::update, `farm_step`); their operators harvest (F022907).
     pub fn farm_tick(&mut self, dt: f32) {
-        let hours = dt / self.hour_secs as f32;
         let data = self.data.clone();
         for b in 0..self.buildings.len() {
             if !self.buildings[b].done || !self.buildings[b].containers_made {
                 continue;
             }
-            let Some(rec) = data.get(&self.buildings[b].record) else { continue };
-            let Some(fd) = rec.refs("farm data").first().and_then(|(s, _)| data.get(s)) else { continue };
-            let at = self.buildings[b].at;
-            let usage = self.biome_at(at[0], at[2]).map_or(1.0, |r| r.floats.get("farm water usage").copied().unwrap_or(1.0));
-            let consumption = num(fd, "consumption rate") / DAY * usage;
-            let plants = num(fd, "amount").max(0.0) as usize;
-            if self.buildings[b].plants.len() != plants {
-                self.replant(b, plants);
-            }
-            // rain, outdoors: into the first ingredient's level
-            let inputs = self.machine_parts(b).map_or(0, |(i, _)| i.len());
-            if self.buildings[b].taken.len() < inputs {
-                self.buildings[b].taken.resize(inputs, 0.0);
-            }
-            if inputs > 0 && self.rain > 0.0 && kenshi_world::interior::building_at(&self.inner, at).is_none() {
-                let level = &mut self.buildings[b].taken[0];
-                *level = (*level + self.rain * consumption * dt * 3.0).min(1.0);
-            }
-            let watered = self.farm_drink(b, dt * consumption);
-            let mut growth = hours * self.farm_fertility(b) / num(fd, "growth time");
-            if !watered {
-                growth *= num(fd, "drought multiplier");
-            }
-            if num(rec, "power output") + self.improvements(&rec.string_id).1 != 0.0 {
-                growth *= self.power_efficiency(b);
-            }
-            let (harvest_time, death_time, ddt, threshold) = (num(fd, "harvest time").max(1e-6), num(fd, "death time"), num(fd, "drought death time"), num(fd, "death threshold"));
-            let pb = &mut self.buildings[b];
-            let mut changed = false;
-            if pb.stage >= 1.0 {
-                if pb.stage >= 2.0 {
-                    changed = true;
-                    pb.death += hours / death_time;
-                } else {
-                    pb.stage += hours / harvest_time;
-                }
-            } else if growth > 0.0 {
-                changed = true;
-                pb.stage = 1.0;
-                for g in pb.plants.iter_mut() {
-                    if *g < 1.0 && *g >= -1.0 {
-                        *g += growth;
-                        if *g < pb.stage {
-                            pb.stage = *g;
-                        }
-                    }
-                }
-            }
-            if ddt > 0.0 && pb.stage > 0.0 && pb.stage < 1.0 {
-                if !watered {
-                    pb.death += hours / ddt;
-                } else if pb.death > 0.0 && (pb.death as f64) < 0.6 && pb.stage < 2.0 {
-                    pb.death -= hours / ddt;
-                }
-                if pb.death > 0.0 {
-                    changed = true;
-                }
-            }
-            let _ = changed;
-            let all = pb.harvested as usize >= plants;
-            if pb.death >= 1.0 || pb.harvested as usize == plants {
-                self.replant(b, plants);
-            }
-            let pb = &mut self.buildings[b];
-            // its state: full kept only while the output takes no more (idle, 3 / 0, or
-            // working otherwise: not full)
-            if pb.stage < 1.0 || threshold <= pb.death || all {
-                pb.full = false;
-            } else if pb.full {
-                let still = pb.storage.as_ref().and_then(|inv| inv.section(OUTPUT).map(|s| &inv.sections[s])).is_some_and(|sec| sec.items.first().is_some_and(|p| p.item.quantity >= sec.stack_of(&p.item)));
-                pb.full = still;
-            }
-            pb.water = pb.taken.first().copied().unwrap_or(0.0);
-            if std::env::var("KENSHI_BUILD_DEBUG").is_ok() && self.tick % 300 == 0 {
-                let pb = &self.buildings[b];
-                eprintln!("farm {b}: stage {:.2}, death {:.2}, water {:.2}, harvested {}/{plants}, watered {watered}", pb.stage, pb.death, pb.water, pb.harvested);
-            }
+            let Some(env) = self.farm_env(&self.buildings[b].record, self.buildings[b].at, self.building_resource(b), dt, self.power_efficiency(b)) else { continue };
+            farm_step(&data, &mut self.buildings[b], b, &env);
         }
         // F022907: operators harvest the ripe or clear the dead
         for (id, b, stat) in self.operators() {
@@ -1043,91 +1214,21 @@ impl Sim {
 
     /// @fn F022907
     ///
-    /// FarmBuilding::operate with `work` (the frame time x the operator's multiplier): not ripe,
-    /// dead (at its "death threshold"), all harvested or full: a dead crop cleared at its
-    /// "clear rate" a day (cleared: one plant taken off, F022903); else the harvest at its
-    /// "harvest rate" a day: at a whole one, its output full: full (state 1); else of each of
-    /// its "output per plant" (and the fraction's chance) one made with the harvest chance
-    /// (F022891, the operator's farming), one plant taken off (F022903).
+    /// FarmBuilding::operate on the player's farm `b` (`farm_operate_in`) with `work` (the frame
+    /// time x the operator's multiplier).
     fn farm_operate(&mut self, b: usize, fd: &GameData, work: f32, operator: Option<usize>) {
-        let plants = self.buildings[b].plants.len();
-        let threshold = num(fd, "death threshold");
-        let rate = self.power_efficiency(b) * PRODUCTION_SPEED * self.advanced.production * work;
-        let Some((_, Some((out, product, _)))) = self.machine_parts(b) else { return };
-        let pb = &self.buildings[b];
-        if pb.made.is_empty() {
-            self.buildings[b].made.push(0.0);
-        }
-        let pb = &self.buildings[b];
-        if pb.stage < 1.0 || threshold <= pb.death || pb.harvested as usize >= plants || pb.full {
-            if threshold <= pb.death {
-                let pb = &mut self.buildings[b];
-                pb.work += rate * num(fd, "clear rate") / DAY;
-                if pb.work >= 1.0 {
-                    pb.work = 0.0;
-                    self.harvest_plant(b, plants);
-                }
-            }
-            return;
-        }
-        self.buildings[b].made[0] += rate * num(fd, "harvest rate") / DAY;
-        if self.buildings[b].made[0] < 1.0 {
-            return;
-        }
         let farming = operator.map_or(0.0, |id| self.arena.f[id].level(StatsEnumerated::StatFarming));
-        let chance = self.harvest_chance(b, farming);
-        let Some(item) = self.data.get(&product).map(|r| Item::from_record(r, 1)) else { return };
-        let per = num(fd, "output per plant");
-        let tick = self.tick as u32;
-        let pb = &mut self.buildings[b];
-        let Some(inv) = pb.storage.as_mut() else { return };
-        let room = |inv: &Inventory| inv.sections[out].items.first().is_none_or(|p| p.item.quantity < inv.sections[out].stack_of(&p.item));
-        if !room(inv) {
-            pb.full = true;
-            return;
-        }
-        let mut made = 0;
-        let add = |inv: &mut Inventory| match inv.sections[out].items.first_mut() {
-            Some(p) => p.item.quantity += 1,
-            None => inv.sections[out].items.push(kenshi_char::inventory::Placed { item: item.clone(), x: 0, y: 0 }),
-        };
-        let mut k = 0u32;
-        loop {
-            if rand_unit((b as u32) ^ tick.wrapping_add(k.wrapping_mul(2654435761))) < chance {
-                add(inv);
-                made += 1;
-            }
-            k += 1;
-            if (k as f32) >= per {
-                break;
-            }
-        }
-        let frac = per - (per as i32) as f32;
-        if frac > 0.0 && rand_unit((b as u32).wrapping_mul(31) ^ tick ^ 0x5bd1_e995) < frac {
-            add(inv);
-            made += 1;
-        }
-        pb.made[0] = 0.0;
-        self.harvest_plant(b, plants);
-        if std::env::var("KENSHI_BUILD_DEBUG").is_ok() {
-            eprintln!("farm {b} harvested {made} (chance {chance:.2})");
-        }
+        let chance = self.harvest_chance_at(&self.buildings[b].record, self.buildings[b].at, self.building_resource(b), farming);
+        let rate = self.power_efficiency(b) * PRODUCTION_SPEED * self.advanced.production * work;
+        let data = self.data.clone();
+        farm_operate_in(&data, &mut self.buildings[b], b, self.tick, fd, rate, chance, std::env::var("KENSHI_BUILD_DEBUG").is_ok());
     }
 
     /// @fn F022903
     ///
-    /// One plant of a farm taken off (harvested or cleared): the next not taken marked so
-    /// (growth -10), one more harvested.
-    fn harvest_plant(&mut self, b: usize, plants: usize) {
-        let pb = &mut self.buildings[b];
-        let k = pb.harvested as usize;
-        if k == plants {
-            return;
-        }
-        if let Some(g) = pb.plants.get_mut(k) {
-            *g = -10.0;
-        }
-        pb.harvested += 1;
+    /// One plant of the player's farm `b` taken off (`harvest_plant_in`).
+    pub(crate) fn harvest_plant(&mut self, b: usize, plants: usize) {
+        harvest_plant_in(&mut self.buildings[b], plants);
     }
 
     /// @fn F047468
@@ -1147,89 +1248,43 @@ impl Sim {
         self.arena.f[id].skills.train(stat, dt, mult);
     }
 
-    /// The base's power each tick: generators supply (F029292 wind: wind x output, none under 1;
-    /// F029291 fuel: output + research "power increase" while it has fuel), consumers draw
-    /// their "power output", batteries store the spare and give it back (see the module
-    /// notes). The efficiency is what is supplied over what is drawn, at most 1 (F037662).
-    pub fn power_tick(&mut self, dt: f32) {
-        let hour = self.hour_secs as f32;
-        let data = self.data.clone();
-        let (mut supply, mut demand, mut capacity) = (0.0f32, 0.0f32, 0.0f32);
-        let mut fuelled = Vec::new();
-        for k in 0..self.buildings.len() {
-            // (switched off: neither drawn on nor giving, F029290 / F029341)
-            if !self.buildings[k].done || !self.buildings[k].switched_on {
-                continue;
-            }
-            let Some(rec) = data.get(&self.buildings[k].record) else { continue };
-            let (_, power_up) = self.improvements(&rec.string_id);
-            capacity += num(rec, "power capacity");
-            let out = num(rec, "power output");
-            if out < 0.0 {
-                demand -= out;
-                continue;
-            }
-            if out == 0.0 {
-                continue;
-            }
-            match function_of(&data, rec) {
-                Some((_, FUNCTION_WIND)) => {
-                    let p = self.wind * (out + power_up);
-                    if p >= 1.0 {
-                        supply += p;
-                    }
-                }
-                Some((f, _)) if !f.refs("consumes").is_empty() => {
-                    if self.buildings[k].fuel > 0.0 {
-                        supply += out + power_up;
-                    }
-                    fuelled.push((k, f.refs("consumes").first().map(|(s, v)| (s.clone(), v[1].max(1) as f32 * 0.01)), building_rate(rec, f)));
-                }
-                _ => supply += out + power_up,
-            }
-        }
-        // batteries
-        let spare = supply - demand;
-        self.battery = (self.battery + spare * dt / hour).clamp(0.0, capacity);
-        let from_battery = if spare < 0.0 && self.battery > 0.0 { -spare } else { 0.0 };
-        self.battery_capacity = capacity;
-        self.power_supply = supply;
-        self.power_demand = demand;
-        self.power_eff = if demand <= 0.0 { 1.0 } else { ((supply + from_battery) / demand).min(1.0) };
-        self.power_eff_mains = if demand <= 0.0 { 1.0 } else { (supply / demand).min(1.0) };
-        // fuel burnt while drawn on
-        let load = if supply > 0.0 { (demand / supply).min(1.0) } else { 1.0 };
-        let owner = self.folk.iter().find(|p| p.player).map(|p| p.id).unwrap_or(0);
-        for (k, fuel, rate) in fuelled {
-            let Some((item, per)) = fuel else { continue };
-            let pb = &mut self.buildings[k];
-            if pb.fuel > 0.0 {
-                pb.running = load.clamp(0.0, 1.0);
-            }
-            pb.fuel -= rate * PRODUCTION_SPEED * load * per * dt;
-            if pb.fuel <= 0.0 && demand > 0.0 {
-                if self.take_material_at(owner, k, &item) {
-                    self.buildings[k].fuel += 1.0;
-                } else {
-                    self.buildings[k].fuel = 0.0;
-                }
-            }
-        }
+    /// @fn F029260
+    ///
+    /// Building `b`'s power factor: 1 when it draws none; none switched off (off its manager);
+    /// else what its power manager gave it this frame over its need (F048864,
+    /// `town_power_tick`; 1 when it needs none: no operator), not kept to 1 (the batteries'
+    /// pass can give more), x its construction share (F037662, PowerUser::efficiency at +0x160:
+    /// +0x164 over +0x188, at most 1). Production (F029326), lights (F037859) and a turret's
+    /// turning (F033785) take it as it is (vtable 0x368), as a town's
+    /// (`town_power_efficiency`).
+    pub fn power_efficiency(&self, b: usize) -> f32 {
+        self.power_factor(b)
     }
 
-    /// Building `b`'s power efficiency: 1 when it draws none, else the base's (F037662): none
-    /// switched off, and for one that may not run off the batteries the mains' alone (F029341).
-    pub fn power_efficiency(&self, b: usize) -> f32 {
+    /// Building `b`'s power factor (F029260, `power_efficiency`).
+    pub fn power_factor(&self, b: usize) -> f32 {
+        let Some(pb) = self.buildings.get(b) else { return 1.0 };
+        let total = pb.total() as f32;
+        self.power_supplied(b) * if total > 0.0 { (pb.progress / total).min(1.0) } else { 1.0 }
+    }
+
+    /// F029260's first term for building `b`: none while not active (vtable 0x520: a lamp by
+    /// F029294, `player_light_active`); 1 when it draws none, none switched off, else what its
+    /// manager gave it over its need (1 needing none), not kept to 1.
+    pub fn power_supplied(&self, b: usize) -> f32 {
         let Some(pb) = self.buildings.get(b) else { return 1.0 };
         let draws = self.data.get(&pb.record).is_some_and(|r| num(r, "power output") < 0.0);
-        if !draws {
+        if !self.player_light_active(b) {
+            0.0
+        } else if !draws {
             1.0
         } else if !pb.switched_on {
             0.0
-        } else if pb.on_battery {
-            self.power_eff
         } else {
-            self.power_eff_mains
+            match self.town_power_given.get(&(crate::town_production::PLAYER_BUILDING + b)) {
+                Some(&(need, given)) if need > 1e-6 => given / need,
+                _ => 1.0,
+            }
         }
     }
 
@@ -1261,7 +1316,7 @@ impl Sim {
             }
             let pb = &self.buildings[b];
             let Some(rec) = self.data.get(&pb.record) else { continue };
-            let product = function_of(&self.data, rec).and_then(|(f, _)| pb.craft_queue.first().cloned().or_else(|| f.refs("produces").first().map(|(s, _)| s.clone())));
+            let product = function_of(&self.data, rec).and_then(|(f, _)| pb.craft_queue.first().map(|o| o.item.clone()).or_else(|| f.refs("produces").first().map(|(s, _)| s.clone())));
             let Some(item) = product.and_then(|p| self.data.get(&p)).map(|r| Item::from_record(r, 1)) else { continue };
             let room = pb.storage.as_ref().is_some_and(|inv| {
                 let mut trial = inv.clone();
@@ -1301,6 +1356,394 @@ impl Sim {
 pub fn research_time(r: &GameData) -> f32 {
     let level = r.ints.get("level").copied().unwrap_or(1).max(1);
     num(r, "time") * RESEARCH_RATE * RESEARCH_LEVEL_INCREASE.powi(level - 1)
+}
+
+/// The crafting benches' lists of what they craft and the record type each is unlocked as
+/// (F029663, F029955).
+pub const CRAFT_LISTS: [(&str, ItemType); 6] = [
+    ("weapon crafts", ItemType::MaterialSpecsWeapon),
+    ("item crafts", ItemType::Item),
+    ("armour crafts", ItemType::Armour),
+    ("crossbow crafts", ItemType::Crossbow),
+    ("backpack crafts", ItemType::Container),
+    ("robotics crafts", ItemType::LimbReplacement),
+];
+
+/// A research's lists of what it unlocks (F046241).
+const ENABLES: [&str; 8] =
+    ["enable armour", "enable buildings", "enable item", "enable robotics", "enable backpack", "enable crossbow", "enable weapon model", "enable weapon type"];
+
+/// The maker of the player's weapons (F030050: "PLAYER_WEAPONS", Homemade).
+pub const PLAYER_WEAPONS: &str = "PLAYER_WEAPONS";
+/// The weapon model F029660 / F029661 fall back on (913-gamedata.base, Rusted Junk).
+pub const RUSTED_JUNK: &str = "913-gamedata.base";
+
+/// @fn F029648
+///
+/// A weapon model's level in the craft list: its PLAYER_WEAPONS "weapon models" value (F030175)
+/// plus its "overall level".
+pub fn model_level(data: &GameDataContainer, model: &str) -> f32 {
+    let v = data.get(PLAYER_WEAPONS).and_then(|p| p.refs("weapon models").iter().find(|(m, _)| m == model).map(|(_, v)| v[0])).unwrap_or(0);
+    v as f32 + data.get(model).and_then(|m| m.floats.get("overall level").copied()).unwrap_or(0.0)
+}
+
+/// @fn F029661
+///
+/// The weapon model of the lowest PLAYER_WEAPONS level above `level` (unlocked or not); none
+/// above it: Rusted Junk.
+pub fn next_model(data: &GameDataContainer, level: i32) -> String {
+    let mut best: Option<String> = None;
+    let mut low = 99999;
+    for (m, v) in data.get(PLAYER_WEAPONS).map(|r| r.refs("weapon models").to_vec()).unwrap_or_default() {
+        if level < v[0] && v[0] < low {
+            low = v[0];
+            best = Some(m);
+        }
+    }
+    best.unwrap_or_else(|| RUSTED_JUNK.to_string())
+}
+
+/// A weapon of record `r` made by PLAYER_WEAPONS in model `model` (F038264 with the maker and
+/// the model: its quality the model's PLAYER_WEAPONS level). (assumption) With no model, or one
+/// PLAYER_WEAPONS doesn't make, the quality is 0.
+pub fn weapon_in_model(data: &GameDataContainer, r: &GameData, model: Option<&str>) -> Item {
+    let mut item = Item::from_record(r, 1);
+    item.maker = Some(PLAYER_WEAPONS.to_string());
+    item.model = model.map(str::to_string);
+    let q = model.and_then(|m| data.get(PLAYER_WEAPONS).and_then(|p| p.refs("weapon models").iter().find(|(x, _)| x == m).map(|(_, v)| v[0]))).unwrap_or(0);
+    item.with_quality(data, q.max(0) as f32)
+}
+
+/// @fn F046221
+///
+/// The quality a smith of level `level` makes armour, crossbows and limbs at: the grade the
+/// level reaches (20, 40, 60, 80: 1 .. 4, else 0), one up with a critical (at most 5), as
+/// quality (5, 20, 40, 60, 80, 95).
+pub fn grade_quality(level: f32, crit: bool) -> f32 {
+    let l = level as i32;
+    let mut g = [20, 40, 60, 80].iter().filter(|&&t| l >= t).count() as i32;
+    if crit && g < 5 {
+        g += 1;
+    }
+    kenshi_char::quality::grade_quality(g)
+}
+
+/// @fn F029634
+///
+/// The critical success chance (0 .. 1) at a smith's level `level` in bench skill `stat` for an
+/// item of quality `quality` (see `Sim::crit_chance`).
+pub fn crit_chance(stat: i32, level: f32, quality: i32) -> f32 {
+    let threshold = if stat == 8 || stat == 0x26 {
+        [80.0, 60.0, 40.0, 20.0].into_iter().find(|&t| level >= t).unwrap_or(5.0)
+    } else {
+        quality as f32
+    };
+    if level - threshold < 0.0 { 0.0 } else { (level - threshold) / 50.0 }
+}
+
+/// The time an item takes to craft, in game hours (Item vtable slot 0x328): an item its
+/// "production time" (F022694); a weapon (F029644) quality^2 x 100 x ("value" / 300) x 2 /
+/// "production speed", 2 .. 32; armour (Armour +0x2e8, F047099) with coverage its "total
+/// coverage" x 0.01 (F029645) x lerp(quality, 1, 5) (at least 1), x 0.6 on the head, x 0.45 on
+/// the legs, x 3 a shirt, x 0.5 boots, without 3, either way x 2 of "material type" 2; a
+/// crossbow its "craft time hrs" (F029651), a limb its "craft time hrs" / "production speed"
+/// (F029652).
+pub fn craft_hours(data: &GameDataContainer, item: &Item) -> f32 {
+    let Some(r) = data.get(&item.record) else { return 0.0 };
+    let q = item.quality * 0.01;
+    match item.kind {
+        Some(ItemType::Weapon) => {
+            let v = r.ints.get("value").copied().unwrap_or(0) as f32;
+            (q * q * 100.0 * (v / 300.0) * 2.0 / PRODUCTION_SPEED).clamp(2.0, 32.0)
+        }
+        Some(ItemType::Armour) => {
+            let mut t = 3.0;
+            if kenshi_char::quality::graded(data, &item.record) {
+                t = materials_cost(r) * (1.0 + (5.0 - 1.0) * q);
+                if t < 1.0 {
+                    t = 1.0;
+                }
+                t *= match r.ints.get("slot").copied().unwrap_or(0) {
+                    3 => 0.6,
+                    6 => 0.6 * 0.75,
+                    8 => 3.0,
+                    9 => 0.5,
+                    _ => 1.0,
+                };
+            }
+            if r.ints.get("material type").copied().unwrap_or(0) == 2 {
+                t *= 2.0;
+            }
+            t
+        }
+        Some(ItemType::Crossbow) => num(r, "craft time hrs"),
+        Some(ItemType::LimbReplacement) => num(r, "craft time hrs") / PRODUCTION_SPEED,
+        _ => r.ints.get("production time").copied().unwrap_or(0) as f32,
+    }
+}
+
+/// @fn F029645
+///
+/// Armour's materials cost: its "total coverage" x 0.01.
+pub fn materials_cost(r: &GameData) -> f32 {
+    r.ints.get("total coverage").copied().unwrap_or(0) as f32 * 0.01
+}
+
+/// The ingredients an item uses up a unit of crafting (Item vtable slot 0x330): a weapon its
+/// "material cost" (F047271), anything else 1.
+pub fn material_mult(data: &GameDataContainer, item: &Item) -> f32 {
+    match item.kind {
+        Some(ItemType::Weapon) => data.get(&item.record).and_then(|r| r.ints.get("material cost").copied()).unwrap_or(0) as f32,
+        _ => 1.0,
+    }
+}
+
+/// What a farm's update (F022906) reads about the world round it this frame (`Sim::farm_env`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FarmEnv {
+    /// The frame time (seconds) and in game hours.
+    pub dt: f32,
+    pub hours: f32,
+    /// The rain, and whether the farm stands outdoors (in no building's interior).
+    pub rain: f32,
+    pub outdoors: bool,
+    /// The biome's "farm water usage".
+    pub usage: f32,
+    /// Its fertility (F022900).
+    pub fertility: f32,
+    /// Its power factor (F029260), for a farm with a "power output".
+    pub power: Option<f32>,
+    pub tick: u64,
+    /// Whether to print the farm's state (the player's: KENSHI_BUILD_DEBUG).
+    pub debug: bool,
+}
+
+/// @fn F022904
+///
+/// A farm replanted: each of its plants (FARM_DATA "amount", the layout F022913's) at a growth
+/// of rand x -0.2, the crop's stage the least of them, none harvested, its death and clearing
+/// work none, its harvest none. `key` seeds the roll (the building's index).
+fn replant_in(pb: &mut crate::base::PlayerBuilding, key: usize, tick: u64, plants: usize) {
+    let mut least = 0.0f32;
+    let mut v = Vec::with_capacity(plants);
+    for k in 0..plants {
+        let g = rand_unit((key as u32).wrapping_mul(7919) ^ (k as u32).wrapping_mul(104729) ^ tick as u32) * -0.2;
+        least = least.min(g);
+        v.push(g);
+    }
+    pb.plants = v;
+    pb.harvested = 0;
+    pb.death = 0.0;
+    pb.work = 0.0;
+    pb.stage = least;
+    if let Some(m) = pb.made.first_mut() {
+        *m = 0.0;
+    }
+}
+
+/// @fn F022888
+///
+/// A farm's crop drinks `amount` (each ingredient its amount a unit, 1, times it): an
+/// ingredient short with its container empty: dry (its level none); else each takes an item
+/// from its container while its level is short (a unit each), then drinks. Whether it was
+/// watered.
+fn drink_in(data: &GameDataContainer, pb: &mut crate::base::PlayerBuilding, amount: f32) -> bool {
+    let Some((inputs, _)) = parts_of(data, pb) else { return false };
+    if pb.taken.len() < inputs.len() {
+        pb.taken.resize(inputs.len(), 0.0);
+    }
+    let Some(inv) = pb.storage.as_mut() else { return false };
+    for (k, (s, ..)) in inputs.iter().enumerate() {
+        if (pb.taken[k] < amount || pb.taken[k] <= 0.0) && inv.sections[*s].items.is_empty() {
+            pb.taken[k] = 0.0;
+            return false;
+        }
+    }
+    for (k, (s, ..)) in inputs.iter().enumerate() {
+        if pb.taken[k] < amount {
+            let sec = &mut inv.sections[*s];
+            let Some(first) = sec.items.first_mut() else { return false };
+            if first.item.quantity < 2 {
+                sec.items.remove(0);
+            } else {
+                first.item.quantity -= 1;
+            }
+            pb.taken[k] += 1.0;
+        }
+        pb.taken[k] -= amount;
+    }
+    true
+}
+
+/// @fn F022906
+///
+/// FarmBuilding::update for farm `pb` (made with containers; F022915 reads its FARM_DATA): rain
+/// outdoors tops up the water ingredient's level (rain x "consumption rate" a day x the biome's
+/// "farm water usage" x 3, to 1); the crop drinks (F022888); it grows by the hours x its
+/// fertility / "growth time" (dry: x "drought multiplier"; a farm with a "power output": x its
+/// power factor): each plant not harvested, the stage the least of them; ripe at 1 for "harvest
+/// time" hours, then rotting at 2 over "death time"; drought kills over "drought death time"
+/// (watered again: recovering under 0.6); dead or all harvested: replanted (F022904). Its state
+/// (+0x468): working, idle (3 watered, 0 dry) or full (kept only while its output is full).
+/// Shared by the player's farms and the towns' (`key` the building's index, for the rolls).
+pub(crate) fn farm_step(data: &GameDataContainer, pb: &mut crate::base::PlayerBuilding, key: usize, env: &FarmEnv) {
+    let Some(rec) = data.get(&pb.record) else { return };
+    let Some(fd) = rec.refs("farm data").first().and_then(|(s, _)| data.get(s)) else { return };
+    let (dt, hours) = (env.dt, env.hours);
+    let consumption = num(fd, "consumption rate") / DAY * env.usage;
+    let plants = num(fd, "amount").max(0.0) as usize;
+    if pb.plants.len() != plants {
+        replant_in(pb, key, env.tick, plants);
+    }
+    // rain, outdoors: into the first ingredient's level
+    let inputs = parts_of(data, pb).map_or(0, |(i, _)| i.len());
+    if pb.taken.len() < inputs {
+        pb.taken.resize(inputs, 0.0);
+    }
+    if inputs > 0 && env.rain > 0.0 && env.outdoors {
+        let level = &mut pb.taken[0];
+        *level = (*level + env.rain * consumption * dt * 3.0).min(1.0);
+    }
+    let watered = drink_in(data, pb, dt * consumption);
+    let mut growth = hours * env.fertility / num(fd, "growth time");
+    if !watered {
+        growth *= num(fd, "drought multiplier");
+    }
+    if let Some(power) = env.power {
+        growth *= power;
+    }
+    let (harvest_time, death_time, ddt, threshold) = (num(fd, "harvest time").max(1e-6), num(fd, "death time"), num(fd, "drought death time"), num(fd, "death threshold"));
+    let mut changed = false;
+    if pb.stage >= 1.0 {
+        if pb.stage >= 2.0 {
+            changed = true;
+            pb.death += hours / death_time;
+        } else {
+            pb.stage += hours / harvest_time;
+        }
+    } else if growth > 0.0 {
+        changed = true;
+        pb.stage = 1.0;
+        for g in pb.plants.iter_mut() {
+            if *g < 1.0 && *g >= -1.0 {
+                *g += growth;
+                if *g < pb.stage {
+                    pb.stage = *g;
+                }
+            }
+        }
+    }
+    if ddt > 0.0 && pb.stage > 0.0 && pb.stage < 1.0 {
+        if !watered {
+            pb.death += hours / ddt;
+        } else if pb.death > 0.0 && (pb.death as f64) < 0.6 && pb.stage < 2.0 {
+            pb.death -= hours / ddt;
+        }
+        if pb.death > 0.0 {
+            changed = true;
+        }
+    }
+    let _ = changed;
+    let all = pb.harvested as usize >= plants;
+    if pb.death >= 1.0 || pb.harvested as usize == plants {
+        replant_in(pb, key, env.tick, plants);
+    }
+    // its state: full kept only while the output takes no more (idle, 3 / 0, or working
+    // otherwise: not full)
+    if pb.stage < 1.0 || threshold <= pb.death || all {
+        pb.full = false;
+    } else if pb.full {
+        let still = pb.storage.as_ref().and_then(|inv| inv.section(OUTPUT).map(|s| &inv.sections[s])).is_some_and(|sec| sec.items.first().is_some_and(|p| p.item.quantity >= sec.stack_of(&p.item)));
+        pb.full = still;
+    }
+    pb.water = pb.taken.first().copied().unwrap_or(0.0);
+    if env.debug && env.tick % 300 == 0 {
+        eprintln!("farm {key}: stage {:.2}, death {:.2}, water {:.2}, harvested {}/{plants}, watered {watered}", pb.stage, pb.death, pb.water, pb.harvested);
+    }
+}
+
+/// @fn F022907
+///
+/// FarmBuilding::operate at `rate` (its power factor x production speed x the advanced
+/// option x the frame time x the operator's multiplier), `chance` the harvest chance
+/// (F022891): not ripe, dead (at its "death threshold"), all harvested or full: a dead crop
+/// cleared at its "clear rate" a day (cleared: one plant taken off, F022903); else the harvest
+/// at its "harvest rate" a day: at a whole one, its output full: full (state 1); else of each of
+/// its "output per plant" (and the fraction's chance) one made with the harvest chance, one
+/// plant taken off (F022903). Shared by the player's farms and the towns'.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn farm_operate_in(data: &GameDataContainer, pb: &mut crate::base::PlayerBuilding, key: usize, tick: u64, fd: &GameData, rate: f32, chance: f32, debug: bool) {
+    let plants = pb.plants.len();
+    let threshold = num(fd, "death threshold");
+    let Some((_, Some((out, product, _)))) = parts_of(data, pb) else { return };
+    if pb.made.is_empty() {
+        pb.made.push(0.0);
+    }
+    if pb.stage < 1.0 || threshold <= pb.death || pb.harvested as usize >= plants || pb.full {
+        if threshold <= pb.death {
+            pb.work += rate * num(fd, "clear rate") / DAY;
+            if pb.work >= 1.0 {
+                pb.work = 0.0;
+                harvest_plant_in(pb, plants);
+            }
+        }
+        return;
+    }
+    pb.made[0] += rate * num(fd, "harvest rate") / DAY;
+    if pb.made[0] < 1.0 {
+        return;
+    }
+    let Some(item) = data.get(&product).map(|r| Item::from_record(r, 1)) else { return };
+    let per = num(fd, "output per plant");
+    let tick = tick as u32;
+    let b = key;
+    let Some(inv) = pb.storage.as_mut() else { return };
+    let room = |inv: &Inventory| inv.sections[out].items.first().is_none_or(|p| p.item.quantity < inv.sections[out].stack_of(&p.item));
+    if !room(inv) {
+        pb.full = true;
+        return;
+    }
+    let mut made = 0;
+    let add = |inv: &mut Inventory| match inv.sections[out].items.first_mut() {
+        Some(p) => p.item.quantity += 1,
+        None => inv.sections[out].items.push(kenshi_char::inventory::Placed { item: item.clone(), x: 0, y: 0 }),
+    };
+    let mut k = 0u32;
+    loop {
+        if rand_unit((b as u32) ^ tick.wrapping_add(k.wrapping_mul(2654435761))) < chance {
+            add(inv);
+            made += 1;
+        }
+        k += 1;
+        if (k as f32) >= per {
+            break;
+        }
+    }
+    let frac = per - (per as i32) as f32;
+    if frac > 0.0 && rand_unit((b as u32).wrapping_mul(31) ^ tick ^ 0x5bd1_e995) < frac {
+        add(inv);
+        made += 1;
+    }
+    pb.made[0] = 0.0;
+    harvest_plant_in(pb, plants);
+    if debug {
+        eprintln!("farm {b} harvested {made} (chance {chance:.2})");
+    }
+}
+
+/// @fn F022903
+///
+/// One plant of a farm taken off (harvested or cleared): the next not taken marked so (growth
+/// -10), one more harvested.
+pub(crate) fn harvest_plant_in(pb: &mut crate::base::PlayerBuilding, plants: usize) {
+    let k = pb.harvested as usize;
+    if k == plants {
+        return;
+    }
+    if let Some(g) = pb.plants.get_mut(k) {
+        *g = -10.0;
+    }
+    pb.harvested += 1;
 }
 
 /// A number in 0..1 from a seed (the harvest's chance of its last plant).
@@ -1348,6 +1791,30 @@ pub fn take_item(inv: &mut Inventory, record: &str) -> Option<kenshi_char::inven
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn craft_grades() {
+        // F046221: grades by level, one up with a critical
+        assert_eq!(grade_quality(10.0, false), 5.0);
+        assert_eq!(grade_quality(45.0, false), 40.0);
+        assert_eq!(grade_quality(45.0, true), 60.0);
+        assert_eq!(grade_quality(85.0, true), 95.0);
+        assert_eq!(grade_quality(100.0, true), 95.0);
+        // F029634: armour smithing over the step reached; weapons over the item's quality
+        assert!((crit_chance(8, 85.0, 40) - 0.1).abs() < 1e-6);
+        assert!((crit_chance(8, 10.0, 40) - 0.1).abs() < 1e-6);
+        assert_eq!(crit_chance(7, 40.0, 50), 0.0);
+        assert!((crit_chance(7, 75.0, 50) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn craft_orders_load_old_saves() {
+        let old: Vec<crate::base::CraftOrder> = ron::from_str("[\"x\"]").unwrap();
+        assert_eq!(old, vec![crate::base::CraftOrder::new("x", None)]);
+        let o = crate::base::CraftOrder { item: "w".into(), model: Some("m".into()), crit: 1 };
+        let back: crate::base::CraftOrder = ron::from_str(&ron::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+    }
 
     #[test]
     fn skill_mult_ends() {

@@ -102,6 +102,11 @@ impl SavesPanel {
         self.open.is_some()
     }
 
+    /// Which panel is open.
+    pub fn open_kind(&self) -> Option<Kind> {
+        self.open.as_ref().map(|o| o.kind)
+    }
+
     /// Open panel `kind` (closing one open), its middle at the screen's (F034863).
     pub fn open(&mut self, commands: &mut Commands, gui: &GuiRes, assets: &AssetServer, kind: Kind, size: [f32; 2]) {
         self.close(commands);
@@ -403,7 +408,7 @@ fn choose(commands: &mut Commands, o: &mut Open, k: Option<usize>, gui: &GuiRes,
 }
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 #[allow(clippy::too_many_arguments)]

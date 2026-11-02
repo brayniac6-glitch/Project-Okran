@@ -5,7 +5,7 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import kenshi::lighting::{sky_scale, to_screen, SKY_INNER, SKY_OUTER, SKY_HEIGHT, SKY_KR, SKY_KM,
-    SKY_ESUN, SKY_EXPOSURE, PI}
+    SKY_ESUN, SKY_EXPOSURE, PI, far_plane_fog}
 
 struct SkyParams {
     // xyz: toward the sun (uLightDir); w: uTime
@@ -22,6 +22,9 @@ struct SkyParams {
     cloud_b: vec4<f32>,
     // Darkness
     cloud_c: vec4<f32>,
+    // the far plane's fog: pFogParams (w: the global fog's density), the global fog's colour
+    fog: vec4<f32>,
+    fog_colour: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: SkyParams;
@@ -153,5 +156,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let c = cloud_layer(dir);
         out = mix(out, c.rgb, c.a);
     }
+    // the compositor's AtmosphereFog quad (main.compositor, after the sky's render queues 1-10)
+    // fogs the far plane, in HDR before the composite
+    out = far_plane_fog(out, p.fog, p.fog_colour, p.sun_colour.w);
     return vec4<f32>(to_screen(out, p.exposure.x), 1.0);
 }

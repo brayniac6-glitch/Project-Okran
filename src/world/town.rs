@@ -36,6 +36,12 @@ pub struct Town {
     pub faction: Option<String>,
     /// The TOWN record's "is public".
     pub public: bool,
+    /// Its handle's container index (the level instance's state "handC", of "handTYPE" 13):
+    /// Kenshi's distant town mesh is "distant_<it>.mesh" (DistantTown, F022741).
+    pub hand: Option<i32>,
+    /// The zones its level state lists ("zones_count", "zone_x_<i>" / "zone_y_<i>"): the zone
+    /// grid cells the town is kept in (F051585 and F051609 find it through them).
+    pub zones: Vec<(i32, i32)>,
 }
 
 /// The town radius a type gives, times the town's scale (F048768); player towns use their own
@@ -79,6 +85,7 @@ impl Town {
 /// in the level's order (the order TownManager makes them in).
 pub fn towns(install: &Path, data: &GameDataContainer) -> Vec<Town> {
     let Some(level) = crate::read_level(install) else { return Vec::new() };
+    let by_id: std::collections::HashMap<&str, &kenshi_io::fcs::Record> = level.records.iter().map(|r| (r.string_id.as_str(), r)).collect();
     let mut v: Vec<Town> = Vec::new();
     for r in &level.records {
         for i in &r.instances {
@@ -95,7 +102,14 @@ pub fn towns(install: &Path, data: &GameDataContainer) -> Vec<Town> {
                 .or_else(|| t.ints.get("town radius mult").map(|&v| v as f32))
                 .unwrap_or(1.0);
             let kind = *t.ints.get("type").unwrap_or(&0);
+            // the instance's state: its handle and its zones
+            let state = i.states.iter().filter_map(|s| by_id.get(s.as_str())).find(|st| st.ints.iter().any(|(k, _)| k == "handC"));
+            let int = |k: &str| state.and_then(|st| st.ints.iter().find(|(n, _)| n == k).map(|(_, v)| *v));
+            let hand = int("handC").filter(|_| int("handTYPE") == Some(13));
+            let zones = (0..int("zones_count").unwrap_or(0)).filter_map(|z| Some((int(&format!("zone_x_{z}"))?, int(&format!("zone_y_{z}"))?))).collect();
             v.push(Town {
+                hand,
+                zones,
                 id: i.id.clone(),
                 record: i.target.clone(),
                 name: t.name.clone(),
@@ -425,6 +439,8 @@ mod tests {
             kind,
             scale: 1.0,
             no_foliage: 0.0,
+            hand: None,
+            zones: Vec::new(),
         }
     }
 

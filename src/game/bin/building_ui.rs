@@ -177,6 +177,15 @@ impl<'a> Site<'a> {
         }
     }
 
+    /// A town's machine, farm or generator (town furniture the sim works,
+    /// crate::town_production): its furniture and state.
+    fn town_machine(&self) -> Option<(usize, &'a kenshi_game::base::PlayerBuilding)> {
+        match self.place {
+            Place::Furniture(f) => self.sim.town_machines.get(&f).map(|pb| (f, pb)),
+            _ => None,
+        }
+    }
+
     /// Built (Building +0x160): a town's always.
     fn done(&self) -> bool {
         self.pb().is_none_or(|pb| pb.done)
@@ -203,14 +212,7 @@ impl<'a> Site<'a> {
         if let Place::Door(d) = self.place {
             return self.sim.door_owner(d);
         }
-        let p = self.placement()?;
-        if let Some(t) = self.town()
-            && let Some(f) = self.sim.towns[t].faction.clone()
-        {
-            return Some(f);
-        }
-        let pl = self.sim.placed.get(p)?;
-        [&pl.squad, &pl.residents].into_iter().flatten().find_map(|t| self.sim.data.get(t)?.refs("faction").first().map(|(f, _)| f.clone()))
+        self.sim.placement_owner(self.placement()?)
     }
 
     /// The player's own (its owner's +0x250).
@@ -273,7 +275,7 @@ pub const UPGRADE: &str = "Upgrade";
 pub const DOWNGRADE: &str = "Downgrade";
 
 fn line(label: impl Into<String>, value: impl Into<String>) -> Row {
-    Row { label: label.into(), value: value.into(), colour: super::hud_ui::LIGHT, tip: String::new(), button: None }
+    Row { label: label.into(), value: value.into(), colour: super::hud_ui::LIGHT, tip: String::new(), button: None, bar: None }
 }
 
 fn tipped(label: impl Into<String>, value: impl Into<String>, tip: impl Into<String>) -> Row {
@@ -445,32 +447,53 @@ fn stock(sim: &Sim, record: &str) -> u32 {
     sim.buildings.iter().filter(|o| o.done).filter_map(|o| o.storage.as_ref()).map(count).sum()
 }
 
-/// A machine as Kenshi keeps it, from the site. (stand-in) The sim runs neither a town's machines
-/// nor its power (Kenshi's per-town power manager, its operators, fuel and products): a town's
-/// machine is shown built, unmanned, taking and giving no power, as Kenshi shows one idle.
+/// A machine as Kenshi keeps it, from the site: one of the player's or a town's
+/// (crate::town_production) by its power manager (F048864: its supply, draw and batteries;
+/// the player's outpost's, F029252), its operators, fuel and products; town furniture the sim does not work (none
+/// of a machine class) is shown built, unmanned, taking and giving no power.
 fn machine<'a>(s: &Site<'a>) -> Machine<'a> {
     let sim = s.sim;
     let rec = s.rec;
-    let pb = s.pb();
+    let town = s.town_machine();
+    let manager = match (s.player(), town) {
+        (Some(b), _) => Some(sim.player_power_manager(b)),
+        (_, Some((f, _))) => Some(sim.power_manager(f)),
+        _ => None,
+    };
+    let tp = manager.map(|m| sim.town_power.get(&m).copied().unwrap_or_default());
+    // the state: the player's building's, else the town machine's
+    let pb = s.pb().or(town.map(|t| t.1));
     let fu = kenshi_game::production::function_of(&sim.data, rec);
     let func = fu.map(|(f, _)| f);
     let function = fu.map_or(0, |(_, k)| k);
-    let share = pb.map_or(1.0, |pb| {
+    let share = s.pb().map_or(1.0, |pb| {
         let total = pb.total() as f32;
         if total > 0.0 { (pb.progress / total).min(1.0) } else { 1.0 }
     });
-    // the research's improvements are the player's
-    let (prod_mult, power_up) = if pb.is_some() { sim.improvements(s.record) } else { (1.0, 0.0) };
+    // the research's improvements are the player's (F046229: a town building's once bought)
+    let (prod_mult, power_up) = match (s.player(), town) {
+        (Some(_), _) => sim.improvements(s.record),
+        (_, Some((f, _))) => sim.town_improvements(f),
+        _ => (1.0, 0.0),
+    };
     let out = float(rec, "power output");
     let rating = out + power_up;
     let capacity_rec = float(rec, "power capacity");
     let capacity = capacity_rec * share;
-    let base = pb.is_some();
-    let stored = if base && sim.battery_capacity > 0.0 { sim.battery * capacity_rec / sim.battery_capacity } else { 0.0 };
+    let base = s.player().is_some();
+    let stored = match (s.player(), town) {
+        (Some(b), _) => sim.buildings[b].charge,
+        (_, Some((f, _))) => sim.town_battery_charge(f),
+        _ => 0.0,
+    };
     // "max operators": the record's, else its functionality's (F029391; 0 automatic)
     let own = rec.ints.get("max operators").copied().unwrap_or(-1);
     let max_ops = if own < 0 { func.and_then(|f| f.ints.get("max operators").copied()).unwrap_or(1) } else { own };
-    let ops = s.player().map_or(0, |b| sim.operators_on(b));
+    let ops = match (s.player(), town) {
+        (Some(b), _) => sim.operators_on(b),
+        (_, Some((f, _))) => sim.town_machine_ops(f),
+        _ => 0,
+    };
     let working = s.done() && (max_ops <= 0 || ops > 0);
     let ops_share = if max_ops > 0 { ops as f32 / max_ops as f32 } else { 1.0 };
     // F029344: a battery asks to be charged while not full; a consumer at work its rating by
@@ -482,20 +505,26 @@ fn machine<'a>(s: &Site<'a>) -> Machine<'a> {
     } else {
         rating.abs() * ops_share
     };
-    let spare = if base { sim.power_supply - sim.power_demand } else { 0.0 };
-    let power_in = match s.player() {
-        Some(_) if capacity_rec > 0.0 => {
-            if spare > 0.0 && stored < capacity { need } else { 0.0 }
+    let (supply, demand) = tp.map_or((0.0, 0.0), |tp| (tp.supply, tp.demand));
+    let spare = supply - demand;
+    let powered = base || town.is_some();
+    let power_in = if !powered {
+        0.0
+    } else if capacity_rec > 0.0 {
+        if spare > 0.0 && stored < capacity { need } else { 0.0 }
+    } else {
+        need * match (s.player(), town) {
+            (Some(b), _) => sim.power_supplied(b),
+            (_, Some((f, _))) => sim.town_power_factor(f),
+            _ => 0.0,
         }
-        Some(b) => need * sim.power_efficiency(b),
-        None => 0.0,
     };
     let power_out = if capacity_rec > 0.0 && spare < 0.0 && stored > 0.0 { rating.abs() } else { 0.0 };
     // the power it gives (F029290; the wind's and the fuel's as the base's power has them)
     let fuelled = func.is_some_and(|f| !f.refs("consumes").is_empty());
     let fuel = pb.map_or(0.0, |pb| pb.fuel);
     let switched_on = pb.is_none_or(|pb| pb.switched_on);
-    let output = if !base || rating <= 0.0 || !switched_on || !s.done() || (capacity_rec > 0.0 && stored <= 0.0) {
+    let output = if !powered || rating <= 0.0 || !switched_on || !s.done() || (capacity_rec > 0.0 && stored <= 0.0) {
         0.0
     } else if function == 5 && !fuelled {
         let p = sim.wind * rating;
@@ -505,14 +534,19 @@ fn machine<'a>(s: &Site<'a>) -> Machine<'a> {
     } else {
         rating * share
     };
-    let fuel_use = if fuelled && output > 0.0 && sim.power_supply > 0.0 { (sim.power_demand / sim.power_supply).min(1.0) } else if fuelled { 0.0 } else { 1.0 };
-    // F029332: an ingredient wanted with none left in the base's storage nor taken ahead
+    let fuel_use = if fuelled && output > 0.0 && supply > 0.0 { (demand / supply).min(1.0) } else if fuelled { 0.0 } else { 1.0 };
+    // F029332: an ingredient wanted with none left (in the base's storage for the player's, a
+    // town machine's own containers for a town's) nor taken ahead
+    let have = |item: &str| match town {
+        Some((_, tpb)) => tpb.storage.as_ref().map_or(0, |inv| inv.sections.iter().flat_map(|s| s.items.iter()).filter(|p| p.item.record == item).map(|p| p.item.quantity).sum::<u32>()),
+        None => stock(sim, item),
+    };
     let out_of_resource = pb.is_some_and(|pb| {
         func.is_some_and(|f| {
-            f.refs("consumes").iter().enumerate().any(|(k, (item, v))| v[1] > 0 && pb.taken.get(k).copied().unwrap_or(0.0) <= 0.001 && stock(sim, item) == 0)
+            f.refs("consumes").iter().enumerate().any(|(k, (item, v))| v[1] > 0 && pb.taken.get(k).copied().unwrap_or(0.0) <= 0.001 && have(item) == 0)
         }) && !(fuelled && pb.fuel > 0.0)
     });
-    let crafting = func.is_some_and(|f| !f.refs("item crafts").is_empty());
+    let crafting = func.is_some_and(|f| kenshi_game::production::CRAFT_LISTS.iter().any(|(l, _)| !f.refs(l).is_empty()));
     let state = if pb.is_some_and(|pb| pb.full) {
         1
     } else if crafting && pb.is_none_or(|pb| pb.craft_queue.is_empty()) {
@@ -527,6 +561,8 @@ fn machine<'a>(s: &Site<'a>) -> Machine<'a> {
         0.0
     } else if let Some(b) = s.player() {
         sim.building_resource(b)
+    } else if let Some((f, _)) = town {
+        sim.town_resource(f)
     } else {
         match func.and_then(|f| f.ints.get("world resource mining").copied()).unwrap_or(0) {
             0 => 1.0,
@@ -560,7 +596,7 @@ fn machine<'a>(s: &Site<'a>) -> Machine<'a> {
         prod_mult,
         turret: function == 0xc,
         working,
-        has_power: rating >= 0.0 || s.player().is_some_and(|b| sim.has_power(b)),
+        has_power: rating >= 0.0 || s.player().is_some_and(|b| sim.has_power(b)) || town.is_some_and(|(f, _)| sim.bed_powered(f)),
         rain: sim.rain,
     }
 }
@@ -639,7 +675,9 @@ pub fn view(sim: &Sim, place: Place) -> View {
             v.bars = condition_bars(&s);
             v.bars.extend(loaded_bar(&s));
             v.bars.extend(power_bars(&m));
-            v.stats = production_lines(&m, class);
+            // mode 6: the gun's lines (F030593), then the production lines
+            v.stats = gun_lines(&s, &m);
+            v.stats.extend(production_lines(&m, class));
             v.extended = vec![workers_line(&m)];
             v.extended.extend(production_lines(&m, class));
         }
@@ -800,7 +838,7 @@ fn info_crafting(s: &Site) -> Vec<Row> {
     if let Some(t) = town_of(s) {
         rows.push(line("Town:", t));
     }
-    match s.pb().and_then(|pb| pb.craft_queue.first()).and_then(|i| sim.data.get(i)) {
+    match s.pb().and_then(|pb| pb.craft_queue.first()).and_then(|o| sim.data.get(&o.item)) {
         Some(item) => rows.push(line(format!("{DARK_RED}Crafting:"), format!("{TAN}{}", item.name))),
         None => rows.push(tipped(format!("{DARK_RED}Crafting:"), format!("{TAN}Nothing Queued"), "Nothing has been ordered for crafting.")),
     }
@@ -825,6 +863,7 @@ fn info_useable(s: &Site, m: &Machine) -> Vec<Row> {
     }
     let inventory = match s.place {
         Place::Player(_) => s.pb().and_then(|pb| pb.storage.as_ref()),
+        Place::Furniture(_) => s.town_machine().and_then(|(_, pb)| pb.storage.as_ref()),
         Place::Container(k) => sim.boxes.get(k).map(|c| &c.inventory),
         _ => None,
     };
@@ -861,12 +900,19 @@ fn info_useable(s: &Site, m: &Machine) -> Vec<Row> {
 /// in no building, of no owner, of a faction allied with the character's, or in no town or a
 /// town of type 0, 4 or 9; else the building's residents' "bed usage cost" (four times for a
 /// BF_SKELETON_BED, none under 0) when its beds are public (the residents' "public beds", or
-/// a bar's: "building designation" 3), else -1 ("Private").
-/// (stand-in) The residents are the building's state's "residents template"; F03bd0e's
-/// further say on the character's using it is taken as yes, and the owner's faction type 8
-/// test (Faction +0x34) is not made: the sim keeps no faction types.
+/// a bar's: "building designation" 3), else -1 ("Private"). A town bed (furniture) asks the
+/// sim (`Sim::bed_price`, which ports it whole: crate::bed_rental).
+/// (stand-in) For a bed that is no furniture: the residents are the building's state's
+/// "residents template"; F03bd0e's further say on the character's using it is taken as yes,
+/// and the owner's faction type 8 test (Faction +0x34) is not made.
 fn bed_cost(s: &Site, function: i32) -> i32 {
     let sim = s.sim;
+    // a town bed: the sim's price (crate::bed_rental, F030720 in full), as the bed is charged
+    if let Place::Furniture(f) = s.place
+        && let Some(who) = sim.folk.iter().find(|q| q.player && !q.dead).map(|q| q.id)
+    {
+        return sim.bed_price(f, who);
+    }
     let Some(p) = s.placement() else { return 0 };
     let Some(owner) = s.owner() else { return 0 };
     let me = sim.folk.iter().find(|q| q.player && !q.dead).and_then(|q| q.faction.clone()).unwrap_or_else(|| kenshi_game::sim::PLAYER_FACTION.to_string());
@@ -1024,15 +1070,22 @@ struct Crop {
     skill: Option<f32>,
 }
 
-/// (stand-in) The sim grows no town's crops: a town's farm is shown just planted, dry, with
-/// nobody farming it.
+/// A farm's crop as its update keeps it: the player's, or a town's as the sim grows it
+/// (crate::town_production, F022906 / F022907); other town furniture shown just planted, dry,
+/// with nobody farming it.
 fn farm(s: &Site) -> Crop {
     let sim = s.sim;
     let fd = s.rec.refs("farm data").first().and_then(|(id, _)| sim.data.get(id));
     let f = |k: &str| fd.map_or(0.0, |d| float(d, k));
-    let farmers: Vec<f32> = s.player().map_or(vec![], |b| sim.operator_ids(b)).into_iter().map(|id| sim.arena.f[id].level(kenshi_char::StatsEnumerated::StatFarming) * 0.01).collect();
+    let town = s.town_machine();
+    let ids = match (s.player(), town) {
+        (Some(b), _) => sim.operator_ids(b),
+        (_, Some((t, _))) => sim.town_machine_operator_ids(t),
+        _ => vec![],
+    };
+    let farmers: Vec<f32> = ids.into_iter().map(|id| sim.arena.f[id].level(kenshi_char::StatsEnumerated::StatFarming) * 0.01).collect();
     let none = kenshi_game::base::PlayerBuilding::new(s.rec, s.at, 0.0);
-    let pb = s.pb().unwrap_or(&none);
+    let pb = s.pb().or(town.map(|t| t.1)).unwrap_or(&none);
     let plants = fd.map_or(0.0, |d| float(d, "amount")).max(0.0) as u32;
     let threshold = fd.map_or(0.0, |d| float(d, "death threshold"));
     let harvested = if pb.stage >= 1.0 { (pb.work.clamp(0.0, 1.0) * plants as f32) as u32 } else { 0 };
@@ -1054,7 +1107,12 @@ fn farm(s: &Site) -> Crop {
         death_time: f("death time"),
         drought_death: f("drought death time"),
         drought: f("drought multiplier"),
-        fertility: s.player().map_or(0.0, |b| sim.farm_fertility(b)),
+        // F022914: F022900 of the resource level F029380 left (+0x46c)
+        fertility: match (s.player(), town) {
+            (Some(b), _) => sim.farm_fertility(b),
+            (_, Some((t, _))) => sim.fertility_of(s.record, sim.town_resource(t)),
+            _ => 0.0,
+        },
         indoors: f("fertility effect") == 0.0,
         plants,
         // (stand-in) Kenshi's farmers take the plants one by one (F022907's +0x528); the
@@ -1262,6 +1320,114 @@ fn info_turret(s: &Site) -> Vec<Row> {
     rows
 }
 
+/// The height factor of a turret at its last target (F033824, as `info_turret` reads it).
+fn turret_height_factor(s: &Site) -> f32 {
+    let target_y = turret_of(s).and_then(|t| t.target).and_then(|q| s.sim.folk.get(q)).map(|q| q.mover.position_units()[1]);
+    kenshi_combat::ranged::height_factor(s.at[1], target_y.unwrap_or(0.0))
+}
+
+/// @fn F033805
+///
+/// The wall bonus of a turret: the building it stands on (TurretBuilding +0x478, a building
+/// handle) by its research output rate (F029301) x 0.01 + 1, else 1. (assumption) A town's
+/// turret stands on the town building its furniture belongs to (none when it is a placement of
+/// its own); (stand-in) the player's turrets stand on none, the build mode not putting them on
+/// the walls they are built over.
+fn wall_bonus(s: &Site) -> f32 {
+    let Place::Furniture(f) = s.place else { return 1.0 };
+    let sim = s.sim;
+    let Some(record) = sim.furn.get(f).and_then(|fu| sim.placed.get(fu.placement)).map(|p| p.building.as_str()) else { return 1.0 };
+    if record == s.record {
+        return 1.0;
+    }
+    let Some(r) = sim.data.get(record) else { return 1.0 };
+    float(r, "output rate") * sim.improvements(record).0 * 0.01 + 1.0
+}
+
+/// @fn F030593
+///
+/// A turret gun's mode 6 lines (GunClassTurret's, before its building's production lines,
+/// F030590): with P the power factor (F029260) x 0.8 + 0.2 (F033804), W the wall bonus
+/// (F033805) and H the height factor at the last target (F033824):
+/// - "Damage:" the research output rate (F029301) x P x H x W, its tooltip "Default damage:",
+///   "Power supply:" (#59231a, power taken over power asked, F030559, while under 1),
+///   "Condition:" (its construction share x 100, #a8b774 from 95 else #59231a, while under 99),
+///   "Wall bonus:" ("+" (W - 0.99) x 100 "%", #a8b774 over 1 else #59231a), "Height
+///   advantage:" ("+" (H - 1) x 100 "%") and "Total damage:";
+/// - "Deviation:" the deviation at the gunner's skill (F033799: "accuracy deviation at 0 skill"
+///   lerped to none by the gun's skill x 50 + the gunner's perception (F047040) x 50, at least
+///   0) rounded (F050533) with "*", its tooltip "Base Accuracy Deviation:", "User Skill:", "User
+///   Accuracy Deviation:" and what deviation means;
+/// - "Range:" "range" x P x H x W x 0.1 "m" rounded, its tooltip "Default range:", power,
+///   condition, wall bonus, height and "Total range:";
+/// - "Aim speed:" "aim speed" x P x W "x" rounded, its tooltip "Default aim speed:", power,
+///   condition, wall bonus and "Total speed:" ("aim speed" x P, two places).
+fn gun_lines(s: &Site, m: &Machine) -> Vec<Row> {
+    let sim = s.sim;
+    let t = turret_of(s);
+    let gun = match t {
+        Some(t) => t.gun.clone(),
+        None => match s.rec.refs("gun turret").first().and_then(|(g, _)| sim.data.get(g)) {
+            Some(g) => kenshi_combat::ranged::turret_gun(g, float(s.rec, "output rate")),
+            None => return Vec::new(),
+        },
+    };
+    // the gunner's buffed perception (CharStats 0x18), none unmanned
+    let perception = t.and_then(|t| t.operator).and_then(|o| sim.arena.f.get(o)).map_or(0.0, |f| f.ranged_level(kenshi_char::StatsEnumerated::StatPerception));
+    let height = turret_height_factor(s);
+    // F029260's power factor: the power taken over that asked (1 asking none: unmanned,
+    // F029344's operator share 0), by its construction; a TurretBuilding is always active (its
+    // vtable 0x520 is F023178, true), manned or not. A town's turret's is its town's power, as
+    // the sim gives it (turrets.rs, `Sim::town_power_factor`)
+    let factor = match (s.place, t) {
+        (Place::Furniture(_), Some(t)) => t.power * m.share,
+        _ => (if m.need > 0.0 { m.power_in / m.need } else { 1.0 }) * m.share,
+    };
+    let power = factor * 0.8 + 0.2;
+    let wall = wall_bonus(s);
+    let output = t.map_or(float(s.rec, "output rate") * m.prod_mult, |t| t.output);
+    let range = power * gun.range * height * wall;
+    let damage = output * power * height * wall;
+    let supply = (if m.need > 0.0 { m.power_in / m.need } else { 1.0 }).min(1.0);
+    let condition = m.share * 100.0;
+    let percent = |v: f32| format!("{}%", num(v as i64));
+    let power_line = pair("Power supply:", &format!("{BROWN}{}", percent(supply * 100.0)));
+    let condition_line = pair("Condition:", &format!("{}{}", if condition >= 95.0 { GREEN } else { BROWN }, percent(condition)));
+    let wall_line = pair("Wall bonus:", &format!("{}+{}", if wall > 1.0 { GREEN } else { BROWN }, percent((wall - 0.99) * 100.0)));
+    let height_line = pair("Height advantage:", &format!("+{}", percent((height - 1.0) * 100.0)));
+    let mut damage_tip = vec![pair("Default damage:", &num(output as i64))];
+    let mut range_tip = vec![pair("Default range:", &format!("{} m", num((gun.range * 0.1) as i64)))];
+    let mut speed_tip = vec![pair("Default aim speed:", &format!("{}x", num(gun.aim_speed as i64)))];
+    for tip in [&mut damage_tip, &mut range_tip, &mut speed_tip] {
+        if supply < 1.0 {
+            tip.push(power_line.clone());
+        }
+        if condition < 99.0 {
+            tip.push(condition_line.clone());
+        }
+    }
+    damage_tip.extend([wall_line.clone(), height_line.clone(), pair("Total damage:", &num(damage as i64))]);
+    range_tip.extend([wall_line.clone(), height_line, pair("Total range:", &format!("{} m", num((range * 0.1) as i64)))]);
+    speed_tip.extend([wall_line, pair("Total speed:", &format!("{:.2}x", power * gun.aim_speed))]);
+    // F033799 at the gun's skill x 50 + the perception x 50 (Kenshi's scale: skill and
+    // perception taken as whole levels here, so any trained gunner shows none)
+    let deviation = |skill: f32| kenshi_char::medical::lerp(skill, gun.deviation, 0.0).max(0.0);
+    let user = deviation(gun.skill * 50.0 + perception * 50.0);
+    let deviation_tip = vec![
+        pair("Base Accuracy Deviation:", &format!("{:.1}*", gun.deviation)),
+        pair("User Skill:", &num((gun.skill * 100.0) as i64)),
+        pair("User Accuracy Deviation:", &format!("{user:.1}*")),
+        "The amount of accuracy error, in degrees. Higher numbers are poor, 0 is perfect accuracy.".to_string(),
+    ];
+    let round = kenshi_ai::formation::round_half;
+    vec![
+        tipped(format!("{TAN}Damage:"), num(damage as i64), damage_tip.join("\n")),
+        tipped(format!("{TAN}Deviation:"), format!("{}*", num(round(user) as i64)), deviation_tip.join("\n")),
+        tipped(format!("{TAN}Range:"), format!("{} m", num(round(range * 0.1) as i64)), range_tip.join("\n")),
+        tipped(format!("{TAN}Aim speed:"), format!("{}x", num(round(power * gun.aim_speed * wall) as i64)), speed_tip.join("\n")),
+    ]
+}
+
 /// @fn F030562
 ///
 /// A turret's status: "Broken"; "Under construction"; "Reloading..." while it reloads (its
@@ -1441,10 +1607,10 @@ fn status_rain(m: &Machine) -> (String, String) {
 /// it cannot make (Building +0x4f1 with its working flag); otherwise the machine's.
 fn status_crafting(s: &Site, m: &Machine) -> (String, String) {
     if let Some(b) = s.player()
-        && let Some(item) = s.sim.buildings[b].craft_queue.first()
+        && let Some(order) = s.sim.buildings[b].craft_queue.first()
         && !m.broken
         && m.working
-        && !s.sim.crafts(b).contains(item)
+        && !s.sim.crafts(b).contains(&order.item)
     {
         return (format!("{DARK_RED}Needs upgrading"), "You are trying to craft something that this craft bench cannot do. It needs upgrading to produce this item.".into());
     }
@@ -1809,46 +1975,45 @@ fn public_lines(s: &Site) -> Vec<Row> {
 
 /// @fn F029379
 ///
-/// Building::isForSale: a town's building (no part of another) with an interior, of no owner or
-/// one not the player's that takes the player's faction for no enemy (F041496), in a town of
-/// type 1, 2 or 3, with no residents or residents whose template says "sell home".
-/// (stand-in) The residents are the building's state's "residents template"; the interior's
-/// own +0x2c flag is not kept (taken as clear).
+/// Building::isForSale (`Sim::building_for_sale`): a town's building only.
 fn for_sale(s: &Site) -> bool {
-    let sim = s.sim;
-    let Place::Town(p) = s.place else { return false };
-    if s.rec.refs("interior").is_empty() || s.mine() {
-        return false;
-    }
-    if let Some(owner) = s.owner()
-        && sim.relations.get(&owner).is_some_and(|r| r.is_enemy(Some(kenshi_game::sim::PLAYER_FACTION)))
-    {
-        return false;
-    }
-    if !s.town().is_some_and(|t| matches!(sim.towns[t].kind, 1..=3)) {
-        return false;
-    }
-    match sim.placed.get(p).and_then(|pl| pl.residents.as_ref()) {
-        None => true,
-        Some(r) => sim.data.get(r).is_some_and(|t| t.bools.get("sell home").copied().unwrap_or(false)),
-    }
+    matches!(s.place, Place::Town(p) if s.sim.building_for_sale(p))
 }
 
 /// @fn F044617
 ///
-/// A building's price: its construction's whole (its materials' worth) x its owner's faction's
-/// "building cost mult" x 400, x 0.375 for a ruin (+0x1a1).
+/// A building's price (`Sim::building_price`).
 fn price(s: &Site) -> i32 {
-    let sim = s.sim;
-    let total = kenshi_game::base::PlayerBuilding::new(s.rec, s.at, 0.0).total() as f32;
-    let mult = s.owner().and_then(|f| sim.data.get(&f)).map_or(0.0, |f| float(f, "building cost mult"));
-    let ruin = s.placement().and_then(|p| sim.placed.get(p)).is_some_and(|pl| pl.destroyed);
-    let k = if ruin { 0.375 } else { 1.0 };
-    (k * total * mult * 400.0) as i32
+    match s.place {
+        Place::Town(p) => s.sim.building_price(p),
+        _ => 0,
+    }
+}
+
+/// @fn F044618
+///
+/// The "FOR SALE:" button: "Do you want to buy this building for c.n?" (its price, F044617)
+/// asked in a message box titled with the building's name (vtable +0x8); Yes buys it
+/// (F044619, `Sim::buy_building`).
+fn ask_buy(sim: &Sim, place: Place, ask: &mut Option<super::message_box::Ask>) {
+    let Some(s) = Site::new(sim, place) else { return };
+    let Place::Town(p) = place else { return };
+    if !for_sale(&s) {
+        return;
+    }
+    *ask = Some(super::message_box::Ask {
+        title: s.rec.name.clone(),
+        text: format!("Do you want to buy this building for c.{}?", num(price(&s) as i64)),
+        question: super::message_box::Question::BuyBuilding(p),
+    });
 }
 
 /// A datapanel button clicked (its action) for building `place`.
-pub fn act(game_sim: &mut Sim, selected: &[usize], place: Place, action: &str, dismantle: &mut Option<(Vec<usize>, usize)>) {
+pub fn act(game_sim: &mut Sim, selected: &[usize], place: Place, action: &str, dismantle: &mut Option<(Vec<usize>, usize)>, ask: &mut Option<super::message_box::Ask>) {
+    if action == BUY {
+        ask_buy(game_sim, place, ask);
+        return;
+    }
     if let Place::Door(d) = place {
         match action {
             // F037658
@@ -1872,7 +2037,7 @@ pub fn act(game_sim: &mut Sim, selected: &[usize], place: Place, action: &str, d
             }
             _ => {
                 if let Some(p) = door_parent(game_sim, d) {
-                    act(game_sim, selected, p, action, dismantle);
+                    act(game_sim, selected, p, action, dismantle, ask);
                 }
             }
         }
@@ -1960,9 +2125,9 @@ pub fn script(mut frames: bevy::prelude::Local<u32>, mut game: bevy::prelude::Re
         if f.parse::<u32>().ok() != Some(*frames) {
             continue;
         }
-        let super::Game { selected_building, sim, selected, dismantle_request, .. } = &mut *game;
+        let super::Game { selected_building, sim, selected, dismantle_request, ask, .. } = &mut *game;
         if let Some(p) = selected_building.as_mut().and_then(|s| s.resolve(sim)) {
-            act(sim, selected, p, action, dismantle_request);
+            act(sim, selected, p, action, dismantle_request, ask);
         }
     }
     if let Ok(v) = std::env::var("KENSHI_PICK_PLACE")

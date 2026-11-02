@@ -7,8 +7,9 @@
 //! dragging from the trader buys, dragging to it sells (crate::trade's prices), if the buyer
 //! has the money.
 //!
-//! (stand-in) items without an icon image (Kenshi draws those from their mesh: "auto icon
-//! image") show their name; an item's price shows in its tooltip (`item_tip`), as the game's.
+//! Items without an icon image are drawn from their mesh (`icons`, "auto icon image"); (harness)
+//! until that drawing is done (a few frames) the slot shows the item's name. An item's price
+//! shows in its tooltip (`item_tip`), as the game's.
 use super::icons::ItemIcons;
 use super::Game;
 use bevy::prelude::*;
@@ -17,7 +18,19 @@ use kenshi_gui::{Built, GuiClick, GuiRes, SetCaption};
 
 #[derive(Resource, Default)]
 pub struct InventoryWindow {
+    /// The windows in the GUI manager's slots (0x1421337b0): the character's own window in
+    /// slot +0x100 (`ui`), the looted / traded one beside it in slot +0x120 (`other`, `trader`).
     open: Option<Open>,
+    /// Character windows pinned out of slot +0x100 (the header's "pin", F042719 -> F042107:
+    /// the window goes into the manager's set +0x160 and, when it is the window in slot
+    /// +0x100, that slot is emptied). The set has no other reader (only F042098 / F042099
+    /// erase it), so a pinned window is just one no slot holds: closing its pair no longer
+    /// closes it (F042098), and the I key (F043037 -> F042113) opens the next character's
+    /// window beside it instead of closing it. Pinning again only erases it from the set:
+    /// the slot is not given back.
+    pinned: Vec<Open>,
+    /// The window an item is being dragged from.
+    dragging: Option<Win>,
     /// A trader the selection is walking to: the trade opens when it is near.
     pub pending_trade: Option<usize>,
     /// Someone the selection is walking to loot (or a squad member to swap with): both
@@ -33,13 +46,49 @@ pub struct InventoryWindow {
 impl InventoryWindow {
     /// Whether an inventory window is open.
     pub fn is_open(&self) -> bool {
-        self.open.is_some()
+        self.open.is_some() || !self.pinned.is_empty()
     }
+
+    fn get_mut(&mut self, w: Win) -> Option<&mut Open> {
+        match w {
+            Win::Slot => self.open.as_mut(),
+            Win::Pinned(k) => self.pinned.get_mut(k),
+        }
+    }
+
+    fn get(&self, w: Win) -> Option<&Open> {
+        match w {
+            Win::Slot => self.open.as_ref(),
+            Win::Pinned(k) => self.pinned.get(k),
+        }
+    }
+
+    /// Every open window: the slotted pair, then the pinned ones.
+    fn all(&self) -> impl Iterator<Item = (Win, &Open)> {
+        self.open.iter().map(|o| (Win::Slot, o)).chain(self.pinned.iter().enumerate().map(|(k, o)| (Win::Pinned(k), o)))
+    }
+
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Open> {
+        self.open.iter_mut().chain(self.pinned.iter_mut())
+    }
+
+    /// The window holding the widget `e` (one of its named widgets, or an item drawn on it).
+    fn holding(&self, e: Entity) -> Option<Win> {
+        self.all().find(|(_, o)| o.holds(e)).map(|(w, _)| w)
+    }
+}
+
+/// Which window: the slotted pair or a pinned one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Win {
+    Slot,
+    Pinned(usize),
 }
 
 struct Open {
     person: usize,
-    ui: Built,
+    /// The character's own window (slot +0x100); none once it was pinned out of the pair.
+    ui: Option<Built>,
     /// The trader's window, when trading.
     trader: Option<Trader>,
     /// The other character's window, when looting (its sections numbered from [`LOOT`]).
@@ -51,6 +100,45 @@ struct Open {
     dirty: bool,
     /// The limbs window (the character window's LimbsButton).
     limbs: Option<Built>,
+}
+
+impl Open {
+    fn new(person: usize, ui: Built) -> Open {
+        Open { person, ui: Some(ui), trader: None, other: None, items: Vec::new(), drag: None, dirty: true, limbs: None }
+    }
+
+    /// Its windows' roots.
+    fn roots(&self) -> Vec<Entity> {
+        let mut v: Vec<Entity> = self.ui.iter().flat_map(|u| u.roots.iter()).copied().collect();
+        v.extend(self.trader.iter().flat_map(|t| t.ui.roots.iter()));
+        v.extend(self.other.iter().flat_map(|(_, u)| u.roots.iter()));
+        v.extend(self.limbs.iter().flat_map(|u| u.roots.iter()));
+        v
+    }
+
+    fn holds(&self, e: Entity) -> bool {
+        let named = |b: &Built| b.named.iter().any(|(_, x)| *x == e) || b.roots.contains(&e);
+        self.items.contains(&e)
+            || self.ui.as_ref().is_some_and(named)
+            || self.trader.as_ref().is_some_and(|t| named(&t.ui))
+            || self.other.as_ref().is_some_and(|(_, u)| named(u))
+            || self.limbs.as_ref().is_some_and(named)
+    }
+
+    /// A section number of this window to (whose inventory, which section): the character's
+    /// own below [`LOOT`], the other's from it; none for the trader's stock or a limb slot.
+    fn whose(&self, s: usize) -> Option<(usize, usize)> {
+        match s {
+            s if s >= LIMBS || s == TRADER => None,
+            s if s >= LOOT => self.other.as_ref().map(|(w, _)| (*w, s - LOOT)),
+            s => self.ui.as_ref().map(|_| (self.person, s)),
+        }
+    }
+
+    /// Whether nothing is left open in it.
+    fn is_empty(&self) -> bool {
+        self.ui.is_none() && self.trader.is_none() && self.other.is_none() && self.limbs.is_none()
+    }
 }
 
 struct Trader {
@@ -88,11 +176,11 @@ const LIMBS: usize = 300;
 const TRADE_REACH: f32 = 60.0;
 
 fn window_size(windows: &Query<&Window>) -> [f32; 2] {
-    windows.iter().next().map_or([1600.0, 900.0], |w| [w.width(), w.height()])
+    windows.iter().next().map_or([1600.0, 900.0], |w| kenshi_gui::ui::screen(w))
 }
 
 fn close(commands: &mut Commands, o: &Open) {
-    for r in &o.ui.roots {
+    for r in o.ui.iter().flat_map(|u| u.roots.iter()) {
         commands.entity(*r).despawn();
     }
     if let Some(t) = &o.trader {
@@ -116,7 +204,9 @@ fn close(commands: &mut Commands, o: &Open) {
 }
 
 /// The character window's LimbsButton: the limbs window (Kenshi_LimbReplacementWindow) beside
-/// it, its four slots the limb sections; again: closed.
+/// it, its four slots the limb sections; again: closed. (testing) KENSHI_OPEN_LIMBS: opened with
+/// the window.
+#[allow(clippy::too_many_arguments)]
 pub fn limbs_window(
     mut commands: Commands,
     mut win: ResMut<InventoryWindow>,
@@ -124,12 +214,25 @@ pub fn limbs_window(
     gui: Res<GuiRes>,
     assets: Res<AssetServer>,
     windows: Query<&Window>,
+    header: kenshi_gui::WindowButtons,
+    mut tested: Local<bool>,
 ) {
-    let pressed = clicks.read().any(|c| c.name == "LimbsButton");
-    let Some(o) = win.open.as_mut() else { return };
-    if !pressed {
-        return;
+    // LimbsButton again, or the limbs window's own X (F047288): closed; of the window holding it
+    let mut pressed = None;
+    for c in clicks.read() {
+        let w = win.all().find(|(_, o)| {
+            let roots = o.limbs.as_ref().map_or(Vec::new(), |l| l.roots.clone());
+            (c.name == "LimbsButton" && o.holds(c.widget)) || header.closes(c, &roots)
+        });
+        if let Some((w, _)) = w {
+            pressed = Some(w);
+        }
     }
+    if !*tested && win.open.is_some() && std::env::var("KENSHI_OPEN_LIMBS").is_ok() {
+        *tested = true;
+        pressed = Some(Win::Slot);
+    }
+    let Some(o) = pressed.and_then(|w| win.get_mut(w)) else { return };
     if let Some(l) = o.limbs.take() {
         for r in &l.roots {
             commands.entity(*r).despawn();
@@ -170,15 +273,16 @@ pub fn bag_window(
     windows: Query<&Window>,
     mut tested: Local<bool>,
 ) {
-    let mut pressed = clicks.read().any(|c| c.name == "OpenBagButton");
-    let Some(o) = win.open.as_mut() else { return };
-    if !*tested && std::env::var("KENSHI_OPEN_BAG").is_ok() {
+    // of the window holding the button
+    let mut pressed = None;
+    for c in clicks.read().filter(|c| c.name == "OpenBagButton") {
+        pressed = win.holding(c.widget).or(pressed);
+    }
+    if !*tested && win.open.is_some() && std::env::var("KENSHI_OPEN_BAG").is_ok() {
         *tested = true;
-        pressed = true;
+        pressed = Some(Win::Slot);
     }
-    if !pressed {
-        return;
-    }
+    let Some(o) = pressed.and_then(|w| win.get_mut(w)) else { return };
     let bag = kenshi_game::loot::BAG_OWNER + o.person;
     if let Some((who, other)) = o.other.take() {
         for r in &other.roots {
@@ -351,7 +455,7 @@ pub fn machine_window(mut commands: Commands, win: Res<InventoryWindow>, mut gam
     let Some(pb) = sim.buildings.get(b) else { return };
     let Some(rec) = sim.data.get(&pb.record) else { return };
     let Some((f, _)) = kenshi_game::production::function_of(&sim.data, rec) else { return };
-    let crafting = !f.refs("item crafts").is_empty();
+    let crafting = kenshi_game::production::CRAFT_LISTS.iter().any(|(l, _)| !f.refs(l).is_empty());
     let name = |s: &str| sim.data.get(s).map_or(s.to_string(), |r| r.name.clone());
     let set = |commands: &mut Commands, w: &str, t: String| {
         if let Some(e) = ui.get(w) {
@@ -364,7 +468,7 @@ pub fn machine_window(mut commands: Commands, win: Res<InventoryWindow>, mut gam
         }
     };
     // what it makes
-    let product = if crafting { pb.craft_queue.first().cloned() } else { f.refs("produces").first().map(|(s, _)| s.clone()) };
+    let product = if crafting { pb.craft_queue.first().map(|o| o.item.clone()) } else { f.refs("produces").first().map(|(s, _)| s.clone()) };
     set(&mut commands, "CraftingName", if crafting { product.as_deref().map_or("Nothing".to_string(), name) } else { String::new() });
     if let Some(e) = ui.get("CraftingPanel") {
         commands.queue(kenshi_gui::SetVisible(e, crafting));
@@ -405,6 +509,13 @@ pub fn machine_window(mut commands: Commands, win: Res<InventoryWindow>, mut gam
     }
 }
 
+/// (testing) KENSHI_INV_DEBUG=1: the window pin, close, open and cross-window drop logged.
+fn inv_debug(msg: impl FnOnce() -> String) {
+    if std::env::var_os("KENSHI_INV_DEBUG").is_some() {
+        eprintln!("inv: {}", msg());
+    }
+}
+
 fn open_character(
     commands: &mut Commands,
     gui: &kenshi_gui::Gui,
@@ -413,15 +524,19 @@ fn open_character(
     person: usize,
     size: [f32; 2],
     offset: usize,
+    beside: usize,
 ) -> Built {
     // an animal's in the animal window (its backpack slot and grid)
     let animal = game.sim.folk[person].race.is_some();
     let mut defs = gui.layout(if animal { "Kenshi_InventoryAnimalWindow.layout" } else { "Kenshi_InventoryCharacterWindow.layout" });
     if let Some(d) = defs.first_mut() {
-        // the layout's size, by the screen's left edge (a looted character's by the right)
+        // the layout's size, by the screen's left edge (a looted character's by the right);
+        // with `beside` pinned windows open, to their right ((stand-in) for F042093's scan
+        // for a free place right of the open windows)
         if let kenshi_gui::res::Pos::Real(r) = d.pos {
-            let x = if offset == LOOT { 0.98 - r[2] } else { 0.02 };
+            let x = if offset == LOOT { 0.98 - r[2] } else { (0.02 + beside as f32 * r[2]).min(0.98 - r[2]) };
             d.pos = kenshi_gui::res::Pos::Real([x, 0.18, r[2], r[3]]);
+            inv_debug(|| format!("open {person} at x {x:.3} (beside {beside}, offset {offset})"));
         }
         // its name as shown
         d.props.push(("Caption".into(), game.sim.display_name(person)));
@@ -504,9 +619,12 @@ pub fn toggle(
     assets: Res<AssetServer>,
     windows: Query<&Window>,
     mut clicks: MessageReader<GuiClick>,
+    header: kenshi_gui::WindowButtons,
 ) {
     let size = window_size(&windows);
-    // a trader reached: the character's inventory and the trader's stock side by side
+    let beside = win.pinned.len();
+    // a trader reached: the character's inventory and the trader's stock side by side (the
+    // character's own window kept when pinned: F042110 finds it open and only raises it)
     if let Some(t) = win.pending_trade
         && let Some(&me) = game.selected.first()
     {
@@ -517,7 +635,8 @@ pub fn toggle(
             if let Some(o) = win.open.take() {
                 close(&mut commands, &o);
             }
-            let ui = open_character(&mut commands, &gui.0, &assets, &game, me, size, 0);
+            let pinned = win.pinned.iter().any(|p| p.person == me);
+            let ui = (!pinned).then(|| open_character(&mut commands, &gui.0, &assets, &game, me, size, 0, beside));
             let trader = open_trader(&mut commands, &gui.0, &assets, &game, t, size);
             win.open = Some(Open { person: me, ui, trader: Some(trader), other: None, items: Vec::new(), drag: None, dirty: true, limbs: None });
             return;
@@ -539,34 +658,126 @@ pub fn toggle(
             if let Some(o) = win.open.take() {
                 close(&mut commands, &o);
             }
-            let ui = open_character(&mut commands, &gui.0, &assets, &game, me, size, 0);
-            let other = (me != t).then(|| {
+            let pinned = win.pinned.iter().any(|p| p.person == me);
+            let ui = (!pinned).then(|| open_character(&mut commands, &gui.0, &assets, &game, me, size, 0, beside));
+            let other = (me != t && !win.pinned.iter().any(|p| p.person == t)).then(|| {
                 let ui = match building {
                     Some(_) => open_storage(&mut commands, &gui.0, &assets, &game, t, size),
-                    None => open_character(&mut commands, &gui.0, &assets, &game, t, size, LOOT),
+                    None => open_character(&mut commands, &gui.0, &assets, &game, t, size, LOOT, 0),
                 };
                 (t, ui)
             });
-            win.open = Some(Open { person: me, ui, trader: None, other, items: Vec::new(), drag: None, dirty: true, limbs: None });
+            let o = Open { person: me, ui, trader: None, other, items: Vec::new(), drag: None, dirty: true, limbs: None };
+            win.open = (!o.is_empty()).then_some(o);
             return;
         }
     }
-    // the window's header buttons (its template's "Button"s: close and pin) close it
-    let close_clicked = win.open.is_some() && clicks.read().any(|c| c.name == "Button");
-    let pressed = act.just("toggle_inventory");
-    if let Some(o) = &win.open
-        && (pressed || close_clicked || keys.just_pressed(KeyCode::Escape))
+    // the header buttons of its windows (F042719): "close" -> F042098, "pin" -> F042107
+    let mut close_slot = false;
+    let mut close_pinned: Vec<usize> = Vec::new();
+    let mut pin = false;
+    for c in clicks.read() {
+        inv_debug(|| format!("click {} {:?}", c.name, win.open.as_ref().and_then(|o| header.event(c, &o.roots()))));
+        if let Some(o) = &win.open {
+            match header.event(c, &o.roots()).as_deref() {
+                Some("close") | Some("") => close_slot = true,
+                // the character's own window, slot +0x100: emptied (a pinned trader or looted
+                // window, slot +0x120, stays in its slot: F042107 only empties +0x100)
+                Some("pin") => pin |= o.ui.as_ref().is_some_and(|u| header.event(c, &u.roots).is_some()),
+                _ => {}
+            }
+        }
+        for (k, p) in win.pinned.iter().enumerate() {
+            // pinning a pinned window again only erases it from the set +0x160
+            if header.closes(c, &p.roots()) {
+                close_pinned.push(k);
+            }
+        }
+    }
+    if pin
+        && let Some(o) = win.open.as_mut()
+        && let Some(ui) = o.ui.take()
     {
-        close(&mut commands, o);
-        win.open = None;
+        // its drawn items go with it (they are its widgets' children)
+        let mut p = Open::new(o.person, ui);
+        p.items = std::mem::take(&mut o.items);
+        p.limbs = o.limbs.take();
+        o.dirty = true;
+        if o.is_empty() {
+            win.open = None;
+        }
+        inv_debug(|| format!("pin {}: slot emptied, {} pinned", p.person, win.pinned.len() + 1));
+        win.pinned.push(p);
+        return;
+    }
+    let pressed = act.just("toggle_inventory");
+    // Escape: every inventory window closed, the pinned ones too ((assumption) as F042099's
+    // close-all, which also clears the set +0x160)
+    if keys.just_pressed(KeyCode::Escape) && win.is_open() {
+        if let Some(o) = win.open.take() {
+            close(&mut commands, &o);
+        }
+        for p in std::mem::take(&mut win.pinned) {
+            close(&mut commands, &p);
+        }
+        win.dragging = None;
+        return;
+    }
+    // a pinned window's X (F042098): that window; with slot +0x100 empty, the window in slot
+    // +0x120 too
+    if !close_pinned.is_empty() {
+        for k in close_pinned.into_iter().rev() {
+            let p = win.pinned.remove(k);
+            inv_debug(|| format!("close pinned {} (its X)", p.person));
+            close(&mut commands, &p);
+        }
+        if win.open.as_ref().is_some_and(|o| o.ui.is_none()) {
+            close_slot = true;
+        }
+        win.dragging = None;
+    }
+    // the X of one of the pair (F042098 closes the other of slots +0x100 / +0x120 with it)
+    if close_slot {
+        if let Some(o) = win.open.take() {
+            close(&mut commands, &o);
+        }
+        win.dragging = None;
         return;
     }
     if !pressed {
         return;
     }
+    // the I key (F043037 -> F042113 with the selected character): its window open, closed
+    // (F042098); else a window in slot +0x100 closed; else its window opened in slot +0x100
+    // (F042110)
     let Some(&person) = game.selected.first() else { return };
-    let ui = open_character(&mut commands, &gui.0, &assets, &game, person, size, 0);
-    win.open = Some(Open { person, ui, trader: None, other: None, items: Vec::new(), drag: None, dirty: true, limbs: None });
+    win.dragging = None;
+    if let Some(k) = win.pinned.iter().position(|p| p.person == person) {
+        let p = win.pinned.remove(k);
+        close(&mut commands, &p);
+        if win.open.as_ref().is_some_and(|o| o.ui.is_none())
+            && let Some(o) = win.open.take()
+        {
+            close(&mut commands, &o);
+        }
+        return;
+    }
+    match win.open.as_mut() {
+        Some(o) if o.ui.is_some() || o.other.as_ref().is_some_and(|(w, _)| *w == person) => {
+            let o = win.open.take().expect("open");
+            close(&mut commands, &o);
+        }
+        // slot +0x100 empty beside a window in +0x120: the character's window put in it
+        Some(o) => {
+            o.ui = Some(open_character(&mut commands, &gui.0, &assets, &game, person, size, 0, beside));
+            o.person = person;
+            o.dirty = true;
+        }
+        None => {
+            let ui = open_character(&mut commands, &gui.0, &assets, &game, person, size, 0, beside);
+            win.open = Some(Open::new(person, ui));
+        }
+    }
 }
 
 /// Draw one item on a section widget of `size` cells (w x h), `equip` filling the slot, as
@@ -615,7 +826,7 @@ fn draw_item(
             Interaction::default(),
             node,
             // its holder: whose inventory it is in (Item +0x160, for "Stolen", F044591)
-            ItemTip(super::item_tip::tip(game, &p.item, price, Some(holder))),
+            ItemTip(super::item_tip::tip(game, &p.item, price, Some(holder), equip)),
             super::tooltip_ui::InventoryTip,
         ))
         .id();
@@ -682,13 +893,19 @@ pub fn draw(
 ) {
     let font = gui.0.fonts.get("Kenshi_StandardFont_Medium").map_or((Handle::default(), 14.0), |f| (assets.load(f.file.clone()), f.screen_px()));
     // icons still being drawn: draw again once they are
-    if icons.pending_redraw() && let Some(o) = win.open.as_mut() {
-        o.dirty = true;
+    let pending = icons.pending_redraw();
+    // each open window: the pair and the pinned ones
+    for o in win.all_mut() {
+        if pending {
+            o.dirty = true;
+        }
+        if o.dirty {
+            draw_one(&mut commands, o, &game, &assets, &mut icons, &font);
+        }
     }
-    let Some(o) = win.open.as_mut() else { return };
-    if !o.dirty {
-        return;
-    }
+}
+
+fn draw_one(commands: &mut Commands, o: &mut Open, game: &Game, assets: &AssetServer, icons: &mut ItemIcons, font: &(Handle<Font>, f32)) {
     o.dirty = false;
     if std::env::var("KENSHI_ICON_DEBUG").is_ok() {
         eprintln!("inventory drawn");
@@ -702,28 +919,29 @@ pub fn draw(
             let (Some(widget), Some(item)) = (l.get(name), sim.folk[o.person].limbs[k].as_ref()) else { continue };
             let size = l.sizes.get(&widget).copied().unwrap_or([60.0, 160.0]);
             let p = kenshi_char::inventory::Placed { item: item.clone(), x: 0, y: 0 };
-            let e = draw_item(&mut commands, &game, &assets, &mut icons, &font, widget, size, (item.w.max(1), item.h.max(1)), &p, true, ItemNode { section: LIMBS + k, idx: 0 }, None, o.person);
+            let e = draw_item(commands, game, assets, icons, font, widget, size, (item.w.max(1), item.h.max(1)), &p, true, ItemNode { section: LIMBS + k, idx: 0 }, None, o.person);
             o.items.push(e);
         }
     }
     let trading = o.trader.as_ref().and_then(|t| sim.folk[t.id].shop.as_ref().map(|s| (t, s)));
     let inv = &sim.folk[o.person].inventory;
     for name in SECTIONS.iter() {
+        let Some(ui) = &o.ui else { break };
         let Some(k) = inv.section(name) else { continue };
         if std::env::var("KENSHI_ICON_DEBUG").is_ok() {
-            eprintln!("section {name} ({k}): widget {:?} size {:?}, {} items", o.ui.get(name), o.ui.get(name).and_then(|w| o.ui.sizes.get(&w)), inv.sections[k].items.len());
+            eprintln!("section {name} ({k}): widget {:?} size {:?}, {} items", ui.get(name), ui.get(name).and_then(|w| ui.sizes.get(&w)), inv.sections[k].items.len());
         }
-        let (Some(widget), Some(sec)) = (o.ui.get(name), inv.sections.get(k)) else { continue };
-        let size = o.ui.sizes.get(&widget).copied().unwrap_or([100.0, 100.0]);
+        let (Some(widget), Some(sec)) = (ui.get(name), inv.sections.get(k)) else { continue };
+        let size = ui.sizes.get(&widget).copied().unwrap_or([100.0, 100.0]);
         for (idx, p) in sec.items.iter().enumerate() {
             // while trading, what the trader would pay
             let price = trading.map(|(_, s)| sim.price(&p.item, s.town, false) * p.item.quantity as i32);
-            let e = draw_item(&mut commands, &game, &assets, &mut icons, &font, widget, size, (sec.w, sec.h), p, sec.is_equipment(), ItemNode { section: k, idx }, price, o.person);
+            let e = draw_item(commands, game, assets, icons, font, widget, size, (sec.w, sec.h), p, sec.is_equipment(), ItemNode { section: k, idx }, price, o.person);
             o.items.push(e);
         }
     }
     // the character's info box (the window's "datapanel")
-    if let Some(panel) = o.ui.get("datapanel")
+    if let Some(panel) = o.ui.as_ref().and_then(|u| u.get("datapanel"))
         && sim.folk[o.person].race.is_none()
     {
         commands.queue(super::hud_ui::SetRows { panel, rows: info_rows(sim, o.person), font: font.clone(), label_colour: super::hud_ui::LIGHT, centre: false });
@@ -750,7 +968,7 @@ pub fn draw(
             let (Some(widget), Some(sec)) = (ui.get(name), inv.sections.get(k)) else { continue };
             let size = ui.sizes.get(&widget).copied().unwrap_or([100.0, 100.0]);
             for (idx, p) in sec.items.iter().enumerate() {
-                let e = draw_item(&mut commands, &game, &assets, &mut icons, &font, widget, size, (sec.w, sec.h), p, sec.is_equipment(), ItemNode { section: k + LOOT, idx }, None, *who);
+                let e = draw_item(commands, game, assets, icons, font, widget, size, (sec.w, sec.h), p, sec.is_equipment(), ItemNode { section: k + LOOT, idx }, None, *who);
                 o.items.push(e);
             }
         }
@@ -767,7 +985,7 @@ pub fn draw(
                 }
                 let shown = kenshi_char::inventory::Placed { item: p.item.clone(), x: p.x, y: p.y - t.scroll };
                 let price = sim.price(&p.item, shop.town, true) * p.item.quantity as i32;
-                let e = draw_item(&mut commands, &game, &assets, &mut icons, &font, widget, size, (sec.w, rows), &shown, false, ItemNode { section: TRADER, idx }, Some(price), t.id);
+                let e = draw_item(commands, game, assets, icons, font, widget, size, (sec.w, rows), &shown, false, ItemNode { section: TRADER, idx }, Some(price), t.id);
                 o.items.push(e);
             }
         }
@@ -817,7 +1035,7 @@ fn info_rows(sim: &kenshi_game::sim::Sim, id: usize) -> Vec<super::hud_ui::Row> 
     } else {
         ("Weightless", LIGHT)
     };
-    let tipped = |label: &str, value: String, colour, tip: &str| Row { label: label.into(), value, colour, tip: tip.into(), button: None };
+    let tipped = |label: &str, value: String, colour, tip: &str| Row { label: label.into(), value, colour, tip: tip.into(), button: None, bar: None };
     let mut rows = vec![row("Total Weight:", format!("{}/{}", weight.round() as i64, capacity.round() as i64)), tipped("", class.into(), colour, "")];
     let o = sim.outfit(id);
     let mut total = o.disguise * 100.0;
@@ -890,28 +1108,29 @@ pub fn drag(
     mut game: ResMut<Game>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    items: Query<(&Interaction, &ItemNode, &ComputedNode)>,
-    sections: Query<(&SectionNode, &RelativeCursorPosition)>,
+    items: Query<(Entity, &Interaction, &ItemNode, &ComputedNode)>,
+    sections: Query<(Entity, &SectionNode, &RelativeCursorPosition)>,
     mut nodes: Query<&mut Node>,
     keys: Res<ButtonInput<KeyCode>>,
     laid: Query<(&ComputedNode, &UiGlobalTransform)>,
 ) {
-    let Some(o) = win.open.as_mut() else { return };
+    if !win.is_open() {
+        win.dragging = None;
+        return;
+    }
     let cursor = windows.iter().next().and_then(|w| w.cursor_position());
     // "Hold down the ALT key to steal items" (F024551)
     let stealing = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-    // pick up
-    if o.drag.is_none()
+    // pick up, in the window holding the item
+    if win.dragging.is_none()
         && mouse.just_pressed(MouseButton::Left)
-        && let Some((_, it, cn)) = items.iter().find(|(i, ..)| **i == Interaction::Pressed)
+        && let Some((item_e, _, it, cn)) = items.iter().find(|(_, i, ..)| **i == Interaction::Pressed)
+        && let Some(w) = win.holding(item_e)
     {
+        let o = win.get_mut(w).expect("window");
         // a locked item ("is locked": shackles) worn stays on whoever it holds (Person::shackled);
         // only picking its lock (or its owner, once it no longer holds) takes it off
-        let whose = match it.section {
-            s if s >= LIMBS || s == TRADER => None,
-            s if s >= LOOT => o.other.as_ref().map(|(w, _)| (*w, s - LOOT)),
-            s => Some((o.person, s)),
-        };
+        let whose = o.whose(it.section);
         if let Some((w, s)) = whose
             && game.sim.folk.get(w).is_some_and(|p| p.shackled)
             && game.sim.inv(w).and_then(|i| i.sections.get(s)).is_some_and(|x| {
@@ -919,7 +1138,8 @@ pub fn drag(
                     && x.items.get(it.idx).is_some_and(|p| game.sim.data.get(&p.item.record).is_some_and(|r| r.bools.get("is locked").copied().unwrap_or(false)))
             })
         {
-            game.sim.messages.push("Item is locked in place.".to_string());
+            // F042770 / F042775: F042740's code 7
+            game.sim.refuse(kenshi_game::refusal::Refusal::LockedInPlace);
             return;
         }
         let sz = cn.size() * cn.inverse_scale_factor();
@@ -933,14 +1153,19 @@ pub fn drag(
         o.drag = Some((it.section, it.idx, ghost));
         // the item in the hand (a sound's kind)
         let (section, idx) = (it.section, it.idx);
-        let owner = if section >= LOOT { o.other.as_ref().map(|(w, _)| (*w, section - LOOT)) } else if section == TRADER || section >= LIMBS { None } else { Some((o.person, section)) };
+        let owner = o.whose(section);
+        win.dragging = Some(w);
         let record = owner.and_then(|(w, s)| game.sim.inv(w)?.sections.get(s)?.items.get(idx).map(|i| i.item.record.clone()));
         if let Some(r) = record {
             win.cues.push((true, r.clone()));
             win.lifted = Some(r);
         }
     }
-    let Some(o) = win.open.as_mut() else { return };
+    let Some(fw) = win.dragging else { return };
+    let Some(o) = win.get_mut(fw) else {
+        win.dragging = None;
+        return;
+    };
     let Some((from, idx, ghost)) = o.drag else { return };
     if let (Some(c), Ok(mut n)) = (cursor, nodes.get_mut(ghost)) {
         n.left = Val::Px(c.x - 8.0);
@@ -951,31 +1176,47 @@ pub fn drag(
     }
     commands.entity(ghost).despawn();
     o.drag = None;
+    win.dragging = None;
     if let Some(r) = win.lifted.take() {
         win.cues.push((false, r));
     }
-    let Some(o) = win.open.as_mut() else { return };
+    // the section let go over, and the window holding it (let go over another open window:
+    // the item goes to that window's inventory)
+    let over = sections.iter().find(|(_, _, r)| r.cursor_over).and_then(|(e, s, r)| Some((win.holding(e)?, s.0, r.normalized?)));
+    let all_roots: Vec<Entity> = win.all().flat_map(|(_, o)| o.roots()).collect();
+    // the target window's section owner and trader
+    let target = over.and_then(|(tw, to, _)| win.get(tw).map(|t| (t.whose(to), t.trader.as_ref().map(|t| (t.id, t.scroll)))));
+    if over.is_some_and(|(tw, ..)| tw != fw) {
+        inv_debug(|| format!("drop from window {fw:?} section {from} onto window {:?} section {:?}", over.map(|o| o.0), over.map(|o| o.1)));
+        for o in win.all_mut() {
+            o.dirty = true;
+        }
+    }
+    let Some(o) = win.get_mut(fw) else { return };
     let person = o.person;
-    let trader = o.trader.as_ref().map(|t| t.id);
-    let scroll = o.trader.as_ref().map_or(0, |t| t.scroll);
-    let Some((to, rel)) = sections.iter().find(|(_, r)| r.cursor_over).and_then(|(s, r)| Some((s.0, r.normalized?))) else {
+    let (trader, scroll) = match (o.trader.as_ref().map(|t| (t.id, t.scroll)), target.and_then(|t| t.1)) {
+        (Some((t, s)), _) | (None, Some((t, s))) => (Some(t), s),
+        (None, None) => (None, 0),
+    };
+    let Some((tw, to, rel)) = over else {
         // let go outside the windows: put down on the ground at its owner's feet (not the
         // trader's goods, not a limb)
         let over_window = cursor.is_some_and(|c| {
-            let roots = o.ui.roots.iter().chain(o.other.iter().flat_map(|(_, b)| b.roots.iter())).chain(o.limbs.iter().flat_map(|b| b.roots.iter()));
-            roots.filter_map(|r| laid.get(*r).ok()).any(|(n, t)| {
+            all_roots.iter().filter_map(|r| laid.get(*r).ok()).any(|(n, t)| {
                 let k = n.inverse_scale_factor();
                 let (size, centre) = (n.size() * k, t.translation * k);
                 (c - centre).abs().cmplt(size * 0.5).all()
             })
         });
         if !over_window && from != TRADER && from < LIMBS {
-            let owner = if from >= LOOT { o.other.as_ref().map(|(w, _)| (*w, from - LOOT)) } else { Some((person, from)) };
+            let owner = o.whose(from);
             if let Some((w, s)) = owner
                 && let Some(item) = game.sim.inv_mut(w).and_then(|i| i.take(s, idx))
             {
                 let worn = game.sim.inv(w).and_then(|i| i.sections.get(s)).is_some_and(|x| x.is_equipment());
-                game.sim.drop_item(w, item);
+                // the drawn weapon (attached at "hands", F039274) goes down bare (F043880)
+                let in_hand = game.sim.hand_section(w) == Some(s);
+                game.sim.put_down(w, item, in_hand);
                 if worn && w == person {
                     rewear(&mut game, person);
                 }
@@ -991,16 +1232,20 @@ pub fn drag(
             (((rel.y + 0.5) * h as f32).floor() as i32).clamp(0, h as i32 - 1) as u32,
         )
     };
-    // the limbs window: a robotic limb put in its slot, or taken out to the inventory
+    // the limbs window: a robotic limb put in its slot, or taken out to the inventory (of its
+    // own window)
+    if (from >= LIMBS || to >= LIMBS) && tw != fw {
+        return;
+    }
     if from >= LIMBS || to >= LIMBS {
         if to >= LIMBS && from < LOOT {
             if let Some(item) = game.sim.folk[person].inventory.take(from, idx) {
-                let back = (item.kind == Some(kenshi_data::ItemType::LimbReplacement) && kenshi_game::limbs::item_slot(&item.name) == Some(to - LIMBS))
+                // the section takes only its own slot type, and only while open (F022552)
+                let back = (item.kind == Some(kenshi_data::ItemType::LimbReplacement) && kenshi_game::limbs::item_slot(&item) == Some(to - LIMBS))
                     .then(|| game.sim.attach_limb(person, item.clone()))
                     .map_or(Some(item), |r| r.err());
                 if let Some(item) = back {
                     let _ = game.sim.folk[person].inventory.add(item, false);
-                    game.sim.messages.push("That limb doesn't go there (only where a limb is lost).".to_string());
                 }
             }
         } else if from >= LIMBS && to < LOOT
@@ -1018,18 +1263,26 @@ pub fn drag(
     }
     let mut equipped_changed = false;
     let mut other_changed = None;
-    // a section number to (whose, which)
-    let other = o.other.as_ref().map(|(w, _)| *w);
-    let whose = |s: usize| if s >= LOOT { other.map(|w| (w, s - LOOT)) } else { Some((person, s)) };
+    // a section number to (whose, which): the one picked up from of its window, the one let
+    // go over of the window holding it
+    let from_whose = o.whose(from);
+    let to_whose = if tw == fw { o.whose(to) } else { target.and_then(|t| t.0) };
     match (from == TRADER, to == TRADER, trader) {
         // within an inventory, or from one character to the other (looting)
         (false, false, _) => {
-            let (Some((a, fs)), Some((b, ts))) = (whose(from), whose(to)) else { return };
+            let (Some((a, fs)), Some((b, ts))) = (from_whose, to_whose) else { return };
             let Some(sec) = game.sim.inv(b).and_then(|i| i.sections.get(ts)) else { return };
             let (cx, cy) = cell(sec.w, sec.h);
+            inv_debug(|| format!("move {a} section {fs} item {idx} -> {b} section {ts} cell {cx},{cy} of {}x{} (rel {rel})", sec.w, sec.h));
             let eq = |g: &Game, w: usize, s: usize| g.sim.inv(w).and_then(|i| i.sections.get(s)).is_some_and(|s| s.is_equipment());
             let (fe, te) = (eq(&game, a, fs), eq(&game, b, ts));
             if a == b {
+                // F042775's checks on the section let go over (crate::refusal)
+                let item = game.sim.inv(a).and_then(|i| i.sections.get(fs)).and_then(|s| s.items.get(idx)).map(|p| p.item.clone());
+                if let Some(r) = item.and_then(|it| game.sim.drop_refusal(b, ts, &it)) {
+                    game.sim.refuse(r);
+                    return;
+                }
                 if !game.sim.inv_mut(a).is_some_and(|i| i.move_item(fs, idx, ts, cx, cy)) {
                     return;
                 }
@@ -1055,8 +1308,11 @@ pub fn drag(
                 return;
             }
         }
-        // buying: the trader's item to the character, for its price
+        // buying: the trader's item to the character, for its price (into its own sections)
         (true, false, Some(t)) => {
+            if to_whose.map(|(w, _)| w) != Some(person) {
+                return;
+            }
             let Some(sec) = game.sim.folk[person].inventory.sections.get(to) else { return };
             let c = cell(sec.w, sec.h);
             if stealing {
@@ -1074,8 +1330,11 @@ pub fn drag(
             }
             }
         }
-        // selling: the character's item to the trader, for what it pays
+        // selling: the character's item to the trader, for what it pays (from its own sections)
         (false, true, Some(t)) => {
+            if from_whose.map(|(w, _)| w) != Some(person) {
+                return;
+            }
             let Some(shop) = game.sim.folk[t].shop.as_ref() else { return };
             let (cx, cy) = cell(shop.stock.sections[0].w, kenshi_game::trade::SHOP_H);
             let c = (cx, cy + scroll);
@@ -1212,9 +1471,10 @@ pub fn scroll(mut win: ResMut<InventoryWindow>, game: Res<Game>, mut wheel: Mess
 /// section (F043557), with the click.
 pub fn arrange_button(mut win: ResMut<InventoryWindow>, mut game: ResMut<Game>, mut clicks: MessageReader<GuiClick>) {
     let pressed: Vec<Entity> = clicks.read().filter(|c| c.name == "ArrangeButton").map(|c| c.widget).collect();
-    let Some(o) = win.open.as_mut() else { return };
     for w in pressed {
-        let owner = if o.ui.get("ArrangeButton") == Some(w) {
+        // of the window holding the button
+        let Some(o) = win.holding(w).and_then(|k| win.get_mut(k)) else { continue };
+        let owner = if o.ui.as_ref().and_then(|u| u.get("ArrangeButton")) == Some(w) {
             Some(o.person)
         } else if let Some((who, ui)) = &o.other
             && ui.get("ArrangeButton") == Some(w)
@@ -1234,5 +1494,25 @@ pub fn arrange_button(mut win: ResMut<InventoryWindow>, mut game: ResMut<Game>, 
             }
             o.dirty = true;
         }
+    }
+}
+
+/// @fn F042772
+///
+/// A right click on an item of the inventory window (its map item and money item branches,
+/// kenshi_game::map_items): only on the player's own (the character's, or a building of theirs
+/// looted); a map item puts its towns on the map, a money item turns into cats.
+pub fn item_right_click(mut win: ResMut<InventoryWindow>, mut game: ResMut<Game>, mouse: Res<ButtonInput<MouseButton>>, items: Query<(Entity, &Interaction, &ItemNode)>) {
+    if !mouse.just_pressed(MouseButton::Right) || win.dragging.is_some() {
+        return;
+    }
+    let Some((e, _, it)) = items.iter().find(|(_, i, _)| matches!(**i, Interaction::Hovered | Interaction::Pressed)) else { return };
+    // of the window holding the item
+    let Some(o) = win.holding(e).and_then(|k| win.get_mut(k)) else { return };
+    let owner = o.whose(it.section);
+    if let Some((w, s)) = owner
+        && game.sim.item_right_click(w, s, it.idx)
+    {
+        o.dirty = true;
     }
 }

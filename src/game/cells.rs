@@ -27,10 +27,9 @@
 //!
 //! (not ported) F044564's other ways to count a member who is down (+0x504 below 0.2, or 0.8
 //! with +0x115 and a home) and its +0x70 (which drops the share to 0), F044563 (a member caged
-//! or of state +0x2f8 2 makes the squad able), and the +0x115 "kept" flag F044599 and the
-//! platoon's constructor set: none of these fields is traced. The port keeps a zone's people
-//! when it unloads (no zone content unloading), so only a squad gone away off-screen (a world
-//! squad) or deleted counts as unloaded.
+//! or of state +0x2f8 2 makes the squad able): none of these fields is traced. A platoon whose
+//! zone unloads leaves as Kenshi's do (world.rs `own_platoons_tick`: kept ones unloaded with
+//! their people, a world squad away; others destroyed).
 use crate::sim::Sim;
 use std::collections::BTreeMap;
 
@@ -115,12 +114,15 @@ impl Sim {
 
     /// @fn F045424
     ///
-    /// Whether the platoon is kept in its cell's town set: on one of its faction's missions not
-    /// done (the port's faction missions: its world squad marching on a campaign).
+    /// Whether the platoon is kept, so in its cell's town set: a world squad's as the world
+    /// keeps it (persistent, or on one of its faction's missions not done, `squad_kept`); one
+    /// of the world's own as it was made (`own_platoon_kept`: a town's residents and bar
+    /// squads, a wandering squad with a unique).
     fn platoon_kept(&self, members: &[usize]) -> bool {
-        members.iter().filter_map(|&m| self.folk[m].world_squad).any(|k| {
-            self.world.squads.get(k).is_some_and(|s| s.alive && matches!(s.goal, crate::world::Goal::Campaign { .. }))
-        })
+        match members.iter().find_map(|&m| self.folk[m].world_squad).filter(|&k| self.world.squads.get(k).is_some_and(|s| s.alive)) {
+            Some(k) => self.squad_kept(k),
+            None => self.own_platoon_kept(members),
+        }
     }
 
     /// Whether the platoon's home (+0x148 +0x30) is a nest: a nest's people, or a homeless

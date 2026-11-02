@@ -545,7 +545,7 @@ impl Sim {
                     end(self);
                 } else if event == EV_PLAYER_TALK_TO_ME {
                     let p = &mut self.folk[me];
-                    p.ai.queue.remove(0);
+                    p.ai.pop_front_task();
                     p.started = false;
                     self.talk_state.running.remove(&me);
                 }

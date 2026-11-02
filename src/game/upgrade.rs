@@ -159,6 +159,8 @@ impl Sim {
         if pb.total() <= pb.used {
             pb.progress = pb.total() as f32;
             pb.done = true;
+            // switched on as it completes (F037856 -> F029284)
+            pb.switched_on = true;
         }
         true
     }

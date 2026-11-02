@@ -157,7 +157,7 @@ impl Sim {
         for me in ids {
             let Some(step) = self.folk[me].ai.queue.first().cloned() else { continue };
             let done = |sim: &mut Sim| {
-                sim.folk[me].ai.queue.remove(0);
+                sim.folk[me].ai.pop_front_task();
                 sim.folk[me].started = false;
                 sim.law_state.door_time.remove(&me);
             };
@@ -335,6 +335,33 @@ impl Sim {
         }
     }
 
+    /// @fn F029044
+    ///
+    /// The package handler of `w`'s squad shown `t`, one it senses (F046547: handler vtable
+    /// 0x50). Package_WarAssault's (and Package_WarAssault_Cannibal's: the packages of "signal
+    /// func" WAR_ASSAULT_TOWN 20 / WAR_ASSAULT_TOWN_CANNIBAL 32, a campaign's "pt2 AI") tags it
+    /// ST_TEMPORARY_ENEMY in the squad's memory (F040862 on the handler's platoon), so the
+    /// package's Attack enemies goes for it: unless it is an animal (vtable 0x248), of a
+    /// faction "not real" (+0x1d0) or of "fundamental type" 8 (+0x34), or its squad's town
+    /// (+0x88) is the package's mission town (the handler's +0x08: (assumption) none of the
+    /// player's people have one). The base handler's slot does nothing (Package_WarBase's,
+    /// F028974, a bare return).
+    pub(crate) fn package_sees(&mut self, w: usize, t: usize) {
+        let war = self.folk[w].package.as_deref().and_then(|p| self.data.get(p)).and_then(|p| p.ints.get("signal func").copied());
+        if !matches!(war, Some(20) | Some(32)) {
+            return;
+        }
+        let pt = &self.folk[t];
+        if pt.race.is_some() {
+            return;
+        }
+        let tf = if pt.player { crate::sim::PLAYER_FACTION.to_string() } else { pt.faction.clone().unwrap_or_default() };
+        if self.faction_not_real(&tf) || self.fundamental_type(&tf) == 8 {
+            return;
+        }
+        self.tag_short(w, t, kenshi_ai::PerceptionShortTerm::StTemporaryEnemy);
+    }
+
     /// @fn F046547
     ///
     /// `w` looks at `t`, one of the player's people it senses (the parts before its greetings,
@@ -366,7 +393,14 @@ impl Sim {
         use crate::slavery::{ESCAPING_SLAVE, EX_SLAVE, IS_SLAVE};
         let debug = std::env::var("KENSHI_LAW_DEBUG").is_ok() || std::env::var("KENSHI_SLAVE_DEBUG").is_ok();
         let (pw, pt) = (&self.folk[w], &self.folk[t]);
-        if w == t || pw.race.is_some() || pw.prison.as_ref().is_some_and(|pr| !pr.out) || pt.down || pt.dead || self.alertness(w) <= 0.0 {
+        if w == t || pw.race.is_some() || pw.prison.as_ref().is_some_and(|pr| !pr.out) || pt.dead || self.alertness(w) <= 0.0 {
+            return false;
+        }
+        // (one of the player's, F046535) the squad's package handler is shown it (F044452's
+        // AI +0x48, vtable 0x50), before the rest of the look
+        self.package_sees(w, t);
+        let (pw, pt) = (&self.folk[w], &self.folk[t]);
+        if pt.down {
             return false;
         }
         if self.slave_state(w) != 0 || pw.escaped.is_some() || pw.crime.is_some() {

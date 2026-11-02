@@ -35,6 +35,11 @@ pub struct Cutter {
     /// Furniture (a BUILDING of "path mode" 1 or 2 placed in a town or a building): it cuts a
     /// building's own navmesh too (its floors), and stops one at a lower height (a bed).
     pub furniture: bool,
+    /// A painter, not a cutter: the faces under it are not cut away but split, the part under it
+    /// given this data (NavMesh::getDoorPainters' door volumes, F032531: a door's shape lowered
+    /// 5 units paints its doorway's faces with the door's data, which the door then flips,
+    /// F032197). It stands on a face whose height lies between its own.
+    pub paint: Option<i32>,
     min: [f32; 2],
     max: [f32; 2],
 }
@@ -60,7 +65,7 @@ impl Cutter {
         let hi = pts.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
         let min = outline.iter().fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
         let max = outline.iter().fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
-        Some(Cutter { outline, lo, hi, group: 0, furniture: false, min, max })
+        Some(Cutter { outline, lo, hi, group: 0, furniture: false, paint: None, min, max })
     }
 }
 
@@ -151,6 +156,18 @@ fn subtract(p: &[[f32; 2]], q: &[[f32; 2]]) -> Vec<Vec<[f32; 2]>> {
         }
     }
     out
+}
+
+/// Convex `p` within convex `q` (both counter-clockwise), if anything.
+fn clip(p: &[[f32; 2]], q: &[[f32; 2]]) -> Option<Vec<[f32; 2]>> {
+    let mut rest = p.to_vec();
+    for i in 0..q.len() {
+        rest = split(&rest, q[i], q[(i + 1) % q.len()]).0;
+        if rest.len() < 3 || area(&rest) <= 1e-4 {
+            return None;
+        }
+    }
+    Some(rest)
 }
 
 /// Whether edges a-b and c-d lie along each other (x, z within 2 cm, heights within 0.6 m)
@@ -292,6 +309,9 @@ impl NavWorld {
     /// steps, are walked over).
     fn stands_on(&self, i: usize, y: f32) -> bool {
         let c = &self.cutters[i];
+        if c.paint.is_some() {
+            return c.lo <= y && c.hi >= y;
+        }
         // (assumption) furniture stops a character from 0.25 m up (a bed; the Havok character
         // steps over less)
         if c.furniture {
@@ -479,7 +499,7 @@ impl NavWorld {
             self.bare_parts(&ground)
         };
         // each face less the cutters standing on it
-        let mut pieces: Vec<(u32, Vec<[f32; 3]>)> = Vec::new();
+        let mut pieces: Vec<(u32, Vec<[f32; 3]>, i32)> = Vec::new();
         let mut cut: Vec<u32> = Vec::new();
         let mut by_group: HashMap<u32, (u32, [f32; 2])> = HashMap::new();
         for fi in 0..ground.faces.len() as u32 {
@@ -496,7 +516,11 @@ impl NavWorld {
                 continue;
             }
             let mut poly: Vec<[f32; 2]> = corners.iter().map(|c| [c[0], c[2]]).collect();
-            if area(&poly) < 0.0 {
+            // the face's own winding (Havok's faces wind clockwise on the ground plane): its
+            // pieces are wound the same way, as the cutter's are, so a path edge's ends (taken
+            // in the winding of the face it leaves, F032204) lie on the same sides as elsewhere
+            let clockwise = area(&poly) < 0.0;
+            if clockwise {
                 poly.reverse();
             }
             let lo = poly.iter().fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
@@ -508,10 +532,28 @@ impl NavWorld {
             }
             let whole = area(&poly);
             let mut parts = vec![poly];
-            for &i in &near {
+            for &i in near.iter().filter(|&&i| self.cutters[i].paint.is_none()) {
                 parts = parts.iter().flat_map(|p| subtract(p, &self.cutters[i].outline)).collect();
             }
-            if parts.len() == 1 && (area(&parts[0]) - whole).abs() < 1e-3 {
+            // what is left split by the painters over it: the part under one takes its data
+            let mut parts: Vec<(Vec<[f32; 2]>, i32)> = parts.into_iter().map(|p| (p, face.kind)).collect();
+            let mut painted = false;
+            for &i in near.iter().filter(|&&i| self.cutters[i].paint.is_some()) {
+                let c = &self.cutters[i];
+                let mut next = Vec::new();
+                for (p, k) in parts {
+                    match clip(&p, &c.outline) {
+                        Some(inside) => {
+                            painted = true;
+                            next.push((inside, c.paint.unwrap()));
+                            next.extend(subtract(&p, &c.outline).into_iter().map(|q| (q, k)));
+                        }
+                        None => next.push((p, k)),
+                    }
+                }
+                parts = next;
+            }
+            if !painted && parts.len() == 1 && (area(&parts[0].0) - whole).abs() < 1e-3 {
                 continue;
             }
             // heights on the face's plane (Newell's normal)
@@ -540,8 +582,12 @@ impl NavWorld {
                 let e = by_group.entry(self.cutters[i].group).or_insert((0, [lo[0], lo[1]]));
                 e.0 += 1;
             }
-            for p in parts {
-                pieces.push((fi, p.iter().map(|q| [q[0], height(q[0], q[1]), q[1]]).collect()));
+            for (p, kind) in parts {
+                let mut piece: Vec<[f32; 3]> = p.iter().map(|q| [q[0], height(q[0], q[1]), q[1]]).collect();
+                if clockwise {
+                    piece.reverse();
+                }
+                pieces.push((fi, piece, kind));
             }
         }
         if cut.is_empty() {
@@ -551,7 +597,6 @@ impl NavWorld {
         let cut_set: HashSet<u32> = cut.iter().copied().collect();
         let mut overlay_sec = Section { uid: overlay, tile: ground.tile, ..Default::default() };
         let cluster_of: HashMap<u32, usize> = cut.iter().enumerate().map(|(k, &f)| (f, k)).collect();
-        let kinds: Vec<i32> = ground.faces.iter().map(|f| f.kind).collect();
         for &f in &cut {
             ground.faces[f as usize].kind = FACE_BLOCKED;
         }
@@ -574,7 +619,7 @@ impl NavWorld {
             overlay_sec.clusters.links.push((k as u32, uid, gc, 0.0));
             ground.clusters.links.push((gc, overlay, k as u32, 0.0));
         }
-        for (f, poly) in &pieces {
+        for (f, poly, kind) in &pieces {
             let base = overlay_sec.vertices.len() as u32;
             let start = overlay_sec.edges.len() as u32;
             let n = poly.len() as u32;
@@ -582,7 +627,7 @@ impl NavWorld {
             for i in 0..n {
                 overlay_sec.edges.push(Edge { a: base + i, b: base + (i + 1) % n, opposite_face: -1, opposite_edge: -1 });
             }
-            overlay_sec.faces.push(Face { start_edge: start, num_edges: n, cluster: cluster_of[f] as i32, kind: kinds[*f as usize] });
+            overlay_sec.faces.push(Face { start_edge: start, num_edges: n, cluster: cluster_of[f] as i32, kind: *kind });
         }
         let t_faces = t_start.elapsed().as_secs_f64();
         // the pieces' links: to each other, and to the faces round them in any section
@@ -709,6 +754,18 @@ mod tests {
         let total: f32 = parts.iter().map(|x| area(x)).sum();
         assert!((total - 12.0).abs() < 1e-3, "{total}");
         assert!(parts.iter().all(|x| area(x) > 0.0));
+    }
+
+    #[test]
+    fn painter_splits_a_face() {
+        // a painter's part of a face and the rest make the face again
+        let p = vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        let q = vec![[1.0, -1.0], [3.0, -1.0], [3.0, 5.0], [1.0, 5.0]];
+        let inside = clip(&p, &q).expect("overlap");
+        assert!((area(&inside) - 8.0).abs() < 1e-3);
+        let rest: f32 = subtract(&p, &q).iter().map(|x| area(x)).sum();
+        assert!((rest + area(&inside) - 16.0).abs() < 1e-3);
+        assert!(clip(&p, &[[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]]).is_none());
     }
 
     #[test]

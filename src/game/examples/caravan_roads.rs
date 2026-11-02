@@ -18,7 +18,7 @@ fn main() {
     while sim.t < seconds {
         sim.step();
         if sim.tick.is_multiple_of(60 * 20) {
-            for p in sim.folk.iter().filter(|p| p.caravan.is_some() && !p.down) {
+            for p in sim.folk.iter().filter(|p| p.caravan.is_some() && !p.down && !p.away) {
                 let q = p.mover.position_units();
                 let to = p.caravan.as_ref().and_then(|c| c.target).map_or("-".to_string(), |t| sim.towns[t].name.clone());
                 let road = match (&p.roads.path, sim.world.grid.as_ref()) {
@@ -32,12 +32,19 @@ fn main() {
                     }
                     _ => "off road".to_string(),
                 };
+                // goTo's point at the loaded zones' edge (F040653 -> F032180)
+                let edge = match (p.pathing.off_area, p.pathing.sent) {
+                    (true, Some(s)) => format!(" edge ({:.0}, {:.0}) tries {}", s[0], s[2], p.pathing.edge_tries),
+                    _ => String::new(),
+                };
                 println!(
-                    "t {:5.0} {:3} {:20} at ({:.0}, {:.0}) to {to:16} factor {:.2} {road}",
+                    "t {:5.0} {:3} {:20} at ({:.0}, {:.0}) to {to:16} factor {:.2} {road}{edge}",
                     sim.t, p.id, p.name, q[0], q[2], p.roads.road_factor
                 );
             }
         }
     }
     println!("samples on a road: {took}");
+    let away = sim.folk.iter().filter(|p| p.caravan.is_some() && p.away).count();
+    println!("caravan people away (their platoons unloaded): {away}");
 }

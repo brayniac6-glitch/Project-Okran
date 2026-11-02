@@ -8,7 +8,7 @@ use kenshi_io::mods::Install;
 #[test]
 #[ignore = "needs KENSHI_DIR pointing at a Kenshi install"]
 fn constants_come_from_global_constants() {
-    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR"));
+    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR")).without_mods();
     let mut order = install.load_order().unwrap();
     order.files.retain(|f| f.core);
     let data = GameDataContainer::load(&order).unwrap();
@@ -38,7 +38,7 @@ fn constants_come_from_global_constants() {
 #[test]
 #[ignore = "needs KENSHI_DIR pointing at a Kenshi install"]
 fn a_greenlander_body_from_race_data() {
-    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR"));
+    let install = Install::new(std::env::var("KENSHI_DIR").expect("set KENSHI_DIR")).without_mods();
     let mut order = install.load_order().unwrap();
     order.files.retain(|f| f.core);
     let data = GameDataContainer::load(&order).unwrap();

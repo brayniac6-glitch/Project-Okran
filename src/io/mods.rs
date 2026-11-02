@@ -10,6 +10,14 @@
 //! list. Each mod's folder (`mods/<name>/`, or its workshop item) also overrides the game's files
 //! by name (crate::resources and the GUI's files): a mod's `foo.dds` is drawn wherever the game
 //! asks for `foo.dds`, the last mod in the order winning.
+//!
+//! Base data or mod: Kenshi keeps the core files apart from the player's mods. F046696 loads
+//! `gamedata.base`, then every entry of its core list (GameWorld +0x4f8: the `.mod` files in
+//! `data/`, i.e. `Newwworld.mod`, `Dialogue.mod`, `rebirth.mod`) whatever `mods.cfg` says, and
+//! F046684 drops any `mods.cfg` name that is in the core set (+0x510). So a game with no mods
+//! enabled (an empty `mods.cfg`) loads exactly the core files. KENSHI_NO_MODS=1 (testing: the
+//! check suite and tests) plays that way whatever the mod lists say: no `mods.cfg` mods and no
+//! mod folders overriding files.
 
 use crate::fcs;
 use std::collections::BTreeMap;
@@ -85,6 +93,14 @@ pub struct LoadOrder {
 pub struct Install {
     pub root: PathBuf,
     pub workshop: Option<PathBuf>,
+    /// Whether the mod lists are read: false loads only Kenshi's base data, as Kenshi does with
+    /// no mods enabled (KENSHI_NO_MODS, or [`Install::without_mods`]; testing).
+    pub mods: bool,
+}
+
+/// Whether KENSHI_NO_MODS is set (testing): base data only, no mods.
+pub fn no_mods() -> bool {
+    std::env::var_os("KENSHI_NO_MODS").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 impl Install {
@@ -97,7 +113,13 @@ impl Install {
             .and_then(Path::parent)
             .map(|steamapps| steamapps.join("workshop/content").join(STEAM_APP_ID))
             .filter(|p| p.is_dir());
-        Install { root, workshop }
+        Install { root, workshop, mods: !no_mods() }
+    }
+
+    /// The same install with only Kenshi's base data (no mods enabled; testing).
+    pub fn without_mods(mut self) -> Self {
+        self.mods = false;
+        self
     }
 
     pub fn data(&self) -> PathBuf {
@@ -188,10 +210,9 @@ impl Install {
     /// The order a game plays: the full order, its missing mods told; only the core files with
     /// KENSHI_NO_MODS set (testing).
     pub fn game_order(&self) -> Result<LoadOrder, fcs::Error> {
-        let mut order = self.load_order()?;
-        if std::env::var_os("KENSHI_NO_MODS").is_some() {
-            order.files.retain(|f| f.core);
-            order.missing.clear();
+        let order = self.load_order()?;
+        if !self.mods {
+            eprintln!("mods: off (KENSHI_NO_MODS): Kenshi's base data only");
         }
         for f in order.files.iter().filter(|f| !f.core) {
             eprintln!("mod: {}", f.path.display());
@@ -203,11 +224,15 @@ impl Install {
     }
 
     /// The full order: core files, then `data/mods.cfg` mods (core names there are ignored).
+    /// Only the core files when the mods are off (as Kenshi with an empty `mods.cfg`).
     pub fn load_order(&self) -> Result<LoadOrder, fcs::Error> {
         let mut order = LoadOrder {
             files: self.core_files()?,
             missing: Vec::new(),
         };
+        if !self.mods {
+            return Ok(order);
+        }
         let cfg = self.mods_cfg_text();
         for name in parse_mods_cfg(&cfg) {
             let file = format!("{name}.mod");
